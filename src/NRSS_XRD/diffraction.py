@@ -11,13 +11,16 @@ from types import MappingProxyType
 import numpy as np
 
 from . import __version__
+from .assignments import build_from_sidecar, orient_site_factors, read_yaml
 from .backends import available_backends, get_backend_info, known_backends, resolve_backend
 from .conventions import d_spacing_A, frozen, real_array, reciprocal_vectors, wavelength_A
 from .crystal import Crystal
 from .experiments import Beam, Experiment, Texture
-from .optics import OpticalConstants
+from .optics import OpticalConstants, _it92_coefficients
 from .results import DiffractionResult, write_netcdf, write_run_config
-from .solvers import direct_amplitudes
+from .solvers import build_phase_cache, direct_amplitudes
+from .tracking import prepare_tracking, project_tracked
+from .tensors import combine_tensors, moment_from_Q, uniaxial_Q
 
 __all__ = [
     "Beam", "Crystal", "Diffraction", "DiffractionResult", "Experiment", "Material",
@@ -49,8 +52,10 @@ class SiteMap:
     """Explicit mapping of every stable site ID to a material ID."""
 
     by_site: Mapping
+    frames: Mapping
+    tensor_frames: Mapping
 
-    def __init__(self, by_site):
+    def __init__(self, by_site, *, frames=None, tensor_frames=None):
         if not isinstance(by_site, Mapping):
             raise TypeError("assignments must map site IDs to material IDs")
         for name, material in by_site.items():
@@ -58,7 +63,31 @@ class SiteMap:
                 raise ValueError("assignments keys must be nonempty site IDs")
             if isinstance(material, (bool, np.bool_)) or not isinstance(material, (int, np.integer)) or material <= 0:
                 raise ValueError(f"assignments[{name!r}] must name a positive material ID")
+        oriented = {}
+        if frames is not None:
+            if not isinstance(frames, Mapping):
+                raise ValueError("assignments frames must map site IDs to proper rotations")
+            for name, frame in frames.items():
+                if name not in by_site:
+                    raise ValueError(f"assignments frame refers to unknown site {name!r}")
+                try:
+                    oriented[name] = Texture.single(frame).rotation
+                except ValueError as exc:
+                    raise ValueError(f"assignments frame for {name!r} must be a proper rotation") from exc
+        basis = {} if tensor_frames is None else dict(tensor_frames)
+        for site, name in basis.items():
+            if site not in by_site or name not in ("crystal", "local", "specimen", "lab"):
+                raise ValueError(f"tensor_frames[{site!r}] must name a known site and crystal, local, specimen or lab")
+            if (name == "local") != (site in oriented):
+                raise ValueError(f"tensor_frames[{site!r}] must agree with the supplied local orientation")
+        object.__setattr__(self, "tensor_frames", MappingProxyType(basis))
         object.__setattr__(self, "by_site", MappingProxyType(dict(by_site)))
+        object.__setattr__(self, "frames", MappingProxyType(oriented))
+
+    @classmethod
+    def from_file(cls, path):
+        """Load a simple stable-site-to-material mapping from safe YAML or JSON."""
+        return cls(read_yaml(path))
 
 
 def _config(config):
@@ -93,7 +122,7 @@ def _angles(schedule):
 def _options(options):
     if not isinstance(options, Mapping):
         raise TypeError("backend_options must be a mapping")
-    unexpected = options.keys() - {"precision", "workspace_bytes", "device"}
+    unexpected = options.keys() - {"precision", "workspace_bytes", "device", "phase_cache"}
     if unexpected:
         raise ValueError(f"unknown backend_options field {next(iter(unexpected))!r}")
     precision = options.get("precision", "double")
@@ -105,7 +134,10 @@ def _options(options):
     device = options.get("device")
     if device is not None and (isinstance(device, bool) or not isinstance(device, int) or device < 0):
         raise ValueError("backend_options.device must be a nonnegative integer")
-    return MappingProxyType({"precision": precision, "workspace_bytes": workspace, "device": device})
+    cache = options.get("phase_cache", True)
+    if not isinstance(cache, bool):
+        raise ValueError("backend_options.phase_cache must be a boolean")
+    return MappingProxyType({"precision": precision, "workspace_bytes": workspace, "device": device, "phase_cache": cache})
 
 
 def _checksum(*arrays):
@@ -133,18 +165,23 @@ class PreparedDiffraction:
     backend: object
     options: Mapping
     metadata_json: str
+    f0_model: tuple[np.ndarray, np.ndarray] | None
+    tracking_geometry: Mapping | None
+    _phase_cache: object | None
+    frame_factors: Mapping
+    displacement_A2: np.ndarray
+    scalar_groups: tuple | None
 
     def run(self):
         """Execute the immutable plan and return native arrays."""
-        if self.experiment.observable == "track_bragg":
-            raise NotImplementedError("track_bragg requires the tracked geometry solver")
         started = perf_counter()
         backend = self.backend
         xp = backend.xp
         with backend.context():
             amplitude = direct_amplitudes(
-                backend, self.crystal.positions_A, self.crystal.occupancy, self.crystal.displacement_A2,
+                backend, self.crystal.positions_A, self.crystal.occupancy, self.displacement_A2,
                 self.q_xyz, self.factors, self.options["precision"], self.options["workspace_bytes"],
+                self.f0_model, phase_cache=self._phase_cache, scalar_groups=self.scalar_groups,
             )
             dimension = "ray" if self.experiment.hkl is None else "reflection"
             dims = ("scan", dimension)
@@ -163,6 +200,24 @@ class PreparedDiffraction:
                 )
             variables["valid"] = (dims, xp.ones(amplitude.shape[:2], dtype=bool), {})
             variables["support"] = (dims, xp.ones(amplitude.shape[:2], dtype=bool), {})
+            tracked_coordinates = {}
+            if self.tracking_geometry is not None:
+                fixed = {}
+                for frame, factors in self.frame_factors.items():
+                    fixed[frame] = direct_amplitudes(
+                        backend, self.crystal.positions_A, self.crystal.occupancy, self.displacement_A2,
+                        self.q_xyz, factors, self.options["precision"], self.options["workspace_bytes"],
+                        phase_cache=self._phase_cache,
+                    )
+                    variables[f"F_{frame}"] = (
+                        dims + ("cartesian_out", "cartesian_in"), fixed[frame], {"units": "electron"},
+                    )
+                projected, tracked_coordinates = project_tracked(
+                    backend, variables["F_crystal"][1], self.tracking_geometry,
+                    self.energies, self.experiment, self.angles_deg,
+                    specimen=fixed.get("specimen"), laboratory=fixed.get("lab"),
+                )
+                variables.update(projected)
             backend.synchronize()
         coordinates = {
             "scan": np.arange(len(self.energies)),
@@ -172,6 +227,7 @@ class PreparedDiffraction:
             "xyz": ["x", "y", "z"],
             "cartesian_out": ["x", "y", "z"],
             "cartesian_in": ["x", "y", "z"],
+            **tracked_coordinates,
         }
         if self.experiment.hkl is not None:
             for axis, index in zip("hkl", self.experiment.hkl.T, strict=True):
@@ -194,6 +250,7 @@ class Diffraction:
         self._prepared = None
         self._result = None
         self._timings = {}
+        self._cached_geometry = None
         self.crystal = crystal
         self.experiment = experiment
         self.beam = Beam() if beam is None else beam
@@ -219,6 +276,12 @@ class Diffraction:
         self._backend_options = _options({} if backend_options is None else backend_options)
         self.backend = backend
 
+    @classmethod
+    def from_files(cls, assignments, *, config, experiment, **kwargs):
+        """Resolve a versioned sidecar and construct the same in-memory simulation."""
+        crystal, materials, site_map = build_from_sidecar(assignments)
+        return cls(crystal, materials, site_map, config, experiment=experiment, **kwargs)
+
     def _invalidate(self):
         self._prepared = None
         self._result = None
@@ -234,6 +297,8 @@ class Diffraction:
             raise TypeError("crystal must be a Crystal")
         if hasattr(self, "_assignments"):
             self._validate_sites(value, self._assignments, self._materials)
+        if hasattr(self, "_experiment") and self.experiment.hkl is not None and value.cell_A is None:
+            raise ValueError("experiment.hkl requires crystal.cell_A")
         self._crystal = value
         self._invalidate()
 
@@ -245,6 +310,8 @@ class Diffraction:
     def experiment(self, value):
         if not isinstance(value, Experiment):
             raise TypeError("experiment must be an Experiment")
+        if value.hkl is not None and self.crystal.cell_A is None:
+            raise ValueError("experiment.hkl requires crystal.cell_A")
         self._experiment = value
         self._invalidate()
 
@@ -299,6 +366,8 @@ class Diffraction:
         for name, material in assigned.items():
             if material not in materials:
                 raise ValueError(f"assignments[{name!r}] refers to unknown material {material}")
+            if materials[material].optical_constants.scope == "bulk":
+                raise ValueError(f"assignments[{name!r}] cannot use a bulk optical response")
 
     @property
     def config(self):
@@ -360,25 +429,81 @@ class Diffraction:
     def backend_timings(self):
         return MappingProxyType(dict(self._timings))
 
-    def _sample_materials(self, energies):
+    def update_material(self, material):
+        """Atomically replace one registered material while retaining site assignments."""
+        if not isinstance(material, Material) or material.materialID not in self.materials:
+            raise ValueError("material must be a Material with an existing materialID")
+        registry = MappingProxyType(dict(self.materials) | {material.materialID: material})
+        self._validate_sites(self.crystal, self.assignments, registry)
+        self._sample_factors(self.Energies, registry=registry)
+        self._materials = registry
+        self._invalidate()
+
+    def update_Q(self, materialID, *, Q, weight, isotropic, coefficient):
+        """Replace one material with an explicit weighted Q tensor response."""
+        if materialID not in self.materials:
+            raise ValueError(f"unknown materialID {materialID!r}")
+        original = self.materials[materialID]
+        optics = original.optical_constants
+        tensor = combine_tensors(isotropic, np.asarray(coefficient)[..., None], [moment_from_Q(Q, weight)])
+        updated = OpticalConstants(
+            optics.energy_eV, tensor, kind=optics.kind, scope=optics.scope, quantity=optics.quantity,
+            intervals_eV=optics.intervals_eV, valid_nodes=optics.valid_nodes,
+            energy_offset_eV=optics.energy_offset_eV,
+            metadata=optics.metadata | {"representation": "symmetric", "orientation": "explicit weighted Q"},
+        )
+        self.update_material(Material(original.materialID, original.name, updated))
+
+    def update_S(self, materialID, *, S, axis, weight, isotropic, coefficient):
+        """Replace a material response with a declared uniaxial second moment."""
+        self.update_Q(
+            materialID, Q=uniaxial_Q(axis, S), weight=weight, isotropic=isotropic, coefficient=coefficient,
+        )
+
+    def _sample_materials(self, energies, registry=None):
         values = {}
+        registry = self.materials if registry is None else registry
         for site, key in self.assignments.by_site.items():
             if key not in values:
-                optics = self.materials[key].optical_constants
+                optics = registry[key].optical_constants
+                if optics.scope == "bulk":
+                    raise ValueError(f"assignments[{site!r}] cannot use a bulk optical response")
                 try:
                     values[key] = optics.at(energies)
                 except ValueError as exc:
                     raise ValueError(f"Energies for site {site!r}, material {key}: {exc}") from exc
         return values
 
-    def _sample_factors(self, energies):
-        values = self._sample_materials(energies)
-        if any(value.ndim == 3 for value in values.values()):
-            values = {
-                key: value if value.ndim == 3 else value[:, None, None] * np.eye(3)
-                for key, value in values.items()
-            }
-        return np.stack([values[self.assignments.by_site[site]] for site in self.crystal.site_ids], axis=1)
+    def _sample_factors(self, energies, *, registry=None):
+        values = self._sample_materials(energies, registry=registry)
+        return orient_site_factors(self.crystal, self.assignments, values)
+
+    def _f0_model(self):
+        mode = self.experiment.f0_mode
+        if mode == "as_tabulated":
+            return None
+        table = np.zeros((len(self.crystal.site_ids), 9))
+        offsets = np.zeros(len(table))
+        elements = {}
+        for index, (site, element) in enumerate(zip(self.crystal.site_ids, self.crystal.elements, strict=True)):
+            optics = self.materials[self.assignments.by_site[site]].optical_constants
+            kind = optics.kind
+            if kind == "custom" or (kind == "forward_total" and mode == "forward"):
+                continue
+            if element not in elements:
+                try:
+                    elements[element] = _it92_coefficients(element)
+                except ValueError as exc:
+                    raise ValueError(f"f0 for site {site!r}: {exc}") from exc
+            coeff = elements[element]
+            if mode == "forward":
+                offsets[index] = coeff[:4].sum() + coeff[8]
+            else:
+                table[index] = coeff
+                offsets[index] = coeff[8] if kind == "anomalous_correction" else -coeff[:4].sum()
+        if not np.any(table) and not np.any(offsets):
+            return None
+        return frozen(table), frozen(offsets)
 
     def validate_all(self, quiet=True):
         """Validate the full current energy, material and geometry plan."""
@@ -400,7 +525,49 @@ class Diffraction:
             if self.crystal.cell_A is None:
                 raise ValueError("experiment.hkl requires crystal.cell_A")
             q_xyz = frozen(reciprocal_vectors(self.crystal.cell_A, self.experiment.hkl))
-        factors = frozen(self._sample_factors(energies))
+        factors, frame_factors = self._sample_factors(energies)
+        factors = frozen(factors)
+        if frame_factors and self.experiment.observable != "track_bragg":
+            raise ValueError("specimen and lab tensor assignments require a tracked laboratory pose")
+        frame_factors = MappingProxyType({key: frozen(value) for key, value in frame_factors.items()})
+        f0_model = self._f0_model()
+        scalar_groups = None
+        if factors.ndim == 2:
+            by_material = {}
+            for index, site in enumerate(self.crystal.site_ids):
+                by_material.setdefault(self.assignments.by_site[site], []).append(index)
+            if len(by_material) < len(self.crystal.site_ids):
+                scalar_groups = tuple(tuple(group) for group in by_material.values())
+        tracking_geometry = None
+        if self.experiment.observable == "track_bragg":
+            geometry = prepare_tracking(
+                self.crystal, q_xyz, energies, self.experiment, self.beam, self.texture, angles,
+            )
+            tracking_geometry = MappingProxyType({
+                name: None if value is None else frozen(value) for name, value in geometry.items()
+            })
+        displacement = self.crystal.displacement_A2
+        if not self.experiment.apply_displacements:
+            displacement = frozen(np.zeros_like(displacement))
+        geometry_digest = _checksum(
+            self.crystal.positions_A, self.crystal.occupancy, displacement, q_xyz,
+        )
+        key = (
+            "direct-phase-v1", self.backend, self._backend.device, self.backend_options["precision"],
+            self.backend_options["workspace_bytes"], self.backend_options["phase_cache"], geometry_digest,
+        )
+        reused_phase = self._cached_geometry is not None and self._cached_geometry[0] == key
+        if reused_phase:
+            phases = self._cached_geometry[1]
+        elif self.backend_options["phase_cache"]:
+            phases = build_phase_cache(
+                self._backend, self.crystal.positions_A, self.crystal.occupancy, displacement,
+                q_xyz, self.backend_options["precision"], self.backend_options["workspace_bytes"],
+            )
+            self._cached_geometry = key, phases
+        else:
+            phases = None
+        polarization = self.beam.polarization
         metadata = {
             "schema_version": 1,
             "package_version": __version__,
@@ -409,25 +576,37 @@ class Diffraction:
             "wavelength_A": wavelength_A(energies).tolist(),
             "EAngleRotation_deg": self.EAngleRotation,
             "k_in": self.beam.k_in.tolist(),
-            "incident_jones_real": self.beam.polarization.real.tolist(),
-            "incident_jones_imag": self.beam.polarization.imag.tolist(),
+            "incident_jones_real": None if polarization is None else polarization.real.tolist(),
+            "incident_jones_imag": None if polarization is None else polarization.imag.tolist(),
+            "jones_handedness": "exp(-i omega t); s=k_in x plane_direction; p=s x k",
+            "plane_direction": None if tracking_geometry is None else tracking_geometry["plane"].tolist(),
             "sample_rotation": self.texture.rotation.tolist(),
             "observable": self.experiment.observable,
             "solver": self.experiment.solver,
+            "f0_mode": self.experiment.f0_mode,
+            "apply_displacements": bool(self.experiment.apply_displacements),
+            "f0_table": None if f0_model is None else "Gemmi IT92 neutral atoms",
+            "structure_source_sha256": None if self.crystal.provenance is None else self.crystal.provenance.source_sha256,
             "backend": self.backend_info,
             "backend_options": dict(self.backend_options),
             "convention": "exp(-i omega t); q=k_out-k_in; exp(-i q.r); f1-i*f2",
             "site_ids": self.crystal.site_ids,
             "assignments": {site: int(key) for site, key in self.assignments.by_site.items()},
-            "geometry_sha256": _checksum(
-                self.crystal.positions_A, self.crystal.occupancy, self.crystal.displacement_A2, q_xyz
-            ),
-            "response_sha256": _checksum(energies, factors),
+            "site_frames": {site: frame.tolist() for site, frame in self.assignments.frames.items()},
+            "tensor_frames": dict(self.assignments.tensor_frames),
+            "optics_sources": {
+                str(key): material.optical_constants.metadata.get("response", material.name)
+                for key, material in self.materials.items()
+            },
+            "geometry_sha256": geometry_digest,
+            "phase_cache": {"algorithm": key[0], "cached": phases is not None, "reused": phases is not None and reused_phase},
+            "scalar_material_groups": None if scalar_groups is None else len(scalar_groups),
+            "response_sha256": _checksum(energies, factors, *frame_factors.values()),
             "timings_s": {"prepare": perf_counter() - started},
         }
         self._prepared = PreparedDiffraction(
             self.crystal, self.experiment, self.beam, self.texture, energies, angles, q_xyz, factors,
-            self._backend, self.backend_options, json.dumps(metadata, sort_keys=True),
+            self._backend, self.backend_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases, frame_factors, displacement, scalar_groups,
         )
         return self._prepared
 
@@ -474,8 +653,9 @@ class Diffraction:
         write_run_config(self.scattering_data.provenance, path)
 
     def release_runtime(self, preserve_cache=True):
-        """Detach the current result and optionally discard the prepared host plan."""
+        """Detach the result, release cached device references and optionally clear the CPU plan."""
         self._result = None
         self._timings = {}
-        if not preserve_cache:
+        if not preserve_cache or self._backend.device is not None:
             self._prepared = None
+            self._cached_geometry = None

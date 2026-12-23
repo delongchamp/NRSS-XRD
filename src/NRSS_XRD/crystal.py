@@ -18,10 +18,11 @@ class Crystal:
     displacement_A2: np.ndarray
     cell_A: np.ndarray | None
     fractional: np.ndarray | None
+    provenance: object | None
 
     def __init__(
         self, positions, *, unit="A", site_ids=None, elements=None, occupancy=None,
-        displacement_A2=None, B_iso_A2=None, cell=None, fractional=False,
+        displacement_A2=None, B_iso_A2=None, cell=None, fractional=False, provenance=None,
     ):
         matrix = cell_matrix(cell, unit) if cell is not None else None
         coordinates = real_array(positions, "positions")
@@ -63,6 +64,7 @@ class Crystal:
                 raise ValueError("displacement_A2 must be symmetric in Cartesian coordinates")
             if np.any(np.linalg.eigvalsh(covariance) < -1e-13):
                 raise ValueError("displacement_A2 must be positive semidefinite")
+        object.__setattr__(self, "provenance", provenance)
         object.__setattr__(self, "positions_A", frozen(cartesian))
         object.__setattr__(self, "site_ids", labels)
         object.__setattr__(self, "elements", species)
@@ -75,3 +77,19 @@ class Crystal:
     def from_arrays(cls, positions, **kwargs):
         """Construct a finite or periodic crystal from site arrays."""
         return cls(positions, **kwargs)
+
+    @classmethod
+    def from_cif(cls, path, *, symmetry="expand", x_hkl=None, z_uvw=None, block_name=None):
+        """Read a CIF and record parent labels, symmetry mates and input provenance."""
+        from .cif import read_cif
+
+        return read_cif(path, symmetry=symmetry, x_hkl=x_hkl, z_uvw=z_uvw, block_name=block_name)
+
+    @classmethod
+    def from_file(cls, path, **kwargs):
+        """Read a CIF structure from a path."""
+        from pathlib import Path
+
+        if Path(path).suffix.lower() != ".cif":
+            raise ValueError("Crystal.from_file currently accepts .cif")
+        return cls.from_cif(path, **kwargs)

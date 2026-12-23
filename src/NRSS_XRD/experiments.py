@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .conventions import frozen, real_array, reciprocal_A, unit_vector
+from .polarization import analyzer_weights, coherency_matrices, polarization_vectors
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
@@ -12,18 +13,29 @@ class Beam:
     """Incident propagation direction and one transverse Jones vector in lab XYZ."""
 
     k_in: np.ndarray
-    polarization: np.ndarray
+    polarization: np.ndarray | None
+    explicit_fields: np.ndarray | None
+    coherencies: np.ndarray | None
 
-    def __init__(self, k_in=(0, 0, 1), polarization=(1, 0, 0)):
-        direction = unit_vector(k_in, "k_in")
-        field = np.asarray(polarization)
-        if field.shape != (3,) or field.dtype.kind not in "fiuc" or not np.all(np.isfinite(field)):
-            raise ValueError("polarization must be a finite real or complex Cartesian vector")
-        norm = np.linalg.norm(field)
-        if not np.isfinite(norm) or norm == 0 or abs(direction @ field) > 1e-12 * norm:
-            raise ValueError("polarization must be nonzero and transverse to k_in")
-        object.__setattr__(self, "k_in", frozen(direction))
-        object.__setattr__(self, "polarization", frozen(np.asarray(field, complex) / norm))
+    def __init__(self, k_in=(0, 0, 1), polarization=None, *, fields=None, coherency=None):
+        direction = frozen(unit_vector(k_in, "k_in"))
+        if sum(value is not None for value in (polarization, fields, coherency)) > 1:
+            raise ValueError("select one of polarization, fields and coherency")
+        reference, fixed, density = None, None, None
+        if fields is not None:
+            fixed = polarization_vectors(direction, fields)
+        elif coherency is not None:
+            density = coherency_matrices(direction, coherency)
+        else:
+            state = (1, 0, 0) if polarization is None else polarization
+            reference = polarization_vectors(direction, state)
+            if len(reference) != 1:
+                raise ValueError("polarization must be one Cartesian vector; use fields for multiple vectors")
+            reference = reference[0]
+        object.__setattr__(self, "k_in", direction)
+        object.__setattr__(self, "polarization", reference)
+        object.__setattr__(self, "explicit_fields", fixed)
+        object.__setattr__(self, "coherencies", density)
 
     @classmethod
     def grazing(cls, incidence_deg, polarization="s"):
@@ -42,6 +54,10 @@ class Beam:
 
     def fields(self, angles_deg):
         """Rotate the Jones field actively around k_in for each scan-independent channel."""
+        if self.explicit_fields is not None or self.coherencies is not None:
+            if np.any(np.asarray(angles_deg) != 0) or len(angles_deg) != 1:
+                raise ValueError("explicit fields or coherencies require the single-angle default EAngleRotation")
+            return self.explicit_fields
         angle = np.deg2rad(angles_deg)
         return np.cos(angle)[:, None] * self.polarization + np.sin(angle)[:, None] * np.cross(
             self.k_in, self.polarization
@@ -67,8 +83,17 @@ class Experiment:
     q_xyz: np.ndarray | None = None
     hkl: np.ndarray | None = None
     roll_zero_uvw: np.ndarray | None = None
+    f0_mode: str = "finite_q"
+    plane_direction: np.ndarray | None = None
+    analyzer_weights: np.ndarray | None = None
+    normalize_at_eV: float | None = None
+    apply_displacements: bool = True
 
     def __post_init__(self):
+        if not isinstance(self.apply_displacements, (bool, np.bool_)):
+            raise ValueError("apply_displacements must be boolean")
+        if self.f0_mode not in ("finite_q", "forward", "as_tabulated"):
+            raise ValueError("f0_mode must be finite_q, forward or as_tabulated")
         if self.solver != "born":
             raise ValueError("solver must be 'born' for direct structure factors")
         if self.observable == "at_q":
@@ -86,23 +111,43 @@ class Experiment:
                 raise ValueError("hkl=(0, 0, 0) has no reflection; use at_q for the forward factor")
             if self.observable == "track_bragg":
                 object.__setattr__(self, "roll_zero_uvw", frozen(unit_vector(self.roll_zero_uvw, "roll_zero_uvw")))
+                if self.plane_direction is not None:
+                    object.__setattr__(self, "plane_direction", frozen(unit_vector(self.plane_direction, "plane_direction")))
+                weights = (1, 1) if self.analyzer_weights is None else self.analyzer_weights
+                object.__setattr__(self, "analyzer_weights", analyzer_weights(weights))
+                if self.normalize_at_eV is not None:
+                    normalizer = real_array(self.normalize_at_eV, "normalize_at_eV")
+                    if normalizer.ndim != 0 or normalizer <= 0:
+                        raise ValueError("normalize_at_eV must be a positive energy")
+                    object.__setattr__(self, "normalize_at_eV", float(normalizer))
         else:
             raise ValueError(f"unknown experiment observable {self.observable!r}")
 
     @classmethod
-    def at_q(cls, q_xyz, *, unit="A^-1", solver="born"):
+    def at_q(cls, q_xyz, *, unit="A^-1", solver="born", f0_mode="finite_q", apply_displacements=True):
         """Evaluate amplitude at signed Cartesian q samples in crystal coordinates."""
-        return cls("at_q", solver, reciprocal_A(q_xyz, unit))
+        return cls("at_q", solver, reciprocal_A(q_xyz, unit), f0_mode=f0_mode, apply_displacements=apply_displacements)
 
     @classmethod
-    def structure_factors(cls, hkl, *, solver="born"):
+    def structure_factors(cls, hkl, *, solver="born", f0_mode="finite_q", apply_displacements=True):
         """Evaluate amplitude at signed reciprocal lattice indices."""
-        return cls("structure_factors", solver, hkl=hkl)
+        return cls("structure_factors", solver, hkl=hkl, f0_mode=f0_mode, apply_displacements=apply_displacements)
 
     @classmethod
-    def track_bragg(cls, hkl, *, roll_zero_uvw, solver="born"):
-        """Describe a separate tracked Bragg observation per signed reflection."""
-        return cls("track_bragg", solver, hkl=hkl, roll_zero_uvw=roll_zero_uvw)
+    def track_bragg(
+        cls, hkl, *, roll_zero_uvw, plane_direction=None, analyzer_weights=None,
+        normalize_at_eV=None, solver="born", f0_mode="finite_q", apply_displacements=True,
+    ):
+        """Track signed reflections in a fixed laboratory scattering plane.
+
+        The plane direction points towards the outgoing arm at low 2θ.
+        roll_zero_uvw is projected into the pole-normal plane and aligned to s.
+        """
+        return cls(
+            "track_bragg", solver, hkl=hkl, roll_zero_uvw=roll_zero_uvw,
+            f0_mode=f0_mode, plane_direction=plane_direction,
+            analyzer_weights=analyzer_weights, normalize_at_eV=normalize_at_eV, apply_displacements=apply_displacements,
+        )
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)

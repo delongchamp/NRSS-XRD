@@ -17,3 +17,9 @@ Run `python examples/signed_dimer.py` for a two-site example. Create a `Crystal`
 Use `run(return_xarray=False)` for a `DiffractionResult` with native arrays in `.native` and a host copy via `.to_xarray()`. By default `release_runtime()` detaches the result and keeps the captured host plan. Use `preserve_cache=False` to discard that plan as well.
 
 `to_netcdf(path)` and `read_netcdf(path)` round-trip complex data as paired real and imaginary variables. `write_run_config(path)` and `read_run_config(path)` store and verify run metadata. The diffraction phase is `exp(-i q·r)`, with `q = k_out - k_in`. Tabulated electron factors enter as `f1 - i f2` in this convention.
+
+## Crystallographic and optical files
+
+`Crystal.from_cif` expands explicit or declared symmetry and records the parent label, operations, disorder group and source SHA-256. Use `x_hkl` and `z_uvw` together to define orthogonal Cartesian axes for site tensors. `select_reflections` returns signed indices, geometric coverage and scalar absence diagnostics.
+
+See the [optical archive and site inputs](docs/optical_inputs.rst), [external comparison procedure](docs/comparison.rst) and [API reference](docs/api.rst).
