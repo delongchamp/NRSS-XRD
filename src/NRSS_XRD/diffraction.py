@@ -23,7 +23,7 @@ from .panel_solve import PanelPreparation, prepare_panel, run_panel
 from .qualification import recipe_scope, selected_contraction
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
-from .tracking import prepare_tracking, project_tracked
+from .tracking import finish_tracking, prepare_tracking, project_tracked
 from .tensors import combine_tensors, moment_from_Q, uniaxial_Q
 
 __all__ = [
@@ -237,16 +237,20 @@ class PreparedDiffraction:
                     )
                 projected, tracked_coordinates = project_tracked(
                     backend, variables["F_crystal"][1], self.tracking_geometry,
-                    self.energies, self.experiment, self.angles_deg,
+                    self.experiment, self.angles_deg,
                     specimen=fixed.get("specimen"), laboratory=fixed.get("lab"),
                 )
                 variables.update(projected)
+                finish_tracking(xp, variables, tracked_coordinates, self.energies, self.experiment)
             backend.synchronize()
+        paired = self.experiment.friedel_weight is not None
+        directions = self.q_xyz.reshape(-1, 2, 3) if paired else self.q_xyz
+        q_dims = (dimension, "friedel_sign", "xyz") if paired else (dimension, "xyz")
         coordinates = {
             "scan": np.arange(len(self.energies)),
             "energy_eV": ("scan", self.energies, {"units": "eV"}),
-            dimension: np.arange(len(self.q_xyz)),
-            "q_xyz": ((dimension, "xyz"), self.q_xyz, {"units": "A^-1", "frame": "crystal"}),
+            dimension: np.arange(len(directions)),
+            "q_xyz": (q_dims, directions, {"units": "A^-1", "frame": "crystal"}),
             "xyz": ["x", "y", "z"],
             "cartesian_out": ["x", "y", "z"],
             "cartesian_in": ["x", "y", "z"],
@@ -551,7 +555,7 @@ class Diffraction:
         else:
             if self.crystal.cell_A is None:
                 raise ValueError("experiment.hkl requires crystal.cell_A")
-            q_xyz = frozen(reciprocal_vectors(self.crystal.cell_A, self.experiment.hkl))
+            q_xyz = frozen(reciprocal_vectors(self.crystal.cell_A, self.experiment.signed_hkl))
         factors, frame_factors = self._sample_factors(energies)
         factors = frozen(factors)
         if frame_factors and self.experiment.observable not in ("track_bragg", "fixed_panel"):
@@ -661,6 +665,13 @@ class Diffraction:
             "response_sha256": response_digest,
             "timings_s": {"prepare": perf_counter() - started},
         }
+        if tracking_geometry is not None:
+            weight = self.experiment.friedel_weight
+            metadata["friedel"] = {
+                "mode": "signed" if weight is None else "paired",
+                "weight": weight, "hkl": self.experiment.hkl.tolist(),
+                "roll_zero_uvw": self.experiment.roll_zero_uvw.tolist(),
+            }
         self._prepared = PreparedDiffraction(
             self.crystal, self.experiment, self.beam, self.texture, energies, angles, q_xyz, factors,
             self._backend, execution_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases,

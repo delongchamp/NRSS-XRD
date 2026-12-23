@@ -61,7 +61,7 @@ def tracked_power(crystal, energies, h, amplitude, incidence, beta):
     point = Crystal([[0, 0, 0]], cell=crystal.cell_A, site_ids=["cell"])
     material = Material(1, "whole cell", OpticalConstants(energies, amplitude))
     experiment = Experiment.track_bragg(
-        [h, 0, 0], roll_zero_uvw=[0, 0, 1], roll_angles_deg=np.arange(6) * 60,
+        [h, 0, 0], friedel_weight=None, roll_zero_uvw=[0, 0, 1], roll_angles_deg=np.arange(6) * 60,
     )
     simulation = Diffraction(
         point, {1: material}, {"cell": 1}, {"Energies": energies}, experiment=experiment,
@@ -106,7 +106,7 @@ def sulfur_control(crystal, energies, optical, hkl=(1, 0, 0)):
     assignment = {site: elements[el] for site, el in zip(crystal.site_ids, crystal.elements, strict=True)} | {"TFSI_S": 4}
     frames = {site: euler_zyz(30, 0, 0) for site, material in assignment.items() if material == 3}
     model = Diffraction(extended, responses, SiteMap(assignment, frames=frames), {"Energies": energies},
-                        experiment=Experiment.track_bragg(hkl, roll_zero_uvw=(0, 0, 1)), beam=Beam.grazing(1.6, "p"))
+                        experiment=Experiment.track_bragg(hkl, friedel_weight=None, roll_zero_uvw=(0, 0, 1)), beam=Beam.grazing(1.6, "p"))
     shifted = model.run().I_raw.values[:, 0, 0]
     model.update_material(Material(4, "illustrative TFSI sulfur", OpticalConstants.constant(0)))
     reference = model.run().I_raw.values[:, 0, 0]

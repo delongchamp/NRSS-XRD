@@ -1,6 +1,8 @@
 """Immutable experiment descriptions and fixed laboratory polarization."""
 
 from dataclasses import dataclass
+from typing import Literal
+import warnings
 
 import numpy as np
 
@@ -98,8 +100,20 @@ class Experiment:
     specimen_rotation: np.ndarray | None = None
     domain: FiniteDomain | None = None
     analyzer_basis: str | np.ndarray | None = None
+    friedel_weight: float | None | Literal["auto"] = "auto"
 
     def __post_init__(self):
+        weight = self.friedel_weight
+        if isinstance(weight, str) and weight == "auto":
+            weight = 0.5 if self.observable == "track_bragg" else None
+        if weight is not None:
+            if self.observable != "track_bragg":
+                raise ValueError("friedel_weight applies only to track_bragg")
+            weight = real_array(weight, "friedel_weight")
+            if weight.ndim or not 0 <= weight <= 1:
+                raise ValueError("friedel_weight must be a scalar in [0, 1] or None for signed scans")
+            weight = float(weight)
+        object.__setattr__(self, "friedel_weight", weight)
         if not isinstance(self.apply_displacements, (bool, np.bool_)):
             raise ValueError("apply_displacements must be boolean")
         if self.f0_mode not in ("finite_q", "forward", "as_tabulated"):
@@ -128,6 +142,20 @@ class Experiment:
             if np.any(np.all(self.hkl == 0, axis=1)):
                 raise ValueError("hkl=(0, 0, 0) has no reflection; use at_q for the forward factor")
             if self.observable == "track_bragg":
+                if self.friedel_weight is not None:
+                    # Select exactly one representative per pair in input order.
+                    # Keep different orders, even when they have the same spacing.
+                    representatives = {}
+                    for row in self.hkl:
+                        if tuple(-row) not in representatives:
+                            representatives.setdefault(tuple(row), row)
+                    if len(representatives) < len(self.hkl):
+                        warnings.warn(
+                            "Repeated reflections or Friedel mates grouped by first occurrence. "
+                            "Use friedel_weight=None for separate signed rows.",
+                            UserWarning, stacklevel=3,
+                        )
+                        object.__setattr__(self, "hkl", frozen(list(representatives.values())))
                 object.__setattr__(self, "roll_zero_uvw", frozen(unit_vector(self.roll_zero_uvw, "roll_zero_uvw")))
                 angles = np.atleast_1d(real_array(
                     [0.] if self.roll_angles_deg is None else self.roll_angles_deg, "roll_angles_deg",
@@ -168,6 +196,13 @@ class Experiment:
         elif self.analyzer_basis is not None:
             raise ValueError("analyzer_basis requires a tracked reflection or fixed panel")
 
+    @property
+    def signed_hkl(self):
+        """Return the solve order, interleaving each paired index with its negative."""
+        if self.friedel_weight is None:
+            return self.hkl
+        return frozen(np.stack([self.hkl, -self.hkl], axis=1).reshape(-1, 3))
+
     @classmethod
     def at_q(cls, q_xyz, *, unit="A^-1", solver="born", f0_mode="finite_q", apply_displacements=True, domain=None):
         """Evaluate amplitude at signed Cartesian q samples in crystal coordinates."""
@@ -183,8 +218,20 @@ class Experiment:
         cls, hkl, *, roll_zero_uvw, plane_direction=None, analyzer_weights=None,
         normalize_at_eV=None, solver="born", f0_mode="finite_q", apply_displacements=True,
         roll_angles_deg=None, roll_weights=None, roll_method="explicit", domain=None, analyzer_basis=None,
+        friedel_weight=0.5,
     ):
-        """Track signed reflections in a fixed laboratory scattering plane.
+        """Track reflections in a fixed laboratory scattering plane.
+
+        By default two equally populated grains bring hkl and -hkl onto
+        the same outgoing ray. Set ``friedel_weight=w`` to give the first
+        listed member weight w and its opposite 1-w. Repeated pairs yield
+        one row. The same roll distribution applies about each signed pole.
+        ``I_signed`` retains the two projected powers on ``friedel_sign``.
+        ``I_raw`` and ``I_analyzed`` mix powers before energy normalization.
+        Amplitudes and poses remain separate on the sign axis.
+
+        Use ``friedel_weight=None`` for the original signed rows, including
+        repeated indices. This also avoids computing the opposite pose.
 
         The plane direction points towards the outgoing arm at low 2θ.
         roll_zero_uvw is projected into the pole-normal plane and aligned to s.
@@ -199,7 +246,7 @@ class Experiment:
             f0_mode=f0_mode, plane_direction=plane_direction,
             analyzer_weights=analyzer_weights, normalize_at_eV=normalize_at_eV, apply_displacements=apply_displacements,
             roll_angles_deg=roll_angles_deg, roll_weights=roll_weights, roll_method=roll_method, domain=domain,
-            analyzer_basis=analyzer_basis,
+            analyzer_basis=analyzer_basis, friedel_weight=friedel_weight,
         )
 
     @classmethod

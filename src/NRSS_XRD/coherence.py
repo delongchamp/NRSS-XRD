@@ -115,9 +115,20 @@ def partially_coherent_intensity(site_amplitudes, *, beam=None, specimen=None):
 def binary_occupation_intensity(base_amplitude, occupied_increment, probability, *, lag_one_correlation=0):
     """Intensity for a stationary binary Markov chain over the final site axis.
 
-    ``occupied_increment`` gives the phased complex difference from the
-    unoccupied state in each cell. ``base_amplitude`` gives the total amplitude
-    when every cell is unoccupied. Correlation zero gives independent cells.
+    Supply the complex total for the all-zero configuration as
+    ``base_amplitude``. Each entry of ``occupied_increment`` is the phased
+    change on switching that cell from zero to one. The two states can
+    be vacant and occupied, or left and right at fixed loading. The last
+    axis must follow the spatial sequence. Leading axes can represent
+    energies, rays and projected polarization channels.
+
+    The stationary state-one probability is p. The lag-m covariance
+    is p(1-p) times rho**m with rho = lag_one_correlation. Zero gives
+    independent cells, one gives a mixture of the two uniform domains
+    and negative values favor alternation. The result includes the
+    mean-density intensity and the variance. This NumPy calculation
+    assumes a coherent chain and returns one power per leading index.
+    Add independent outgoing polarization powers after this call.
     """
     increment = np.asarray(occupied_increment, dtype=complex)
     base = np.asarray(base_amplitude, dtype=complex)

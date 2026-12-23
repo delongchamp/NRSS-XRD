@@ -12,6 +12,11 @@ Use ``pip install NRSS-XRD[tutorials,md]`` for the full CPU teaching environment
 
 The lessons cover the first signed structure factor, sulfur optics, pole and texture, signed scalar and Debye interference, thin-film panels, pgBTTT ensembles, coherence, layered fields, and timing. Set ``NRSS_XRD_BUILD_PACKET`` to the extracted build packet to include the supplied P3HT spectra and CIF. Set ``NRSS_XRD_PGBTTT_MODELS`` to the generated full q-profile archive to inspect the two sets of seeds. The training examples label their synthetic inputs and link to the maintained replay commands for exact packet fixtures.
 
+Friedel pair exercises
+----------------------
+
+Start with lesson 03. Compare the signed intensities 4 and 0 with the equal-grain mean 2 and the mirror-cell result 1. Vary the population separately from the two site occupancies. Lesson 01 retains the signed sulfur tensors while averaging projected signals. Lessons 02 and 04 distinguish pole populations from fixed pixels. Lesson 05 combines the raw powers across signs and snapshots. Lesson 06 varies the side correlation and plots its scattering between Bragg orders. Lesson 07 demonstrates coherent paths within a grain and incoherent addition across reversed grain orientations. See :doc:`tracked` for the signed compatibility setting.
+
 From the source checkout, ``scripts/run_tutorials.py`` runs the installed notebooks in fresh kernels. Each lesson writes labeled numerical products in its working directory. Add ``--html`` with nbconvert installed to save HTML too. Set ``NRSS_XRD_TUTORIAL_CUDA=1`` on a CUDA device to include CuPy in the layered and prepared-execution lessons.
 
 .. autofunction:: NRSS_XRD.tutorials.list

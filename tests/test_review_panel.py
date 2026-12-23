@@ -89,7 +89,7 @@ def test_tracked_jones_reproject_while_preserving_power():
     materials = {1: Material(1, "a", OpticalConstants.constant(tensor))}
 
     def solve(selection):
-        experiment = Experiment.track_bragg([[1, 0, 0], [-1, 0, 0]], roll_zero_uvw=(0, 1, 0),
+        experiment = Experiment.track_bragg([[1, 0, 0], [-1, 0, 0]], friedel_weight=None, roll_zero_uvw=(0, 1, 0),
                                             plane_direction=(0, 0, 1), analyzer_basis=selection)
         return Diffraction(crystal, materials, {"a": 1}, {"Energies": [2477.5]}, beam=beam, experiment=experiment).run()
 

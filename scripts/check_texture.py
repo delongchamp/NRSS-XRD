@@ -10,7 +10,7 @@ from NRSS_XRD import Beam, Diffraction, Experiment, SiteMap, euler_zyz
 
 def experiment(angles, method="explicit"):
     return Experiment.track_bragg(
-        [1, 0, 0], roll_zero_uvw=[0, 0, 1], f0_mode="as_tabulated", apply_displacements=False,
+        [1, 0, 0], friedel_weight=None, roll_zero_uvw=[0, 0, 1], f0_mode="as_tabulated", apply_displacements=False,
         roll_angles_deg=angles, roll_method=method,
     )
 

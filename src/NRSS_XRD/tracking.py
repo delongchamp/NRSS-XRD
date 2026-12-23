@@ -19,7 +19,7 @@ def prepare_tracking(crystal, q_xyz, energies, experiment, beam, texture, angles
     source_sigma = source_datum - (source_pole @ source_datum)[:, None] * source_pole
     sigma_norm = np.linalg.norm(source_sigma, axis=1)
     if np.any(sigma_norm <= 1e-12 * np.linalg.norm(source_datum)):
-        bad = experiment.hkl[sigma_norm <= 1e-12 * np.linalg.norm(source_datum)].tolist()
+        bad = experiment.signed_hkl[sigma_norm <= 1e-12 * np.linalg.norm(source_datum)].tolist()
         raise ValueError(f"roll_zero_uvw is parallel to reflection pole(s) {bad}")
     source_sigma /= sigma_norm[:, None]
     source = np.stack([source_pole, np.cross(source_sigma, source_pole), source_sigma], axis=-1)
@@ -94,7 +94,7 @@ def _roll_average(xp, amplitude, pose, basis, fixed, outgoing, fields, density, 
 
 
 def project_tracked(
-    backend, amplitude, geometry, energies, experiment, angles_deg, *, specimen=None, laboratory=None,
+    backend, amplitude, geometry, experiment, angles_deg, *, specimen=None, laboratory=None,
 ):
     """Return tracked Jones and intensity variables and laboratory coordinates."""
     xp = backend.xp
@@ -188,16 +188,55 @@ def project_tracked(
         variables["I_from_mean_f"] = (
             pairs + ("incident",), xp.where(live[..., None], mean_power, xp.nan), {"units": "electron^2"},
         )
+    return variables, coordinates
+
+
+def _split_sign(spec, *, shared=False):
+    """Unpack the adjacent signed solves without copying device data."""
+    dims, values, *attrs = spec
+    if dims[:2] != ("scan", "reflection"):
+        return spec
+    if shared:
+        return (dims, values[:, ::2], *attrs)
+    shape = (values.shape[0], values.shape[1] // 2, 2, *values.shape[2:])
+    return (dims[:2] + ("friedel_sign",) + dims[2:], values.reshape(shape), *attrs)
+
+
+def finish_tracking(xp, variables, coordinates, energies, experiment):
+    """Mix independent grain powers on the active backend, then normalize."""
+    w = experiment.friedel_weight
+    if w is not None:
+        # Both poses have identical elastic accessibility and lab rays.
+        # Keep the signed Jones channels, amplitudes and crystal poses intact.
+        shared = {"valid", "support", "analyzer_basis_xyz"}
+        for name, spec in variables.items():
+            variables[name] = _split_sign(spec, shared=name in shared)
+        for name, spec in coordinates.items():
+            if isinstance(spec, tuple) and isinstance(spec[0], tuple):
+                coordinates[name] = _split_sign(spec, shared=name in {"bragg_angle_deg", "k_out_unit", "q_lab_xyz"})
+        coordinates["friedel_sign"] = [1, -1]
+        coordinates["friedel_probability"] = ("friedel_sign", [w, 1 - w])
+        for name in ("I_raw", "I_analyzed", "I_from_mean_f"):
+            if name not in variables:
+                continue
+            variables["I_signed" if name == "I_raw" else name + "_signed"] = variables[name]
+            dims, values, attrs = variables[name]
+            if w == 1 or w == 0:
+                mixed = values[:, :, 0 if w == 1 else 1]
+            else:
+                mixed = w * values[:, :, 0] + (1 - w) * values[:, :, 1]
+            variables[name] = (dims[:2] + dims[3:], mixed, dict(attrs, friedel_weight=w))
     if experiment.normalize_at_eV is not None:
         matches = np.flatnonzero(energies == experiment.normalize_at_eV)
         if len(matches) != 1:
             raise ValueError("normalize_at_eV must occur exactly once within Energies")
         index = matches[0]
+        dims, total, _ = variables["I_raw"]
+        live = variables["valid"][1]
         denominator = total[index]
         supported = live[index, :, None] & (denominator > 0)
         quotient = total / xp.where(supported, denominator, 1)
         variables["I_norm"] = (
-            pairs + ("incident",), xp.where(live[..., None] & supported, quotient, xp.nan),
+            dims, xp.where(live[..., None] & supported, quotient, xp.nan),
             {"units": "1", "reference_eV": experiment.normalize_at_eV},
         )
-    return variables, coordinates

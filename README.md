@@ -18,6 +18,10 @@ Use `run(return_xarray=False)` for a `DiffractionResult` with native arrays in `
 
 `to_netcdf(path)` and `read_netcdf(path)` round-trip complex data as paired real and imaginary variables. `write_run_config(path)` and `read_run_config(path)` store and verify run metadata. The diffraction phase is `exp(-i q·r)`, with `q = k_out - k_in`. Tabulated electron factors enter as `f1 - i f2` in this convention.
 
+## Tracked Friedel pairs
+
+`Experiment.track_bragg([1, 0, 0], roll_zero_uvw=[0, 0, 1])` now returns the equal-population (100) and (−100) intensity in `I_raw`. Inspect both unweighted powers in `I_signed`. Set `friedel_weight=0.75` for a 75:25 population or `friedel_weight=None` for G7 signed arrays. Pairing affects tracked scans only. See [migration and output shapes](docs/tracked.rst) and tutorials 03 and 06.
+
 ## Crystallographic and optical files
 
 `Crystal.from_cif` expands explicit or declared symmetry and records the parent label, operations, disorder group and source SHA-256. Use `x_hkl` and `z_uvw` together to define orthogonal Cartesian axes for site tensors. `select_reflections` returns signed indices, geometric coverage and scalar absence diagnostics.

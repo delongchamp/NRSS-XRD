@@ -78,15 +78,15 @@ def test_explicit_roll_averages_intensity_preserving_fixed_lab_field():
     orders = [[1, 0, 0], [-1, 0, 0]]
     model = Diffraction(crystal, {1: Material(1, "tensor", OpticalConstants.constant(tensor))}, {"atom": 1},
                         {"Energies": [2000, 2477.5]}, beam=beam,
-                        experiment=Experiment.track_bragg(orders, roll_zero_uvw=[0, 0, 1]))
+                        experiment=Experiment.track_bragg(orders, friedel_weight=None, roll_zero_uvw=[0, 0, 1]))
     angles, weights = [0, 37, 149], [0.2, 0.7, 0.1]
     results = []
     for roll_angle in angles:
-        model.experiment = Experiment.track_bragg(orders, roll_zero_uvw=[0, 0, 1], roll_angles_deg=roll_angle)
+        model.experiment = Experiment.track_bragg(orders, friedel_weight=None, roll_zero_uvw=[0, 0, 1], roll_angles_deg=roll_angle)
         ds = model.run()
         results.append(ds)
         np.testing.assert_allclose(np.einsum("erij,rj->eri", ds.sample_rotation, ds.q_xyz), ds.q_lab_xyz, atol=1e-15)
-    model.experiment = Experiment.track_bragg(orders, roll_zero_uvw=[0, 0, 1], roll_angles_deg=angles, roll_weights=weights)
+    model.experiment = Experiment.track_bragg(orders, friedel_weight=None, roll_zero_uvw=[0, 0, 1], roll_angles_deg=angles, roll_weights=weights)
     averaged = model.run()
     expected = sum(weight * item.I_raw for weight, item in zip(weights, results, strict=True))
     np.testing.assert_allclose(averaged.I_raw, expected, atol=2e-14)
@@ -97,15 +97,15 @@ def test_explicit_roll_averages_intensity_preserving_fixed_lab_field():
 
     grid = np.arange(73) * 360 / 73
     masses = np.exp(40 * (np.cos(np.deg2rad(grid - 41)) - 1)) * (1 + 0.9 * np.sin(np.deg2rad(grid * 17)))
-    model.experiment = Experiment.track_bragg(orders, roll_zero_uvw=[0, 0, 1], roll_angles_deg=grid, roll_weights=masses)
+    model.experiment = Experiment.track_bragg(orders, friedel_weight=None, roll_zero_uvw=[0, 0, 1], roll_angles_deg=grid, roll_weights=masses)
     explicit = model.run()
-    model.experiment = Experiment.track_bragg(orders, roll_zero_uvw=[0, 0, 1], roll_angles_deg=grid, roll_weights=masses, roll_method="harmonic")
+    model.experiment = Experiment.track_bragg(orders, friedel_weight=None, roll_zero_uvw=[0, 0, 1], roll_angles_deg=grid, roll_weights=masses, roll_method="harmonic")
     moments = model.run()
     assert moments.roll_method_used.item() == "harmonic"
     np.testing.assert_allclose(moments.I_analyzed, explicit.I_analyzed, atol=2e-14)
     np.testing.assert_allclose(moments.J_mean, explicit.J_mean, atol=2e-14)
-    model.experiment = Experiment.track_bragg(orders[0], roll_zero_uvw=[0, 1, 0], roll_angles_deg=grid - 90, roll_weights=masses)
+    model.experiment = Experiment.track_bragg(orders[0], friedel_weight=None, roll_zero_uvw=[0, 1, 0], roll_angles_deg=grid - 90, roll_weights=masses)
     rebased = model.run()
     np.testing.assert_allclose(rebased.I_raw, explicit.I_raw.isel(reflection=[0]), atol=2e-14)
-    model.experiment = Experiment.track_bragg(orders, roll_zero_uvw=[0, 0, 1], roll_angles_deg=angles, roll_method="harmonic")
+    model.experiment = Experiment.track_bragg(orders, friedel_weight=None, roll_zero_uvw=[0, 0, 1], roll_angles_deg=angles, roll_method="harmonic")
     assert model.run().roll_method_used.item() == "explicit"

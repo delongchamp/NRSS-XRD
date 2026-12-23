@@ -68,7 +68,7 @@ def point_sim(*, beam=None, texture=None, factor=1, frame=None, backend="numpy")
     mapping = SiteMap({"site": 1}, tensor_frames={"site": frame} if frame else None)
     return Diffraction(
         crystal, registry, mapping, {"Energies": [2477.6]},
-        experiment=Experiment.track_bragg([[1, 0, 0], [-1, 0, 0]], roll_zero_uvw=[0, 0, 1]),
+        experiment=Experiment.track_bragg([[1, 0, 0], [-1, 0, 0]], friedel_weight=None, roll_zero_uvw=[0, 0, 1]),
         beam=beam, texture=texture, backend=backend,
     )
 
@@ -77,7 +77,7 @@ def test_tracking_geometry_two_polarizations_and_masks():
     sim = point_sim(beam=Beam.grazing(1.6))
     sim.Energies = [100, 2477.6, 2484]
     sim.EAngleRotation = [0, 90, 90]
-    sim.experiment = Experiment.track_bragg([[1, 0, 0], [-1, 0, 0]], roll_zero_uvw=[0, 0, 1], normalize_at_eV=2477.6)
+    sim.experiment = Experiment.track_bragg([[1, 0, 0], [-1, 0, 0]], friedel_weight=None, roll_zero_uvw=[0, 0, 1], normalize_at_eV=2477.6)
     ds = sim.run()
     np.testing.assert_array_equal(ds.valid[:, 0], [False, True, True])
     assert np.isnan(ds.I_raw[0]).all()

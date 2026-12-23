@@ -91,7 +91,7 @@ def tracked_controls(packet, sidecar, energy, output, *, backend):
     simulation = Diffraction.from_files(
         sidecar, config={"Energies": energy, "EAngleRotation": [0, 90, 90]},
         experiment=Experiment.track_bragg(
-            [[1, 0, 0], [2, 0, 0]], roll_zero_uvw=(0, 0, 1),
+            [[1, 0, 0], [2, 0, 0]], friedel_weight=None, roll_zero_uvw=(0, 0, 1),
             f0_mode="as_tabulated", apply_displacements=False, normalize_at_eV=2470,
         ),
         beam=Beam(polarization=(1, 0, 0)), backend=backend,
