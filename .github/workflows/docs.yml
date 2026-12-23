@@ -12,3 +12,4 @@ jobs:
       - run: uv run --locked sphinx-build -W --keep-going -b linkcheck docs /tmp/nrss-xrd-links
       - run: uv run --locked python examples/signed_dimer.py
       - run: uv run --locked python examples/thiophene_frame.py
+      - run: uv run --locked python examples/panel_texture.py

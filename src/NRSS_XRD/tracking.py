@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from .conventions import cartesian_A, wavelength_A
+from .conventions import cartesian_A, rotation, wavelength_A
 from .polarization import analyzer_vectors, jones_channels, transverse_frame
 
 
@@ -38,10 +38,16 @@ def prepare_tracking(crystal, q_xyz, energies, experiment, beam, texture, angles
     outgoing = analyzer_vectors(k_out, s)
     incoming = analyzer_vectors(beam.k_in, s)
     fields = beam.fields(angles_deg)
+    azimuth = np.deg2rad(np.remainder(experiment.roll_angles_deg, 360))
+    orders = np.arange(1, 5)
+    moments = experiment.roll_weights @ np.exp(1j * azimuth[:, None] * orders)
+    nodes = np.arange(9) * 40.
+    kernel = (1 + 2 * (np.exp(-1j * np.deg2rad(nodes)[:, None] * orders) @ moments).real) / len(nodes)
     return {
         "live": live,
         "theta": theta,
         "pose": pose,
+        "roll_basis": target,
         "specimen_pose": specimen_pose,
         "q_lab": q_lab,
         "k_out": k_out,
@@ -50,7 +56,38 @@ def prepare_tracking(crystal, q_xyz, energies, experiment, beam, texture, angles
         "fields": fields,
         "coherencies": beam.coherencies,
         "plane": tangent,
+        "roll_moments": moments,
+        "harmonic_angles_deg": nodes,
+        "harmonic_kernel": kernel,
     }
+
+
+def project_fields(xp, lab, outgoing, fields, coherencies):
+    """Project pure or mixed incident fields into outgoing transverse intensities."""
+    if fields is not None:
+        jones = jones_channels(xp, lab, fields, outgoing)
+        return jones, xp.abs(jones) ** 2
+    cartesian_jones = outgoing @ lab
+    intensity = xp.einsum("...ai,bij,...aj->...ab", cartesian_jones, coherencies, cartesian_jones.conj()).real
+    return None, xp.maximum(intensity, 0)
+
+
+def _roll_average(xp, amplitude, pose, basis, fixed, outgoing, fields, density, angles, weights):
+    lab = intensity = None
+    for roll_deg, weight in zip(angles, weights, strict=True):
+        if weight == 0:
+            continue
+        grain_pose = pose
+        if roll_deg % 360:
+            roll = xp.asarray(rotation((1, 0, 0), roll_deg), dtype=pose.dtype)
+            grain_pose = (basis @ roll @ basis.swapaxes(-1, -2)) @ pose
+        oriented = grain_pose @ amplitude @ grain_pose.swapaxes(-1, -2)
+        if fixed is not None:
+            oriented += fixed
+        _, grain_intensity = project_fields(xp, oriented, outgoing, fields, density)
+        lab = weight * oriented if lab is None else lab + weight * oriented
+        intensity = weight * grain_intensity if intensity is None else intensity + weight * grain_intensity
+    return lab, intensity
 
 
 def project_tracked(
@@ -60,19 +97,33 @@ def project_tracked(
     xp = backend.xp
     precision = amplitude.real.dtype
     pose = xp.asarray(geometry["pose"], dtype=precision)
-    lab = pose @ amplitude @ pose.swapaxes(-1, -2)
+    target = xp.asarray(geometry["roll_basis"], dtype=precision)
+    fixed = None
     if specimen is not None:
         sample = xp.asarray(geometry["specimen_pose"], dtype=precision)
-        lab += sample @ specimen @ sample.swapaxes(-1, -2)
+        fixed = sample @ specimen @ sample.swapaxes(-1, -2)
     if laboratory is not None:
-        lab += laboratory
+        fixed = laboratory if fixed is None else fixed + laboratory
     outgoing = xp.asarray(geometry["outgoing"], dtype=precision)
     canonical = xp.asarray(geometry["incoming"], dtype=precision)
+    incident = geometry["fields"]
+    fields = None if incident is None else xp.asarray(incident, dtype=amplitude.dtype)
+    density = None if fields is not None else xp.asarray(geometry["coherencies"], dtype=amplitude.dtype)
+    averaged = len(experiment.roll_angles_deg) > 1
+    args = (xp, amplitude, pose, target, fixed, outgoing, fields, density)
+    use_harmonic = experiment.roll_method == "harmonic" and np.count_nonzero(experiment.roll_weights) > 9
+    if use_harmonic:
+        lab, intensity = _roll_average(*args, geometry["harmonic_angles_deg"], geometry["harmonic_kernel"])
+        # The signed quadrature can lose a weak signal to floating-point cancellation.
+        use_harmonic = not bool(xp.any((intensity < 0) | ~xp.isfinite(intensity)))
+    if not use_harmonic:
+        lab, intensity = _roll_average(*args, experiment.roll_angles_deg, experiment.roll_weights)
     base = jones_channels(xp, lab, canonical, outgoing)
     live = xp.asarray(geometry["live"])
     pairs = ("scan", "reflection")
+    basis_name = "J_sp_mean" if averaged else "J_sp"
     variables = {
-        "J_sp": (pairs + ("analyzer", "incoming_basis"), xp.where(live[..., None, None], base, xp.nan), {"units": "electron"}),
+        basis_name: (pairs + ("analyzer", "incoming_basis"), xp.where(live[..., None, None], base, xp.nan), {"units": "electron"}),
         "valid": (pairs, live, {}),
         "support": (pairs, live, {}),
     }
@@ -95,30 +146,39 @@ def project_tracked(
             np.where(geometry["live"][..., None, None], geometry["specimen_pose"], np.nan),
         ),
         "scattering_plane_direction": ("xyz", geometry["plane"]),
+        "roll_angle_deg": ("roll", experiment.roll_angles_deg, {"units": "degree"}),
+        "roll_probability": ("roll", experiment.roll_weights),
+        "roll_method_used": ((), "harmonic" if use_harmonic else "explicit"),
+        "roll_harmonic": np.arange(1, 5),
+        "roll_moment_real": ("roll_harmonic", geometry["roll_moments"].real),
+        "roll_moment_imag": ("roll_harmonic", geometry["roll_moments"].imag),
     }
+    if not averaged and experiment.roll_angles_deg[0] % 360:
+        target_cpu = geometry["roll_basis"]
+        single = target_cpu @ rotation((1, 0, 0), experiment.roll_angles_deg[0]) @ target_cpu.swapaxes(-1, -2) @ geometry["pose"]
+        coordinates["sample_rotation"] = (
+            pairs + ("cartesian_out", "cartesian_in"), np.where(geometry["live"][..., None, None], single, np.nan),
+        )
     dims = pairs + ("analyzer", "incident")
-    if geometry["fields"] is not None:
-        incident = geometry["fields"]
-        jones = jones_channels(xp, lab, xp.asarray(incident, dtype=amplitude.dtype), outgoing)
-        variables["J"] = (dims, xp.where(live[..., None, None], jones, xp.nan), {"units": "electron"})
-        intensity = xp.abs(jones) ** 2
+    mean_jones, intensity_from_mean = project_fields(xp, lab, outgoing, fields, density)
+    if fields is not None:
+        name = "J_mean" if averaged else "J"
+        variables[name] = (dims, xp.where(live[..., None, None], mean_jones, xp.nan), {"units": "electron"})
         coordinates["incident_jones_xyz"] = (("incident", "xyz"), incident)
         if len(angles_deg) == len(incident):
             coordinates["incident_angle_deg"] = ("incident", angles_deg, {"units": "degree"})
-        count = len(incident)
-    else:
-        density = xp.asarray(geometry["coherencies"], dtype=amplitude.dtype)
-        cartesian_jones = outgoing @ lab
-        intensity = xp.einsum("...ai,bij,...aj->...ab", cartesian_jones, density, cartesian_jones.conj()).real
-        intensity = xp.maximum(intensity, 0)
-        count = len(density)
     weights = xp.asarray(experiment.analyzer_weights, dtype=precision)
     total = xp.einsum("...ab,a->...b", intensity, weights)
     variables["I_analyzed"] = (
         dims, xp.where(live[..., None, None], intensity, xp.nan), {"units": "electron^2"},
     )
     variables["I_raw"] = (pairs + ("incident",), xp.where(live[..., None], total, xp.nan), {"units": "electron^2"})
-    coordinates["incident"] = np.arange(count)
+    coordinates["incident"] = np.arange(intensity.shape[-1])
+    if averaged:
+        mean_power = xp.einsum("...ab,a->...b", intensity_from_mean, weights)
+        variables["I_from_mean_f"] = (
+            pairs + ("incident",), xp.where(live[..., None], mean_power, xp.nan), {"units": "electron^2"},
+        )
     if experiment.normalize_at_eV is not None:
         matches = np.flatnonzero(energies == experiment.normalize_at_eV)
         if len(matches) != 1:

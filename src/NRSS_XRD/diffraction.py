@@ -15,8 +15,10 @@ from .assignments import build_from_sidecar, orient_site_factors, read_yaml
 from .backends import available_backends, get_backend_info, known_backends, resolve_backend
 from .conventions import d_spacing_A, frozen, real_array, reciprocal_vectors, wavelength_A
 from .crystal import Crystal
+from .domains import shape_amplitude
 from .experiments import Beam, Experiment, Texture
 from .optics import OpticalConstants, _it92_coefficients
+from .panel_solve import PanelPreparation, prepare_panel, run_panel
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import build_phase_cache, direct_amplitudes
 from .tracking import prepare_tracking, project_tracked
@@ -171,9 +173,12 @@ class PreparedDiffraction:
     frame_factors: Mapping
     displacement_A2: np.ndarray
     scalar_groups: tuple | None
+    panel_geometry: PanelPreparation | None
 
     def run(self):
         """Execute the immutable plan and return native arrays."""
+        if self.panel_geometry is not None:
+            return run_panel(self)
         started = perf_counter()
         backend = self.backend
         xp = backend.xp
@@ -183,6 +188,11 @@ class PreparedDiffraction:
                 self.q_xyz, self.factors, self.options["precision"], self.options["workspace_bytes"],
                 self.f0_model, phase_cache=self._phase_cache, scalar_groups=self.scalar_groups,
             )
+            shape = None
+            if self.experiment.domain is not None:
+                q = xp.asarray(self.q_xyz, dtype=amplitude.real.dtype)
+                shape = shape_amplitude(xp, q, self.experiment.domain)
+                amplitude *= shape if amplitude.ndim == 2 else shape[:, None, None]
             dimension = "ray" if self.experiment.hkl is None else "reflection"
             dims = ("scan", dimension)
             variables = {}
@@ -209,6 +219,8 @@ class PreparedDiffraction:
                         self.q_xyz, factors, self.options["precision"], self.options["workspace_bytes"],
                         phase_cache=self._phase_cache,
                     )
+                    if shape is not None:
+                        fixed[frame] *= shape[:, None, None]
                     variables[f"F_{frame}"] = (
                         dims + ("cartesian_out", "cartesian_in"), fixed[frame], {"units": "electron"},
                     )
@@ -509,7 +521,7 @@ class Diffraction:
         """Validate the full current energy, material and geometry plan."""
         prepared = self.prepare()
         if not quiet:
-            print(f"Validated {len(prepared.energies)} scans and {len(prepared.q_xyz)} q samples")
+            print(f"Validated {len(prepared.energies)} scans and reciprocal shape {prepared.q_xyz.shape[:-1]}")
         return True
 
     def prepare(self):
@@ -519,7 +531,11 @@ class Diffraction:
         started = perf_counter()
         energies = frozen(self.Energies)
         angles = frozen(_angles(self.EAngleRotation))
-        if self.experiment.hkl is None:
+        panel_geometry = None
+        if self.experiment.observable == "fixed_panel":
+            panel_geometry = prepare_panel(self.experiment, self.beam, energies, angles)
+            q_xyz = panel_geometry.coords["q_lab_xyz"][1]
+        elif self.experiment.hkl is None:
             q_xyz = self.experiment.q_xyz
         else:
             if self.crystal.cell_A is None:
@@ -527,8 +543,8 @@ class Diffraction:
             q_xyz = frozen(reciprocal_vectors(self.crystal.cell_A, self.experiment.hkl))
         factors, frame_factors = self._sample_factors(energies)
         factors = frozen(factors)
-        if frame_factors and self.experiment.observable != "track_bragg":
-            raise ValueError("specimen and lab tensor assignments require a tracked laboratory pose")
+        if frame_factors and self.experiment.observable not in ("track_bragg", "fixed_panel"):
+            raise ValueError("specimen and lab tensor assignments require a laboratory observable")
         frame_factors = MappingProxyType({key: frozen(value) for key, value in frame_factors.items()})
         f0_model = self._f0_model()
         scalar_groups = None
@@ -556,8 +572,10 @@ class Diffraction:
             "direct-phase-v1", self.backend, self._backend.device, self.backend_options["precision"],
             self.backend_options["workspace_bytes"], self.backend_options["phase_cache"], geometry_digest,
         )
-        reused_phase = self._cached_geometry is not None and self._cached_geometry[0] == key
-        if reused_phase:
+        reused_phase = panel_geometry is None and self._cached_geometry is not None and self._cached_geometry[0] == key
+        if panel_geometry is not None:
+            phases = None
+        elif reused_phase:
             phases = self._cached_geometry[1]
         elif self.backend_options["phase_cache"]:
             phases = build_phase_cache(
@@ -568,6 +586,7 @@ class Diffraction:
         else:
             phases = None
         polarization = self.beam.polarization
+        domain = self.experiment.domain
         metadata = {
             "schema_version": 1,
             "package_version": __version__,
@@ -580,7 +599,16 @@ class Diffraction:
             "incident_jones_imag": None if polarization is None else polarization.imag.tolist(),
             "jones_handedness": "exp(-i omega t); s=k_in x plane_direction; p=s x k",
             "plane_direction": None if tracking_geometry is None else tracking_geometry["plane"].tolist(),
-            "sample_rotation": self.texture.rotation.tolist(),
+            "sample_rotation": self.texture.rotations[0].tolist() if len(self.texture.rotations) == 1 else None,
+            "texture_probability_coverage": self.texture.coverage,
+            "texture_sha256": _checksum(self.texture.rotations, self.texture.weights, self.texture.valid),
+            "specimen_rotation": None if self.experiment.specimen_rotation is None else self.experiment.specimen_rotation.tolist(),
+            "domain": None if domain is None else {
+                "repeats": domain.repeats.tolist(), "repeat_vectors_A": domain.repeat_vectors_A.tolist(),
+                "origin_A": domain.origin_A.tolist(),
+            },
+            "roll_angles_deg": None if self.experiment.roll_angles_deg is None else self.experiment.roll_angles_deg.tolist(),
+            "roll_weights": None if self.experiment.roll_weights is None else self.experiment.roll_weights.tolist(),
             "observable": self.experiment.observable,
             "solver": self.experiment.solver,
             "f0_mode": self.experiment.f0_mode,
@@ -606,7 +634,8 @@ class Diffraction:
         }
         self._prepared = PreparedDiffraction(
             self.crystal, self.experiment, self.beam, self.texture, energies, angles, q_xyz, factors,
-            self._backend, self.backend_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases, frame_factors, displacement, scalar_groups,
+            self._backend, self.backend_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases,
+            frame_factors, displacement, scalar_groups, panel_geometry,
         )
         return self._prepared
 

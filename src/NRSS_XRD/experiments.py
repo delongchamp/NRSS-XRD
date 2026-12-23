@@ -5,7 +5,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from .conventions import frozen, real_array, reciprocal_A, unit_vector
+from .domains import FiniteDomain
 from .polarization import analyzer_weights, coherency_matrices, polarization_vectors
+from .texture import Texture
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
@@ -88,6 +90,13 @@ class Experiment:
     analyzer_weights: np.ndarray | None = None
     normalize_at_eV: float | None = None
     apply_displacements: bool = True
+    roll_angles_deg: np.ndarray | None = None
+    roll_weights: np.ndarray | None = None
+    roll_method: str = "explicit"
+    panel: object | None = None
+    roi: np.ndarray | None = None
+    specimen_rotation: np.ndarray | None = None
+    domain: FiniteDomain | None = None
 
     def __post_init__(self):
         if not isinstance(self.apply_displacements, (bool, np.bool_)):
@@ -96,6 +105,14 @@ class Experiment:
             raise ValueError("f0_mode must be finite_q, forward or as_tabulated")
         if self.solver != "born":
             raise ValueError("solver must be 'born' for direct structure factors")
+        if self.roll_method not in ("explicit", "harmonic"):
+            raise ValueError("roll_method must be explicit or harmonic")
+        if self.observable != "track_bragg" and (self.roll_angles_deg is not None or self.roll_weights is not None or self.roll_method != "explicit"):
+            raise ValueError("roll quadrature requires a tracked reflection")
+        if self.domain is not None and not isinstance(self.domain, FiniteDomain):
+            raise TypeError("domain must be a FiniteDomain")
+        if self.observable != "fixed_panel" and any(value is not None for value in (self.panel, self.roi, self.specimen_rotation)):
+            raise ValueError("panel, roi and specimen_rotation require a fixed panel")
         if self.observable == "at_q":
             if self.q_xyz is None or self.hkl is not None or self.roll_zero_uvw is not None:
                 raise ValueError("at_q requires q_xyz")
@@ -111,62 +128,86 @@ class Experiment:
                 raise ValueError("hkl=(0, 0, 0) has no reflection; use at_q for the forward factor")
             if self.observable == "track_bragg":
                 object.__setattr__(self, "roll_zero_uvw", frozen(unit_vector(self.roll_zero_uvw, "roll_zero_uvw")))
+                angles = np.atleast_1d(real_array(
+                    [0.] if self.roll_angles_deg is None else self.roll_angles_deg, "roll_angles_deg",
+                ))
+                roll_weights = np.ones(angles.shape) if self.roll_weights is None else real_array(self.roll_weights, "roll_weights")
+                total = roll_weights.sum()
+                if (
+                    angles.ndim != 1 or not len(angles) or roll_weights.shape != angles.shape
+                    or np.any(roll_weights < 0) or not np.isfinite(total) or total <= 0
+                ):
+                    raise ValueError("roll_angles_deg requires a nonempty vector with nonnegative finite roll masses")
+                object.__setattr__(self, "roll_angles_deg", frozen(angles))
+                object.__setattr__(self, "roll_weights", frozen(roll_weights / total))
                 if self.plane_direction is not None:
                     object.__setattr__(self, "plane_direction", frozen(unit_vector(self.plane_direction, "plane_direction")))
-                weights = (1, 1) if self.analyzer_weights is None else self.analyzer_weights
-                object.__setattr__(self, "analyzer_weights", analyzer_weights(weights))
-                if self.normalize_at_eV is not None:
-                    normalizer = real_array(self.normalize_at_eV, "normalize_at_eV")
-                    if normalizer.ndim != 0 or normalizer <= 0:
-                        raise ValueError("normalize_at_eV must be a positive energy")
-                    object.__setattr__(self, "normalize_at_eV", float(normalizer))
+        elif self.observable == "fixed_panel":
+            from .detector import DetectorPanel
+
+            if not isinstance(self.panel, DetectorPanel) or self.q_xyz is not None or self.hkl is not None:
+                raise ValueError("fixed_panel requires a DetectorPanel")
+            if self.roi is not None:
+                roi = np.asarray(self.roi)
+                if roi.shape != self.panel.shape or roi.dtype.kind != "b":
+                    raise ValueError("roi must be a boolean array with the detector shape")
+                object.__setattr__(self, "roi", frozen(roi))
+            object.__setattr__(self, "specimen_rotation", Texture.single(self.specimen_rotation).rotation)
         else:
             raise ValueError(f"unknown experiment observable {self.observable!r}")
+        if self.observable in ("track_bragg", "fixed_panel"):
+            weights = (1, 1) if self.analyzer_weights is None else self.analyzer_weights
+            object.__setattr__(self, "analyzer_weights", analyzer_weights(weights))
+            if self.normalize_at_eV is not None:
+                normalizer = real_array(self.normalize_at_eV, "normalize_at_eV")
+                if normalizer.ndim != 0 or normalizer <= 0:
+                    raise ValueError("normalize_at_eV must be a positive energy")
+                object.__setattr__(self, "normalize_at_eV", float(normalizer))
 
     @classmethod
-    def at_q(cls, q_xyz, *, unit="A^-1", solver="born", f0_mode="finite_q", apply_displacements=True):
+    def at_q(cls, q_xyz, *, unit="A^-1", solver="born", f0_mode="finite_q", apply_displacements=True, domain=None):
         """Evaluate amplitude at signed Cartesian q samples in crystal coordinates."""
-        return cls("at_q", solver, reciprocal_A(q_xyz, unit), f0_mode=f0_mode, apply_displacements=apply_displacements)
+        return cls("at_q", solver, reciprocal_A(q_xyz, unit), f0_mode=f0_mode, apply_displacements=apply_displacements, domain=domain)
 
     @classmethod
-    def structure_factors(cls, hkl, *, solver="born", f0_mode="finite_q", apply_displacements=True):
+    def structure_factors(cls, hkl, *, solver="born", f0_mode="finite_q", apply_displacements=True, domain=None):
         """Evaluate amplitude at signed reciprocal lattice indices."""
-        return cls("structure_factors", solver, hkl=hkl, f0_mode=f0_mode, apply_displacements=apply_displacements)
+        return cls("structure_factors", solver, hkl=hkl, f0_mode=f0_mode, apply_displacements=apply_displacements, domain=domain)
 
     @classmethod
     def track_bragg(
         cls, hkl, *, roll_zero_uvw, plane_direction=None, analyzer_weights=None,
         normalize_at_eV=None, solver="born", f0_mode="finite_q", apply_displacements=True,
+        roll_angles_deg=None, roll_weights=None, roll_method="explicit", domain=None,
     ):
         """Track signed reflections in a fixed laboratory scattering plane.
 
         The plane direction points towards the outgoing arm at low 2θ.
         roll_zero_uvw is projected into the pole-normal plane and aligned to s.
+        Optional azimuths rotate grains about each signed pole in degrees.
+        Nonnegative roll masses are normalized before averaging intensities.
+        The harmonic method uses nine node evaluations for larger E1 grids.
         """
         return cls(
             "track_bragg", solver, hkl=hkl, roll_zero_uvw=roll_zero_uvw,
             f0_mode=f0_mode, plane_direction=plane_direction,
             analyzer_weights=analyzer_weights, normalize_at_eV=normalize_at_eV, apply_displacements=apply_displacements,
+            roll_angles_deg=roll_angles_deg, roll_weights=roll_weights, roll_method=roll_method, domain=domain,
         )
 
-
-@dataclass(frozen=True, slots=True, eq=False, init=False)
-class Texture:
-    """One proper rotation from crystal to specimen."""
-
-    rotation: np.ndarray
-
-    def __init__(self, rotation=None):
-        matrix = np.eye(3) if rotation is None else real_array(rotation, "texture rotation")
-        if (
-            matrix.shape != (3, 3)
-            or not np.allclose(matrix.T @ matrix, np.eye(3), rtol=0, atol=1e-12)
-            or np.linalg.det(matrix) <= 0
-        ):
-            raise ValueError("texture rotation must be a proper orthonormal matrix")
-        object.__setattr__(self, "rotation", frozen(matrix))
-
     @classmethod
-    def single(cls, rotation=None):
-        """Describe a single crystal pose with unit probability."""
-        return cls(rotation)
+    def fixed_panel(
+        cls, panel, *, roi=None, specimen_rotation=None, analyzer_weights=None, normalize_at_eV=None,
+        f0_mode="finite_q", apply_displacements=True, domain=None,
+    ):
+        """Evaluate finite-object Born intensity on fixed physical pixels.
+
+        ``specimen_rotation`` maps the specimen to the lab. Texture rotations
+        map the crystal to the specimen. The same laboratory beam illuminates
+        every grain and the accepted pixels remain fixed across energies.
+        """
+        return cls(
+            "fixed_panel", panel=panel, roi=roi, specimen_rotation=specimen_rotation,
+            analyzer_weights=analyzer_weights, normalize_at_eV=normalize_at_eV,
+            f0_mode=f0_mode, apply_displacements=apply_displacements, domain=domain,
+        )

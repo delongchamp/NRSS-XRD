@@ -1,0 +1,230 @@
+"""Weighted crystal-to-specimen orientations and inverse-pole constructions."""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .conventions import frozen, real_array, reciprocal_vectors, rotation, unit_vector
+
+
+def _unit_rows(values, name):
+    vectors = np.atleast_2d(real_array(values, name))
+    if vectors.ndim != 2 or vectors.shape[1] != 3 or not len(vectors):
+        raise ValueError(f"{name} must have shape (N, 3)")
+    lengths = np.linalg.norm(vectors, axis=1)
+    if np.any((lengths == 0) | ~np.isfinite(lengths)):
+        raise ValueError(f"{name} must contain nonzero finite directions")
+    return vectors / lengths[:, None]
+
+
+def _vectors_to_axis(poles, datum):
+    """Orient each pole to +z using the declared projected datum for +x."""
+    reference = unit_vector(datum, "roll datum")
+    x = reference - (poles @ reference)[:, None] * poles
+    lengths = np.linalg.norm(x, axis=1)
+    if np.any(lengths < 1e-12):
+        raise ValueError("roll datum is parallel to an inverse pole")
+    x /= lengths[:, None]
+    return np.stack([x, np.cross(poles, x), poles], axis=1)
+
+
+def _uniform_angles(count):
+    _node_count(count)
+    return np.linspace(0., 360., count, endpoint=False)
+
+
+def _node_count(count):
+    if isinstance(count, (bool, np.bool_)) or not isinstance(count, (int, np.integer)) or count < 1:
+        raise ValueError("orientation node count must be a positive integer")
+
+
+@dataclass(frozen=True, slots=True, eq=False, init=False)
+class Texture:
+    """Discrete probability masses over proper active crystal-to-specimen rotations.
+
+    ``rotations`` has shape (pose, 3, 3). The sum of normalized ``weights``
+    is one. ``valid`` retains the original support without renormalizing the
+    accepted probability. Axes for spin are Cartesian in the specimen.
+    """
+
+    rotations: np.ndarray
+    weights: np.ndarray
+    valid: np.ndarray
+    input_weight_sum: float
+
+    def __init__(self, rotation=None, *, weights=None, valid=None):
+        matrices = np.eye(3) if rotation is None else real_array(rotation, "texture rotation")
+        if matrices.shape == (3, 3):
+            matrices = matrices[None]
+        if (
+            matrices.ndim != 3 or matrices.shape[1:] != (3, 3) or not len(matrices)
+            or not np.allclose(matrices.swapaxes(-1, -2) @ matrices, np.eye(3), rtol=0, atol=1e-12)
+            or np.any(np.linalg.det(matrices) <= 0)
+        ):
+            raise ValueError("texture rotation must be a proper orthonormal matrix for every pose")
+        count = len(matrices)
+        weights = np.ones(count) if weights is None else real_array(weights, "texture weights")
+        total = weights.sum()
+        if weights.shape != (count,) or np.any(weights < 0) or not np.isfinite(total) or total <= 0:
+            raise ValueError("texture weights must be nonnegative per pose with positive finite sum")
+        support = np.ones(count, bool) if valid is None else np.asarray(valid)
+        if support.shape != (count,) or support.dtype.kind != "b":
+            raise ValueError("texture valid must be one boolean per pose")
+        object.__setattr__(self, "rotations", frozen(matrices))
+        object.__setattr__(self, "weights", frozen(weights / total))
+        object.__setattr__(self, "valid", frozen(support))
+        object.__setattr__(self, "input_weight_sum", float(total))
+
+    @property
+    def rotation(self):
+        """Return the active matrix for a supported single-pose texture."""
+        if len(self.rotations) != 1 or not self.valid[0]:
+            raise ValueError("this observable requires one supported texture pose")
+        return self.rotations[0]
+
+    @property
+    def coverage(self):
+        """Total valid probability mass before any aperture is applied."""
+        return float(self.weights[self.valid].sum())
+
+    @classmethod
+    def single(cls, rotation=None):
+        """Describe a single crystal pose with unit probability."""
+        return cls(rotation)
+
+    @classmethod
+    def from_quaternions(cls, quaternions_wxyz, *, weights=None, valid=None):
+        """Read nonzero, scalar-first active quaternions and normalize their lengths."""
+        from scipy.spatial.transform import Rotation
+
+        values = np.atleast_2d(real_array(quaternions_wxyz, "quaternions_wxyz"))
+        if values.ndim != 2 or values.shape[1] != 4 or not len(values):
+            raise ValueError("quaternions_wxyz must have shape (N, 4)")
+        scale = np.max(abs(values), axis=1)
+        if np.any(scale == 0):
+            raise ValueError("quaternions_wxyz must have nonzero lengths")
+        return cls(Rotation.from_quat(values / scale[:, None], scalar_first=True).as_matrix(), weights=weights, valid=valid)
+
+    @classmethod
+    def spin(cls, axis, angles_deg, *, base_rotation=None, weights=None, valid=None):
+        """Rotate one base pose by the supplied angles about an explicit specimen axis."""
+        angles = np.atleast_1d(real_array(angles_deg, "spin angles"))
+        if angles.ndim != 1 or not len(angles):
+            raise ValueError("spin angles must be a nonempty sequence")
+        base = cls.single(base_rotation).rotation
+        axis = unit_vector(axis, "spin axis")
+        return cls(np.stack([rotation(axis, angle) @ base for angle in angles]), weights=weights, valid=valid)
+
+    @classmethod
+    def powder_2d(cls, n_spin, *, axis=(0, 0, 1), base_rotation=None):
+        """Use uniform spin about a fixed specimen axis, defaulting to the film normal."""
+        return cls.spin(axis, _uniform_angles(n_spin), base_rotation=base_rotation)
+
+    @classmethod
+    def fiber(cls, crystal_axis, specimen_axis, n_spin, *, crystal_datum, specimen_datum):
+        """Align a signed crystal pole to a specimen axis and spin uniformly about it."""
+        source = _vectors_to_axis(_unit_rows(crystal_axis, "crystal_axis"), crystal_datum)
+        target = _vectors_to_axis(_unit_rows(specimen_axis, "specimen_axis"), specimen_datum)
+        if len(source) != 1 or len(target) != 1:
+            raise ValueError("fiber axes must each be a single direction")
+        return cls.powder_2d(n_spin, axis=specimen_axis, base_rotation=target[0].T @ source[0])
+
+    @classmethod
+    def powder_3d(cls, n_polar, n_azimuth, n_spin):
+        """Quadrature of Haar measure on SO(3) with Gauss nodes on cos(beta)."""
+        _node_count(n_polar)
+        polar, mass = np.polynomial.legendre.leggauss(n_polar)
+        azimuth = [rotation((0, 0, 1), angle) for angle in _uniform_angles(n_azimuth)]
+        spin = [rotation((0, 0, 1), angle) for angle in _uniform_angles(n_spin)]
+        tilt = [rotation((0, 1, 0), angle) for angle in np.rad2deg(np.arccos(polar))]
+        rotations = np.asarray(azimuth)[None, :, None] @ np.asarray(tilt)[:, None, None] @ np.asarray(spin)[None, None, :]
+        return cls(rotations.reshape(-1, 3, 3), weights=np.repeat(mass / (2 * n_azimuth * n_spin), n_azimuth * n_spin))
+
+    @classmethod
+    def from_inverse_poles(
+        cls, poles, *, roll_deg, crystal_datum, weights=None, conditional_weights=None, valid=None,
+    ):
+        """Expand crystal directions for the film normal and conditional specimen azimuth.
+
+        ``poles`` are signed Cartesian rows. Give solid-angle masses through
+        ``weights``. ``roll_deg`` can be shared across poles or shaped
+        (pole, azimuth). Conditional rows are separately normalized.
+        """
+        axes = _unit_rows(poles, "inverse poles")
+        base = _vectors_to_axis(axes, crystal_datum)
+        angles = real_array(roll_deg, "roll_deg")
+        if angles.ndim == 1:
+            angles = np.broadcast_to(angles, (len(axes), len(angles)))
+        if angles.ndim != 2 or angles.shape[0] != len(axes) or not angles.shape[1]:
+            raise ValueError("roll_deg needs shared angles or one row of angles per pole")
+        conditional = np.ones(angles.shape) if conditional_weights is None else real_array(conditional_weights, "conditional_weights")
+        if conditional.shape == (angles.shape[1],):
+            conditional = np.broadcast_to(conditional, angles.shape)
+        if conditional.shape != angles.shape:
+            raise ValueError("conditional_weights must match the azimuth grid")
+        totals = conditional.sum(axis=-1, keepdims=True)
+        if np.any(conditional < 0) or np.any(~np.isfinite(totals) | (totals <= 0)):
+            raise ValueError("each conditional azimuth row needs nonnegative finite mass with positive sum")
+        parent = cls(base, weights=weights, valid=valid)
+        matrices = np.array([[rotation((0, 0, 1), angle) @ anchor for angle in row] for anchor, row in zip(base, angles, strict=True)])
+        mass = (parent.weights[:, None] * (conditional / totals)).ravel()
+        result = cls(matrices.reshape(-1, 3, 3), weights=mass, valid=np.repeat(parent.valid, angles.shape[1]))
+        object.__setattr__(result, "input_weight_sum", parent.input_weight_sum)
+        return result
+
+    @classmethod
+    def mixture(cls, textures, populations):
+        """Mix texture distributions using explicit probability or population masses."""
+        textures = tuple(textures)
+        if not textures or not all(isinstance(value, cls) for value in textures):
+            raise TypeError("textures must be a nonempty sequence of Texture objects")
+        populations = real_array(populations, "populations")
+        if populations.shape != (len(textures),):
+            raise ValueError("populations must have one entry per texture")
+        return cls(
+            np.concatenate([item.rotations for item in textures]),
+            weights=np.concatenate([mass * texture.weights for mass, texture in zip(populations, textures, strict=True)]),
+            valid=np.concatenate([item.valid for item in textures]),
+        )
+
+    def symmetrized(self, operations):
+        """Expand declared proper symmetries of the optically decorated crystal."""
+        symmetry = Texture(operations).rotations
+        matrices = self.rotations[:, None] @ symmetry[None]
+        result = Texture(
+            matrices.reshape(-1, 3, 3), weights=np.repeat(self.weights / len(symmetry), len(symmetry)),
+            valid=np.repeat(self.valid, len(symmetry)),
+        )
+        object.__setattr__(result, "input_weight_sum", self.input_weight_sum)
+        return result
+
+    def pole_vectors(self, crystal_directions):
+        """Return signed specimen unit vectors indexed by texture pose and pole."""
+        poles = _unit_rows(crystal_directions, "crystal_directions")
+        return np.einsum("nij,kj->nki", self.rotations, poles)
+
+
+def joint_tilt_directions(cell_A, hkl, tilts_deg, branch):
+    """Recover signed inverse poles from joint tilts of two distinct reciprocal poles.
+
+    The sign of the component along g0 × g1 is given by ``branch`` (±1).
+    Each paired tilt is an angle in [0°, 180°] relative to the film normal.
+    """
+    poles = _unit_rows(reciprocal_vectors(cell_A, hkl), "joint reciprocal poles")
+    if len(poles) != 2:
+        raise ValueError("joint tilts require exactly two reciprocal poles")
+    normal = np.cross(*poles)
+    length = np.linalg.norm(normal)
+    if length < 1e-10:
+        raise ValueError("joint reciprocal poles must be independent")
+    tilts = np.atleast_2d(real_array(tilts_deg, "joint tilts"))
+    if tilts.ndim != 2 or tilts.shape[1] != 2 or not len(tilts) or np.any((tilts < 0) | (tilts > 180)):
+        raise ValueError("joint tilts must supply a pair in [0, 180] degrees per node")
+    branch = real_array(branch, "joint branch")
+    if branch.ndim > 1 or (branch.ndim == 1 and branch.shape != (len(tilts),)) or np.any(abs(branch) != 1):
+        raise ValueError("joint branch must give +1 or -1 for every tilt pair")
+    in_plane = np.linalg.solve(poles @ poles.T, np.cos(np.deg2rad(tilts)).T).T @ poles
+    off_plane = 1 - np.sum(in_plane**2, axis=1)
+    if np.any(off_plane < -1e-11):
+        raise ValueError("joint tilt pair is impossible in the reciprocal metric")
+    return in_plane + (branch * np.sqrt(np.maximum(off_plane, 0)))[:, None] * (normal / length)

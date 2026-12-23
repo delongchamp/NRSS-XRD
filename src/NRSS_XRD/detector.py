@@ -99,9 +99,11 @@ class DetectorPanel:
             self.reference_xyz_mm + u_mm[None, :, None] * self.u_hat + v_mm[:, None, None] * self.v_hat
         )
         out = _directions(points)
-        du, dv = uu * self.u_hat / 2, vv * self.v_hat / 2
-        shifts = np.array([-du-dv, du-dv, du+dv, -du+dv])
-        solid = _solid_angle(_directions(points[..., None, :] + shifts))
+        u_edge = uu * (np.arange(self.shape[1] + 1) - self.reference_pixel[0] - 0.5)
+        v_edge = vv * (np.arange(self.shape[0] + 1) - self.reference_pixel[1] - 0.5)
+        edges = _directions(self.reference_xyz_mm + u_edge[None, :, None] * self.u_hat + v_edge[:, None, None] * self.v_hat)
+        vertices = np.stack([edges[:-1, :-1], edges[:-1, 1:], edges[1:, 1:], edges[1:, :-1]], axis=-2)
+        solid = _solid_angle(vertices)
         angle = np.arctan2(np.linalg.norm(np.cross(beam.k_in, out), axis=-1), out @ beam.k_in)
         blocked = np.rad2deg(angle) <= self.beamstop_deg if (mask_direct or self.beamstop_deg > 0) else False
         live = ~(self.mask | blocked)
@@ -110,6 +112,7 @@ class DetectorPanel:
             raise ValueError("roi must be a boolean array with the detector shape")
         wave_number = 2 * np.pi / wavelength_A(energies)
         q = wave_number[:, None, None, None] * (out - beam.k_in)
+        q_edges = wave_number[:, None, None, None] * (edges - beam.k_in)
         phi = np.rad2deg(np.arctan2(out[..., 1], out[..., 0]))
         elevation = np.rad2deg(np.arcsin(np.clip(out[..., 2], -1, 1)))
         panel_axes = ("v", "u")
@@ -127,6 +130,10 @@ class DetectorPanel:
                 "k_in_unit": ("xyz", beam.k_in),
                 "k_out_unit": (panel_axes + ("xyz",), out),
                 "q_lab_xyz": (scan_axes + ("xyz",), q, {"units": "A^-1", "frame": "laboratory"}),
+                "q_lab_corners_xyz": (
+                    ("scan", "v_edge", "u_edge", "xyz"), q_edges,
+                    {"units": "A^-1", "frame": "laboratory"},
+                ),
                 "q_parallel": (scan_axes, np.linalg.norm(q[..., :2], axis=-1), {"units": "A^-1"}),
                 "q_z": (scan_axes, q[..., 2], {"units": "A^-1"}),
                 "out_azimuth_deg": (panel_axes, phi, {"units": "degree"}),

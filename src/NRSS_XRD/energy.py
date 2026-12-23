@@ -68,3 +68,22 @@ class EnergySchedule:
                 if np.any(sparse):
                     raise ValueError(f"native response is undersampled at {self.nodes_eV[sparse].tolist()} eV")
         return values
+
+    def average_intensity(self, intensity, *, valid=None):
+        """Reduce intensity with leading axes (scan, node) and return support mass.
+
+        Run the geometry and scattering at each node in ``nodes_eV``. The
+        optional mask matches the intensity axes, without renormalizing
+        missing support. A completely unsupported observation returns NaN.
+        """
+        values = np.asarray(intensity)
+        if values.dtype.kind not in "fiu" or values.ndim < 2 or values.shape[:2] != self.nodes_eV.shape:
+            raise ValueError("intensity must start with the schedule scan and node axes")
+        active = np.ones(values.shape, bool) if valid is None else np.asarray(valid)
+        if active.shape != values.shape or active.dtype.kind != "b":
+            raise ValueError("valid must be boolean with the intensity shape")
+        if np.any(~np.isfinite(values[active])) or np.any(values[active] < 0):
+            raise ValueError("supported intensity must be finite and nonnegative")
+        observed = np.einsum("sn...,n->s...", np.where(active, values, 0), self.weights)
+        support = np.einsum("sn...,n->s...", active, self.weights)
+        return np.where(support > 0, observed, np.nan), support
