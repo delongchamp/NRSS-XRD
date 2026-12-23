@@ -20,6 +20,7 @@ from NRSS_XRD import (
     select_energy,
 )
 from NRSS_XRD.results import write_netcdf
+from NRSS_XRD.qualification import activate_contractions, restore_contractions
 
 
 def dimer(energies=(2830,), backend="numpy", **kwargs):
@@ -61,6 +62,47 @@ def test_facade_lifecycle():
     sim.release_runtime(preserve_cache=False)
     assert sim.prepare() is not captured
     np.testing.assert_array_equal(sim.run().I_raw, result.I_raw)
+
+
+def test_qualified_dispatch_and_interrupted_activation(tmp_path):
+    registry = tmp_path / "recipes.json"
+    q = [[1., 0., 0.], [-1., 0., 0.]]
+    crystal = Crystal([[0., 0., 0.]])
+    material = Material(1, "tensor", OpticalConstants.constant(np.eye(3)))
+
+    def solve(path, rays=q, contraction="auto"):
+        return Diffraction(crystal, {1: material}, {crystal.site_ids[0]: 1}, {"Energies": [2830.]},
+                           experiment=Experiment.at_q(rays),
+                           backend_options={"recipe_registry": path, "contraction": contraction}).run(return_xarray=False)
+
+    baseline = solve(registry)
+    scope = baseline.provenance["recipe_scope"]
+    assert baseline.provenance["contraction_selected"] == "einsum"
+
+    def verify(staged):
+        picked = solve(staged)
+        assert picked.provenance["contraction_selected"] == "matmul"
+        np.testing.assert_allclose(picked.native["F_crystal"], baseline.native["F_crystal"])
+        assert solve(registry).provenance["contraction_selected"] == "einsum"
+
+    activate_contractions(registry, [scope], {"test": "accepted"}, verify)
+    published = registry.read_bytes()
+    assert solve(registry).provenance["contraction_selected"] == "matmul"
+    assert solve(registry, q[:1]).provenance["contraction_selected"] == "einsum"
+    assert solve(registry, contraction="einsum").provenance["contraction_selected"] == "einsum"
+    held_out = solve(registry, q[:1]).provenance["recipe_scope"]
+
+    def interrupted(staged):
+        assert solve(staged, q[:1]).provenance["contraction_selected"] == "matmul"
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        activate_contractions(registry, [held_out], {"test": "interrupted"}, interrupted)
+    assert registry.read_bytes() == published
+    restore_contractions(registry)
+    assert solve(registry).provenance["contraction_selected"] == "einsum"
+    registry.write_text("broken JSON")
+    assert solve(registry).provenance["contraction_selected"] == "einsum"
 
 
 def test_backend_failed_mutations_preserve_last_result():

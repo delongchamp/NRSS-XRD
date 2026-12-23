@@ -3,7 +3,9 @@
 import argparse
 import csv
 from hashlib import sha256
+import json
 from pathlib import Path
+from time import perf_counter_ns
 
 import Dans_Diffraction as dans
 from Dans_Diffraction.functions_crystallography import debyewaller
@@ -49,7 +51,65 @@ def fixtures(directory, output):
     yield directory / "P3HT_Dudenko.cif"
 
 
-def compare(path, spectra):
+def nrss_plan(crystal, spectra, backend):
+    species = sorted(set(crystal.elements))
+    keys = dict(zip(species, range(1, len(species) + 1), strict=True))
+    registry = {keys[element]: Material(keys[element], element, OpticalConstants(ENERGY, spectra[element].conj()))
+                for element in species}
+    return Diffraction(
+        crystal, registry, {site: keys[element] for site, element in zip(crystal.site_ids, crystal.elements, strict=True)},
+        {"Energies": ENERGY}, experiment=Experiment.structure_factors(INDICES, f0_mode="as_tabulated"), backend=backend,
+    )
+
+
+def dans_plan(other, spectra):
+    uvw, elements, _, occupancy, uiso, _ = other.Structure.get()
+    q = other.Cell.calculateQ(INDICES)
+    qnorm = np.linalg.norm(q, axis=1)
+    atom_values = np.stack([spectra[element] for element in elements], axis=0)
+    array = np.broadcast_to(atom_values, (len(q), *atom_values.shape))
+    thermal = debyewaller(uiso, qnorm)
+    return (q, other.Cell.calculateR(uvw), array, occupancy, thermal), 2 * np.pi / qnorm
+
+
+def dans_amplitudes(plan):
+    q, xyz, array, occupancy, thermal = plan
+    return sf_xray_dispersion(q, xyz, array, occ=occupancy, debyewaller=thermal).T.conj()
+
+
+def time_calculations(path, spectra, backend, sim, params, reference):
+    prepared = sim.prepare()
+    methods = {
+        "file_to_host_amplitude": (
+            lambda: nrss_plan(Crystal.from_cif(path), spectra, backend).run().F_scalar.values,
+            lambda: dans_amplitudes(dans_plan(dans.Crystal(str(path)), spectra)[0]),
+        ),
+        "prepared_to_host_amplitude": (
+            lambda: prepared.run().to_xarray().F_scalar.values,
+            lambda: dans_amplitudes(params),
+        ),
+    }
+    results = {}
+    for scope, arms in methods.items():
+        for _ in range(3):
+            for arm in arms:
+                np.testing.assert_allclose(arm(), reference, atol=1e-10)
+        order = np.random.default_rng(43).permutation(["AB"] * 8 + ["BA"] * 8).tolist()
+        pairs = []
+        for pair in order:
+            elapsed = [None, None]
+            for key in pair:
+                index = "AB".index(key)
+                begin = perf_counter_ns()
+                values = arms[index]()
+                elapsed[index] = (perf_counter_ns() - begin) / 1e6
+                np.testing.assert_allclose(values, reference, atol=1e-10)
+            pairs.append(elapsed)
+        results[scope] = {"order": order, "pair_ms": pairs, "median_ms": np.median(pairs, axis=0).tolist()}
+    return results
+
+
+def compare(path, spectra, backend="numpy", timings=None):
     """Use identical form factors, occupancy and displacement law on both engines."""
     crystal = Crystal.from_cif(path)
     other = dans.Crystal(str(path))
@@ -72,30 +132,19 @@ def compare(path, spectra):
         worst_position = max(worst_position, float(np.max(abs(distances[matched]))))
         np.testing.assert_allclose(crystal.occupancy[index], occupancy[matched], atol=1e-13)
         np.testing.assert_allclose(crystal.displacement_A2[index], uiso[matched] * np.eye(3), atol=1e-13)
-    species = sorted(set(crystal.elements))
-    keys = dict(zip(species, range(1, len(species) + 1), strict=True))
-    registry = {
-        keys[element]: Material(keys[element], element, OpticalConstants(ENERGY, spectra[element].conj()))
-        for element in species
-    }
-    sim = Diffraction(
-        crystal, registry, {site: keys[element] for site, element in zip(crystal.site_ids, crystal.elements, strict=True)},
-        {"Energies": ENERGY}, experiment=Experiment.structure_factors(INDICES, f0_mode="as_tabulated"),
-    )
+    sim = nrss_plan(crystal, spectra, backend)
     direct = sim.run()
-    q = other.Cell.calculateQ(INDICES)
-    qnorm = np.linalg.norm(q, axis=1)
-    d = 2 * np.pi / qnorm
+    params, d = dans_plan(other, spectra)
     np.testing.assert_allclose(direct.d_A, d, atol=1e-12, rtol=1e-12)
     atom_values = np.stack([spectra[element] for element in elements], axis=0)
-    array = np.broadcast_to(atom_values, (len(q), *atom_values.shape))
-    thermal = debyewaller(uiso, qnorm)
-    reference = sf_xray_dispersion(q, other.Cell.calculateR(uvw), array, occ=occupancy, debyewaller=thermal).T.conj()
+    reference = dans_amplitudes(params)
     calculated = direct.F_scalar.to_numpy()
     bound = float(np.max(np.sum(abs(atom_values * occupancy[:, None]), axis=0)))
     precision = 1e-10 * bound
     np.testing.assert_allclose(calculated, reference, atol=precision, rtol=0)
     np.testing.assert_allclose(abs(calculated)**2, abs(reference)**2, atol=1e-10 * bound**2, rtol=1e-10)
+    if timings is not None:
+        timings[path.stem] = time_calculations(path, spectra, backend, sim, params, reference)
     print(
         path.name, "sites", n_sites, "frac_max", f"{worst_position:.6g}",
         "max_amplitude_residual/e", f"{abs(calculated-reference).max():.6g}",
@@ -116,6 +165,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="packet reference/mcneill directory")
     parser.add_argument("output", type=Path, help="new bulk output directory")
+    parser.add_argument("--backend", choices=("numpy", "cupy"), default="numpy")
+    parser.add_argument("--timings", action="store_true", help="Record paired amplitude costs for both engines")
     args = parser.parse_args()
     args.output.mkdir()
     table_path = args.reference / "P3HT_forward_factors.csv"
@@ -126,11 +177,16 @@ def main():
         for element, label in (("C", "C"), ("H", "H"), ("S", "S_x"))
     }
     print("Dans_Diffraction", dans.__version__, "matched spectra", sha256(table_path.read_bytes()).hexdigest())
+    timings = {} if args.timings else None
     with (args.output / "scalar.csv").open("x", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["fixture", "energy_eV", "h", "k", "l", "d_A", "F_real", "F_imag", "Dans_real", "Dans_imag", "I", "Dans_I"])
         for path in fixtures(args.reference, args.output):
-            writer.writerows(compare(path, spectra))
+            writer.writerows(compare(path, spectra, args.backend, timings))
+    if timings is not None:
+        timing_report = {"arms": [f"NRSS-XRD/{args.backend}", f"Dans_Diffraction/{dans.__version__}/numpy"],
+                         "cases": timings}
+        (args.output / "timings.json").write_text(json.dumps(timing_report, indent=2) + "\n")
 
 
 if __name__ == "__main__":

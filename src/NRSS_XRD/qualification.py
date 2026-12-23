@@ -1,0 +1,125 @@
+"""Local experimental dispatch bound to verified build, environment and inputs."""
+
+from contextlib import contextmanager
+from functools import lru_cache
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import platform
+import tempfile
+
+import numpy as np
+
+from .backends import get_backend_info
+
+
+REGISTRY_FORMAT = 1
+
+
+def stable_digest(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def package_code_digest():
+    """Fingerprint the exact installed Python implementation for dispatch."""
+    package = Path(__file__).resolve().parent
+    return stable_digest({file.relative_to(package).as_posix(): sha256(file.read_bytes()).hexdigest() for file in package.rglob("*.py")})
+
+
+@lru_cache(maxsize=1)
+def numpy_configuration():
+    """Identify the compiled NumPy and BLAS implementation."""
+    return stable_digest(np.show_config(mode="dicts"))
+
+
+def recipe_scope(backend, options, observable, geometry, response):
+    """Identify one predeclared NumPy or CUDA workload in the current process."""
+    device = options["device"]
+    hardware = get_backend_info(backend, device=device)
+    hardware.update(node=platform.node(), machine=platform.machine(), system=platform.platform())
+    if hasattr(os, "sched_getaffinity"):
+        hardware["cpu_affinity"] = sorted(os.sched_getaffinity(0))
+    if backend == "cupy":
+        hardware["CUDA_VISIBLE_DEVICES"] = os.getenv("CUDA_VISIBLE_DEVICES")
+    threads = {name: os.getenv(name) for name in (
+        "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "MKL_DYNAMIC", "BLIS_NUM_THREADS", "NPY_DISABLE_CPU_FEATURES",
+    )}
+    return stable_digest({
+        "format": REGISTRY_FORMAT, "implementation": package_code_digest(), "python": platform.python_version(),
+        "hardware": hardware, "numpy_configuration": numpy_configuration(), "threads": threads,
+        "precision": options["precision"], "workspace_bytes": options["workspace_bytes"],
+        "phase_cache": options["phase_cache"], "observable": observable, "geometry": geometry, "response": response,
+    })
+
+
+def selected_contraction(path, scope):
+    """Return the allowlisted contraction for a matching verified scope."""
+    try:
+        record = json.loads(Path(path).read_text())
+        active = record["active"]
+        if record["format"] == REGISTRY_FORMAT and active.get(scope) == "matmul":
+            return "matmul"
+    except (OSError, UnicodeError, AttributeError, TypeError, KeyError, ValueError):
+        pass
+    return "einsum"
+
+
+@contextmanager
+def _locked(path):
+    import fcntl
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _replace(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temporary:
+        name = Path(temporary.name)
+        try:
+            json.dump(value, temporary, allow_nan=False, indent=2)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            os.replace(name, path)
+        finally:
+            name.unlink(missing_ok=True)
+
+
+def activate_contractions(path, scopes, evidence, verify):
+    """Verify the proposed selection through a staged registry before publication.
+
+    ``verify`` runs public API checks with the staged file. A failed check,
+    interruption or stale scope leaves the previous active file intact.
+    Selectors only recognize the reviewed matrix multiplication recipe.
+    """
+    path = Path(path)
+    scopes = tuple(scopes)
+    if not scopes or any(len(scope) != 64 or any(ch not in "0123456789abcdef" for ch in scope) for scope in scopes):
+        raise ValueError("provide verified dispatch scopes")
+    with _locked(path):
+        previous = json.loads(path.read_text()) if path.exists() else {"format": REGISTRY_FORMAT, "active": {}, "history": []}
+        if previous["format"] != REGISTRY_FORMAT or any(scope in previous["active"] for scope in scopes):
+            raise ValueError("registry version or incumbent has changed")
+        pending = {"format": REGISTRY_FORMAT, "active": previous["active"] | dict.fromkeys(scopes, "matmul"),
+                   "history": previous["history"] + [{"previous": previous["active"], "evidence": evidence}]}
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            staged = Path(staging) / path.name
+            _replace(staged, pending)
+            checks = verify(staged)
+            _replace(path, pending)
+            return checks
+
+
+def restore_contractions(path):
+    """Restore the immediately preceding recipes in an existing local registry."""
+    path = Path(path)
+    with _locked(path):
+        record = json.loads(path.read_text())
+        if record["format"] != REGISTRY_FORMAT or not record["history"]:
+            raise ValueError("no verified registry activation to restore")
+        entry = record["history"].pop()
+        record["active"] = entry["previous"]
+        _replace(path, record)

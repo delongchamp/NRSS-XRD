@@ -6,6 +6,8 @@ Dans_Diffraction
 
 Create a CPU comparison environment with uv sync --locked --extra comparison. Run scripts/compare_dans_scalar.py with the packet reference/mcneill path and a new bulk output directory. The script sends the same tabulated optical values, occupancies and isotropic displacements to each solver. It compares both signs of the requested reflections, conjugating the complex result from the positive-phase convention. The CSV records the signed amplitudes, intensities and plane spacings without a fitted scale.
 
+With ``--timings`` the comparison measures paired fresh-CIF and prepared runs that produce host complex amplitudes. The NRSS-XRD route materializes its labeled result, including mask and provenance. The Dans_Diffraction route returns its signed amplitude array. ``--backend cupy`` keeps Dans_Diffraction on its native CPU path while running NRSS-XRD on CUDA. The timings describe the supplied small scalar workloads.
+
 VESTA and RIETAN-FP
 --------------------
 

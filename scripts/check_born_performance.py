@@ -12,10 +12,12 @@ import subprocess
 import sys
 from time import perf_counter_ns
 import tracemalloc
+from zipfile import ZipFile
 
 import numpy as np
 
 from NRSS_XRD import Crystal, Diffraction, Experiment, Material, OpticalConstants, get_backend_info
+from NRSS_XRD.qualification import activate_contractions, numpy_configuration, package_code_digest
 
 
 CASES = {"tensor_100x256": (100, 256, 401, 1, "primary"),
@@ -35,6 +37,21 @@ def digest(data):
 
 def write_json(path, data):
     path.write_text(json.dumps(data, allow_nan=False, indent=2) + "\n")
+
+
+def verify_implementation(repository, wheel):
+    local = repository / "src/NRSS_XRD"
+    entries = {file.relative_to(local).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest() for file in local.rglob("*.py")}
+    expected = digest(entries)
+    if expected != package_code_digest():
+        raise ValueError("installed Python implementation does not match the frozen source")
+    if wheel is not None:
+        with ZipFile(wheel) as archive:
+            contents = {name.split("/", 1)[1]: hashlib.sha256(archive.read(name)).hexdigest()
+                        for name in archive.namelist() if name.startswith("NRSS_XRD/") and name.endswith(".py")}
+        if digest(contents) != expected:
+            raise ValueError("specified wheel does not match the installed Python implementation")
+    return expected
 
 
 def workload(case):
@@ -104,8 +121,33 @@ def measure_checks(result, expected, q, energies):
     }
 
 
+def simulation(arguments, backend, registry, arm="auto"):
+    crystal, materials, assignment, config, experiment = arguments
+    return Diffraction(crystal, materials, assignment, config, experiment=experiment, backend=backend,
+                       backend_options={"contraction": arm, "recipe_registry": registry})
+
+
+def verify_dispatch(backend, registry, scopes):
+    checks = {}
+    for name, scope in scopes.items():
+        arguments, oracle, q, energies, fixture = workload(name)
+        result = simulation(arguments, backend, registry).run(return_xarray=False)
+        assert result.provenance["recipe_scope"] == scope
+        assert result.provenance["contraction_selected"] == "matmul"
+        errors = measure_checks(result, oracle, q, energies)
+        assert all(amount <= LIMITS[key] for key, amount in errors.items()), errors
+        checks[name] = {"fixture_sha256": fixture, "dispatch_scope": scope, "errors": errors}
+    unmatched = (*arguments[:-1], Experiment.at_q(q[1:]))
+    assert simulation(unmatched, backend, registry).run(return_xarray=False).provenance["contraction_selected"] == "einsum"
+    assert simulation(arguments, backend, registry, "einsum").run(return_xarray=False).provenance["contraction_selected"] == "einsum"
+    return checks
+
+
 def worker(plan, number, output):
     backend = plan["scope"]["backend"]
+    if package_code_digest() != plan["installed_code_sha256"]:
+        raise ValueError("worker is using a different installed implementation")
+    numpy_configuration()
     cuda = None
     if backend == "cupy":
         import cupy as cp
@@ -114,18 +156,18 @@ def worker(plan, number, output):
     rng = np.random.default_rng(1223 + number)
     results = {}
     max_error = dict.fromkeys(LIMITS, 0.)
+    registry = output.parent / "recipe-registry.json"
     for name in CASES:
         arguments, oracle, q, energies, fixture = workload(name)
 
-        def simulation(arm):
-            crystal, materials, assignment, config, experiment = arguments
-            return Diffraction(crystal, materials, assignment, config, experiment=experiment,
-                               backend=backend, backend_options={"contraction": arm})
+        def build(arm):
+            return simulation(arguments, backend, registry, arm)
 
         def cold_native(arm):
-            return simulation(arm).run(return_xarray=False)
+            return build(arm).run(return_xarray=False)
 
         plans, setup, errors, memory = {}, {}, {}, []
+        scopes = set()
         pools = {arm: None if cuda is None else cuda.MemoryPool() for arm in ARMS}
 
         def allocation(arm):
@@ -134,12 +176,14 @@ def worker(plan, number, output):
         for arm in ARMS:
             tracemalloc.start()
             with allocation(arm):
-                captured, prepare_ms, _ = run_millis(lambda: simulation(arm).prepare(), cuda)
+                captured, prepare_ms, _ = run_millis(lambda: build(arm).prepare(), cuda)
                 initial, first_ms, first_device_ms = run_millis(captured.run, cuda)
                 _, host_copy_ms, _ = run_millis(initial.to_xarray, cuda)
             _, host_bytes = tracemalloc.get_traced_memory()
             tracemalloc.stop()
             errors[arm] = measure_checks(initial, oracle, q, energies)
+            assert initial.provenance["contraction_selected"] == arm
+            scopes.add(initial.provenance["recipe_scope"])
             del initial
             memory.append({"host_traced_bytes": host_bytes, "device_reserved_bytes": 0 if cuda is None else pools[arm].total_bytes()})
             setup[arm] = {"prepare_ms": prepare_ms, "first_solve_ms": first_ms, "first_device_ms": first_device_ms,
@@ -178,7 +222,9 @@ def worker(plan, number, output):
         peak = [max(values.values()) for values in memory]
         native_ok = backend == "numpy" or all(np.isfinite(value) for pair in paired["prepared"]["gpu_ms"] for value in pair)
         correct = native_ok and all(error <= LIMITS[key] for key, error in max_error.items())
-        results[name] = {"fixture_sha256": fixture, "correct": correct, "converged": correct, "warmups": 3,
+        assert len(scopes) == 1 and None not in scopes
+        results[name] = {"fixture_sha256": fixture, "dispatch_scope": scopes.pop(),
+                         "correct": correct, "converged": correct, "warmups": 3,
                          "peak_bytes": peak, "memory": memory, "setup": setup, "scopes": paired, **paired["prepared"]}
         print(f"{name} prepared median A/B {np.median(np.divide(*np.asarray(results[name]['pairs_ms']).T)):.4f}", flush=True)
     write_json(output, {"id": f"{number}-{os.getpid()}", "cases": results, "errors": max_error,
@@ -208,11 +254,13 @@ def main():
     if git("status", "--porcelain"):
         raise ValueError("freeze a clean source revision before timing")
     revision = git("rev-parse", "HEAD")
+    implementation = verify_implementation(repository, args.artifact)
     fixture_hashes = {name: workload(name)[-1] for name in CASES}
     artifact = None if args.artifact is None else hashlib.sha256(args.artifact.read_bytes()).hexdigest()
     plan = {"build": revision, "baseline": ARMS[0], "candidate": ARMS[1], "memory_budget": MEMORY_BUDGET,
             "max_error": LIMITS, "cases": {name: values[-1] for name, values in CASES.items()},
             "fixture_sha256": fixture_hashes, "host": platform.node(), "backend_info": details,
+            "installed_code_sha256": implementation,
             "wheel_sha256": artifact, "lock_sha256": hashlib.sha256((repository / "uv.lock").read_bytes()).hexdigest(),
             "cpu_affinity": sorted(os.sched_getaffinity(0)),
             "threads": {key: os.environ.get(key) for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")},
@@ -232,6 +280,8 @@ def main():
     if git("rev-parse", "HEAD") != revision or git("status", "--porcelain"):
         raise ValueError("source changed while collecting the timing receipts")
     assert all(child["cases"][name]["fixture_sha256"] == fixture_hashes[name] for child in children for name in CASES)
+    scopes = {name: case["dispatch_scope"] for name, case in children[0]["cases"].items()}
+    assert scopes == {name: case["dispatch_scope"] for name, case in children[1]["cases"].items()}
     errors = {key: max(child["errors"][key] for child in children) for key in LIMITS}
     valid = all(case["correct"] for child in children for case in child["cases"].values())
     record = {"plan_hash": digest(plan), "scope": plan["scope"], "build": revision, "executed_backend": details["backend"],
@@ -250,6 +300,21 @@ def main():
                 if amount > min(MEMORY_BUDGET, 1.10 * incumbent[memory_type]):
                     decision = {"decision": "retain", "reason": f"{memory_type} limit in {name}"}
     write_json(output / "decision.json", decision)
+    registry = output / "recipe-registry.json"
+    activation = {"decision": decision["decision"], "registry": str(registry)}
+    if decision["decision"] == "promote":
+        evidence = {"plan_hash": digest(plan), "record_hash": digest(record), "build": revision}
+        try:
+            activation["checks"] = activate_contractions(registry, scopes.values(), evidence,
+                                                         lambda staged: verify_dispatch(args.backend, staged, scopes))
+        except (AssertionError, OSError, ValueError, RuntimeError) as exc:
+            write_json(output / "activation.json", dict(activation, status="retained", error=str(exc)))
+            raise
+        activation["status"] = "activated"
+    else:
+        activation["status"] = "retained"
+        assert not registry.exists()
+    write_json(output / "activation.json", activation)
     print(json.dumps(decision, indent=2))
 
 

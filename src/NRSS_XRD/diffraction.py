@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import hashlib
 import json
+from pathlib import Path
 import platform
 from time import perf_counter
 from types import MappingProxyType
@@ -19,6 +20,7 @@ from .domains import shape_amplitude
 from .experiments import Beam, Experiment, Texture
 from .optics import OpticalConstants, _it92_coefficients
 from .panel_solve import PanelPreparation, prepare_panel, run_panel
+from .qualification import recipe_scope, selected_contraction
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
 from .tracking import prepare_tracking, project_tracked
@@ -124,7 +126,7 @@ def _angles(schedule):
 def _options(options):
     if not isinstance(options, Mapping):
         raise TypeError("backend_options must be a mapping")
-    unexpected = options.keys() - {"precision", "workspace_bytes", "device", "phase_cache", "contraction"}
+    unexpected = options.keys() - {"precision", "workspace_bytes", "device", "phase_cache", "contraction", "recipe_registry"}
     if unexpected:
         raise ValueError(f"unknown backend_options field {next(iter(unexpected))!r}")
     precision = options.get("precision", "double")
@@ -139,11 +141,14 @@ def _options(options):
     cache = options.get("phase_cache", True)
     if not isinstance(cache, bool):
         raise ValueError("backend_options.phase_cache must be a boolean")
-    contraction = options.get("contraction", "einsum")
-    if contraction not in ("einsum", "matmul"):
-        raise ValueError("backend_options.contraction must be 'einsum' or 'matmul'")
+    contraction = options.get("contraction", "auto")
+    if contraction not in ("auto", "einsum", "matmul"):
+        raise ValueError("backend_options.contraction must be 'auto', 'einsum' or 'matmul'")
+    registry = options.get("recipe_registry")
+    if registry is not None:
+        registry = str(Path(registry).resolve())
     return MappingProxyType({"precision": precision, "workspace_bytes": workspace, "device": device,
-                             "phase_cache": cache, "contraction": contraction})
+                             "phase_cache": cache, "contraction": contraction, "recipe_registry": registry})
 
 
 def _checksum(*arrays):
@@ -578,6 +583,17 @@ class Diffraction:
         geometry_digest = _checksum(
             self.crystal.positions_A, self.crystal.occupancy, displacement, q_xyz,
         )
+        response_digest = _checksum(energies, factors, *frame_factors.values(), *(() if f0_model is None else f0_model))
+        workspace = self.backend_options
+        contraction = workspace["contraction"]
+        registry = workspace["recipe_registry"]
+        scope = None
+        if (registry is not None and self.experiment.observable == "at_q" and
+                factors.ndim == 4 and self.experiment.domain is None):
+            scope = recipe_scope(self.backend, workspace, self.experiment.observable, geometry_digest, response_digest)
+        if contraction == "auto":
+            contraction = "einsum" if scope is None else selected_contraction(registry, scope)
+        execution_options = MappingProxyType(dict(workspace) | {"contraction": contraction})
         key = (
             "direct-phase-v1", self.backend, self._backend.device, self.backend_options["precision"],
             self.backend_options["workspace_bytes"], self.backend_options["phase_cache"], geometry_digest,
@@ -627,6 +643,8 @@ class Diffraction:
             "structure_source_sha256": None if self.crystal.provenance is None else self.crystal.provenance.source_sha256,
             "backend": self.backend_info,
             "backend_options": dict(self.backend_options),
+            "contraction_selected": contraction,
+            "recipe_scope": scope,
             "convention": "exp(-i omega t); q=k_out-k_in; exp(-i q.r); f1-i*f2",
             "site_ids": self.crystal.site_ids,
             "assignments": {site: int(key) for site, key in self.assignments.by_site.items()},
@@ -639,12 +657,12 @@ class Diffraction:
             "geometry_sha256": geometry_digest,
             "phase_cache": {"algorithm": key[0], "cached": phases is not None, "reused": phases is not None and reused_phase},
             "scalar_material_groups": None if scalar_groups is None else len(scalar_groups),
-            "response_sha256": _checksum(energies, factors, *frame_factors.values()),
+            "response_sha256": response_digest,
             "timings_s": {"prepare": perf_counter() - started},
         }
         self._prepared = PreparedDiffraction(
             self.crystal, self.experiment, self.beam, self.texture, energies, angles, q_xyz, factors,
-            self._backend, self.backend_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases,
+            self._backend, execution_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases,
             frame_factors, displacement, scalar_groups, panel_geometry, direct,
         )
         return self._prepared
