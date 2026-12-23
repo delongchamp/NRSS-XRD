@@ -34,4 +34,4 @@ Shared chemical frame recipes
 
 Use topology_frame with explicit roles from the topology. An ipso reference can set the bond origin. A backbone chord can set the directed in-plane axis of a ring recipe. Assign one site ID to each role and supply image shifts for periodic crossings. Create a separate role map for a site with different neighbors. Supply the result's local-to-crystal rotation to SiteMap and use arrows to inspect the handedness.
 
-The example examples/thiophene_frame.py prints a synthetic ring recipe and its axis vectors. Pass an optional PNG path to render the axes using Matplotlib from the comparison extra.
+The example examples/thiophene_frame.py prints a synthetic ring recipe and its axis vectors. Pass an optional PNG path to render the axes using Matplotlib from the tutorials extra.

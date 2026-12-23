@@ -7,7 +7,7 @@ NRSS-XRD computes signed X-ray diffraction amplitudes from atomic structures and
    :maxdepth: 2
 
    optical_inputs
-   comparison
+   validation
    tracked
    texture
    molecular

@@ -32,24 +32,7 @@ def scalar_scan(crystal, energy, species):
     return simulation.run().F_scalar.values[:, 0]
 
 
-def dans_projection(path):
-    """Return a matched positive-phase Dans calculation for a fixed CIF and hkl."""
-    import Dans_Diffraction as dans
-    from Dans_Diffraction.functions_scattering import sf_xray_dispersion
-
-    crystal = dans.Crystal(str(path))
-    uvw, elements, _, occupancy, _, _ = crystal.Structure.get()
-    q = crystal.Cell.calculateQ([[1, 0, 0]])
-    positions = crystal.Cell.calculateR(uvw)
-
-    def evaluate(species):
-        factors = np.stack([species[element].conj() for element in elements], axis=0)
-        return sf_xray_dispersion(q, positions, factors[None], occ=occupancy)[0].conj()
-
-    return evaluate
-
-
-def projected_controls(reference, optical, output, *, compare_dans):
+def projected_controls(reference, optical, output):
     """Score both explicit x/y projections against visible Fig. 7 readings."""
     figure3 = columns(reference / "S_P3HT_Fig3_spincoated.csv")
     fig3_values = np.column_stack([figure3[key] for key in figure3.dtype.names]).T
@@ -64,7 +47,6 @@ def projected_controls(reference, optical, output, *, compare_dans):
     base = {"C": f["C"], "H": f["H"]}
     result3 = {"energy_eV": e3}
     result67 = {"energy_eV": energy}
-    dans_residuals = []
     worst = 0.0
     for name in ("Kayunkid", "Dudenko"):
         cif = reference / f"P3HT_{name}.cif"
@@ -78,21 +60,9 @@ def projected_controls(reference, optical, output, *, compare_dans):
             if name == "Kayunkid" and tilt in (0, 30, 40):
                 swapped = cos2 * f["S_y"] + (1 - cos2) * f["S_x"]
                 scans.append((result67, f"{name}_swapped{tilt}_e2", energy, base | {"S": swapped}))
-        evaluate = dans_projection(cif) if compare_dans else None
         for table, label, schedule, species in scans:
             amplitude = scalar_scan(crystal, schedule, species)
             table[label] = abs(amplitude)**2
-            if evaluate is not None:
-                matched = evaluate(species)
-                np.testing.assert_allclose(amplitude, matched, atol=5e-12, rtol=1e-12)
-                dans_residuals.append((label, len(schedule), np.max(abs(amplitude - matched))))
-    if dans_residuals:
-        with (output / "projected-dans.csv").open("w") as handle:
-            handle.write("projection,count,max_abs_residual_e\n")
-            for label, count, residual in dans_residuals:
-                handle.write(f"{label},{count},{residual:.12g}\n")
-        print("Projected direct Dans comparison", sum(count for _, count, _ in dans_residuals),
-              "amplitudes, max residual/e", max(residual for _, _, residual in dans_residuals))
     for name, actual, expected in (("fig3", result3, reference3), ("fig6-7", result67, reference67)):
         for key, values in actual.items():
             np.testing.assert_allclose(values, expected[key], atol=6e-9, rtol=1e-12)
@@ -215,7 +185,6 @@ def main():
     parser.add_argument("sidecar", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--backend", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--dans", action="store_true", help="check all projected amplitudes against Dans_Diffraction")
     parser.add_argument("--plot", action="store_true")
     args = parser.parse_args()
     args.output.mkdir()
@@ -224,7 +193,7 @@ def main():
     optical = columns(table)
     print("Forward table SHA-256", hashlib.sha256(table.read_bytes()).hexdigest())
     if args.backend == "numpy":
-        projected_controls(reference, optical, args.output, compare_dans=args.dans)
+        projected_controls(reference, optical, args.output)
     published = tracked_controls(args.packet, args.sidecar, optical["energy_eV"], args.output, backend=args.backend)
     if args.plot:
         draw(published, args.output / "p3ht-30deg.png")

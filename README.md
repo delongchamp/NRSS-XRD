@@ -22,4 +22,4 @@ Use `run(return_xarray=False)` for a `DiffractionResult` with native arrays in `
 
 `Crystal.from_cif` expands explicit or declared symmetry and records the parent label, operations, disorder group and source SHA-256. Use `x_hkl` and `z_uvw` together to define orthogonal Cartesian axes for site tensors. `select_reflections` returns signed indices, geometric coverage and scalar absence diagnostics.
 
-See the [optical archive and site inputs](docs/optical_inputs.rst), [external comparison procedure](docs/comparison.rst) and [API reference](docs/api.rst).
+See the [optical archive and site inputs](docs/optical_inputs.rst), [analytic validation](docs/validation.rst) and [API reference](docs/api.rst).

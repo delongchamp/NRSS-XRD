@@ -1,8 +1,10 @@
 """Compare finite Dudenko (100) scattering with matched Born, absorption and DWBA rays."""
 
 import argparse
+import json
 from itertools import product
 from pathlib import Path
+from time import perf_counter
 
 import gemmi
 import numpy as np
@@ -15,19 +17,23 @@ from NRSS_XRD.conventions import wavelength_A
 from check_layer_fields import data, layer
 
 
-def motif(crystal, energy, optical, order):
+def site_response(crystal, energy, optical, elastic_q):
     rotation = Rotation.from_rotvec(np.deg2rad(30) * np.array([0., 0., 1.])).as_matrix()
     sulfur = np.array([optical[f"fp_{axis}"] - 1j * optical[f"fpp_{axis}"] for axis in "xyz"])
-    q100 = 2 * np.pi * np.linalg.norm(np.linalg.inv(crystal.cell_A)[0])
     factors = {}
     for element in ("H", "C", "S"):
-        elastic = atomic_f0(element, q100)
+        elastic = atomic_f0(element, elastic_q)
         if element == "S":
             factors[element] = rotation @ np.diag(sulfur + elastic) @ rotation.T
         else:
             anomalous = 0j if element == "H" else complex(*gemmi.cromer_liberman(6, energy)).conjugate()
             factors[element] = (elastic + anomalous) * np.eye(3)
-    sites = np.stack([factors[element] for element in crystal.elements]) * crystal.occupancy[:, None, None]
+    return np.stack([factors[element] for element in crystal.elements])
+
+
+def motif(crystal, energy, optical, order):
+    q100 = 2 * np.pi * np.linalg.norm(np.linalg.inv(crystal.cell_A)[0])
+    sites = site_response(crystal, energy, optical, q100) * crystal.occupancy[:, None, None]
     g, w = np.polynomial.legendre.leggauss(order)
     layout = np.array(list(product(range(order), repeat=3)))
     weights = (w[layout] / 2).prod(axis=1)
@@ -38,7 +44,7 @@ def motif(crystal, energy, optical, order):
     return Crystal(positions - crystal.cell_A.sum(axis=1) / 2), contrast, q100
 
 
-def population(q100, energy, grain, contrast, domain, rolls, *, depths=(240., 500., 760.)):
+def population(q100, energy, grain, contrast, domain, rolls, *, depths=(240., 500., 760.), roll_origin_deg=0.):
     # Set the sample's preferred normal once using the nominal 1.6° geometry.
     angle = np.deg2rad(1.6)
     target_exit = 2 * np.arcsin(q100 * wavelength_A(energy) / (4 * np.pi)) - angle
@@ -46,7 +52,8 @@ def population(q100, energy, grain, contrast, domain, rolls, *, depths=(240., 50
     normal /= np.linalg.norm(normal)
     center = np.arctan2(normal[0], normal[2]) - np.pi / 2
     poses = []
-    for tilt, depth, roll in product((-2.5, 2.5), depths, np.arange(rolls) * 2 * np.pi / rolls):
+    azimuths = np.deg2rad(roll_origin_deg) + np.arange(rolls) * 2 * np.pi / rolls
+    for tilt, depth, roll in product((-2.5, 2.5), depths, azimuths):
         fixed = Rotation.from_rotvec([0, center + np.deg2rad(tilt), 0])
         around_normal = Rotation.from_rotvec([roll, 0, 0])
         rotation = (fixed * around_normal).as_matrix()
@@ -111,70 +118,133 @@ def draw(path, panel_geometry, maps, traces, elevation):
     plt.close(fig)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("packet", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--backend", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--plot", action="store_true")
-    args = parser.parse_args()
-    args.output.mkdir()
+def fixture(packet):
     energy = 2477.6
-    cif = args.packet / "reference/mcneill/P3HT_Dudenko.cif"
+    cif = packet / "reference/mcneill/P3HT_Dudenko.cif"
     crystal = Crystal.from_cif(cif, x_hkl=[1, 0, 0], z_uvw=[0, 0, 1])
-    sulfur = data(args.packet / "reference/gi/S_anomalous.csv")
+    sulfur = data(packet / "reference/gi/S_anomalous.csv")
     optical = sulfur[np.argmin(abs(sulfur["energy_eV"] - energy))]
     assert abs(optical["energy_eV"] - energy) < 1e-10
-    grain, contrast, q100 = motif(crystal, energy, optical, 4)
     domain = FiniteDomain((4, 1, 1), crystal.cell_A, origin_A=-1.5 * crystal.cell_A[:, 0])
-    table = data(args.packet / "reference/layer/optics.csv")
+    stack, vacuum, beta = layer_optics(packet, energy)
+    panel = DetectorPanel((15, 19), (145., 0., 42.), (5., 7.), u_hat=(0, 1, 0), v_hat=(0, 0, 1))
+    return energy, crystal, optical, domain, vacuum, stack, beta, panel
+
+
+def layer_optics(packet, energy):
+    table = data(packet / "reference/layer/optics.csv")
     v = table[np.argmin(abs(table["E_eV"] - energy))]
+    if abs(v["E_eV"] - energy) > 1e-10:
+        raise ValueError(f"the fixture requires tabulated layer optics at {energy:g} eV")
     plane = v["delta_plane"] + 1j * v["beta_plane"]
     normal = v["delta_normal"] + 1j * v["beta_normal"]
     stack = LayerStack(Layer("air"), [layer("P3HT", np.diag([plane, plane, normal]), thickness_nm=100)],
                        layer("Si", v["delta_Si"] + 1j * v["beta_Si"]))
     vacuum = LayerStack(Layer("air"), [Layer("P3HT", thickness_nm=100)], Layer("Si"))
-    panel = DetectorPanel((15, 19), (145., 0., 42.), (5., 7.), u_hat=(0, 1, 0), v_hat=(0, 0, 1))
+    return stack, vacuum, (plane.imag, normal.imag)
+
+
+def convergence(path, observed, expected):
+    """Compare all three raw branches and weight each physical pixel once."""
+    for key in ("alpha_i_deg", "branches", "q_lab_Ainv", "solid_angle_sr"):
+        np.testing.assert_array_equal(observed[key], expected[key])
+    np.testing.assert_array_equal(np.isfinite(observed["power"]), np.isfinite(expected["power"]))
+    metrics = []
+    for index, incidence in enumerate(observed["alpha_i_deg"]):
+        weak = ((8, 0), (14, 9)) if index == 0 else ((7, 0), (14, 9))
+        solid = observed["solid_angle_sr"][index]
+        lamellar = (observed["exit_angle_deg"][index] >= 12) & (observed["exit_angle_deg"][index] <= 20)
+        for label, test, ref in zip(observed["branches"], observed["power"][index], expected["power"][index], strict=True):
+            difference = test - ref
+            live = np.isfinite(ref)
+            worst = list(np.unravel_index(np.nanargmax(abs(difference)), ref.shape))
+            row = {
+                "incidence_deg": float(incidence), "branch": str(label), "peak_e2": float(np.nanmax(ref)),
+                "worst_pixel_vu": [int(i) for i in worst],
+                "max_abs_error_e2": float(np.nanmax(abs(difference))),
+                "weak_pixels": [{"v": v, "u": u, "test_e2": float(test[v, u]), "reference_e2": float(ref[v, u]),
+                                 "signed_error_e2": float(difference[v, u])} for v, u in weak],
+                "roi": {},
+            }
+            for name, accepted in (("full", live), ("100_exit_12_to_20_deg", live & lamellar)):
+                row["roi"][name] = {
+                    "live_pixels": int(accepted.sum()),
+                    "max_error_over_peak": float(max(abs(difference[accepted])) / max(ref[accepted])),
+                    "integral_e2_sr": float(solid[accepted] @ test[accepted]),
+                    "reference_e2_sr": float(solid[accepted] @ ref[accepted]),
+                    "relative_integral_error": float((solid[accepted] @ difference[accepted]) / (solid[accepted] @ ref[accepted])),
+                }
+            metrics.append(row)
+    path.write_text(json.dumps(metrics, indent=2) + "\n")
+    return max(abs(region[key]) for row in metrics for region in row["roi"].values()
+               for key in ("max_error_over_peak", "relative_integral_error"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("packet", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--backend", choices=("numpy", "cupy"), default="numpy")
+    parser.add_argument("--rolls", type=int, default=16)
+    parser.add_argument("--background-order", type=int, default=8)
+    parser.add_argument("--roll-origin-deg", type=float, default=0.)
+    parser.add_argument("--ray-block", type=int, default=64)
+    parser.add_argument("--panel-only", action="store_true")
+    parser.add_argument("--reference", type=Path, help="refined three-branch p3ht-dwba.npz")
+    parser.add_argument("--expect-underresolved", action="store_true")
+    parser.add_argument("--plot", action="store_true")
+    args = parser.parse_args()
+    if min(args.rolls, args.background_order, args.ray_block) < 1 or not np.isfinite(args.roll_origin_deg):
+        parser.error("node counts and ray block must be positive, and roll origin must be finite")
+    if args.expect_underresolved and args.reference is None:
+        parser.error("--expect-underresolved requires --reference")
+    args.output.mkdir()
+    energy, crystal, optical, domain, vacuum, stack, beta, panel = fixture(args.packet)
+    grain, contrast, q100 = motif(crystal, energy, optical, args.background_order)
+    poses = population(q100, energy, grain, contrast, domain, args.rolls, roll_origin_deg=args.roll_origin_deg)
     elevation = np.linspace(0.2, 24, 121)
     alpha = np.deg2rad(elevation)
     exit_rays = np.column_stack([np.cos(alpha), np.zeros(len(alpha)), np.sin(alpha)])
-    poses, fine, finer = [population(q100, energy, grain, contrast, domain, rolls) for rolls in (4, 8, 16)]
-    grain_refined, contrast_refined, _ = motif(crystal, energy, optical, 6)
-    background_refined = population(q100, energy, grain_refined, contrast_refined, domain, 4)
-    maps, traces, panels = [], [], []
+    arrays = {key: [] for key in ("power", "traces", "q_lab_Ainv", "q_lab_corners_Ainv", "solid_angle_sr", "exit_angle_deg")}
+    timings = []
     for incidence in (0.8, 1.6):
         beam = Beam.grazing(incidence, "p")
         panel_geometry = panel.geometry(beam, [energy])
         panel_rays = panel_geometry.k_out_unit.values.reshape(-1, 3)
-        mats = (vacuum, stack, (plane.imag, normal.imag), args.backend)
-        full = intensities(energy, beam, panel_rays, poses, *mats)
+        mats = (vacuum, stack, beta, args.backend)
+        start = perf_counter()
+        full = intensities(energy, beam, panel_rays, poses, *mats, ray_block=args.ray_block)
+        timings.append(perf_counter() - start)
         full[:, ~panel_geometry.valid.values.reshape(-1)] = np.nan
-        trace = intensities(energy, beam, exit_rays, poses, *mats)
-        trial = intensities(energy, beam, exit_rays, fine, *mats)
-        reference = intensities(energy, beam, exit_rays, finer, *mats)
-        numerical = [np.max(abs(value - reference), axis=1) / np.max(reference, axis=1) for value in (trace, trial)]
-        assert np.max(numerical[1]) < 1e-6
-        print(f"{incidence:g}° incidence, {len(poses)} grain centers and poses, {np.isnan(full[2]).sum()} masked panel rays")
-        print(f"relative to 16 rolls, max difference / peak with 4 and 8 rolls {numerical[0]} {numerical[1]}")
-        lamellar = (elevation >= 12) & (elevation <= 20)
-        lamellar_peaks = elevation[lamellar][np.argmax(reference[:, lamellar], axis=1)]
-        print(f"(100) window peak elevations {lamellar_peaks}, peak intensities {np.max(reference[:, lamellar], axis=1)}")
-        sampled = np.flatnonzero(lamellar)[::4]
-        checked_background = intensities(energy, beam, exit_rays[sampled], background_refined, *mats)
-        residual = np.max(abs(checked_background - trace[:, sampled]), axis=1) / np.max(trace[:, sampled], axis=1)
-        assert np.max(residual) < 0.01
-        print(f"background quadrature order 4 vs 6, sampled (100) max difference / peak {residual}")
+        print(f"{incidence:g}° incidence, {len(poses)} poses, {np.isnan(full[2]).sum()} masked rays, {timings[-1]:.3f} s", flush=True)
         np.testing.assert_array_equal(np.isnan(full[0]), np.isnan(full[2]))
         two_theta = np.rad2deg(np.arccos(np.clip(panel_rays @ beam.k_in, -1, 1))).max()
         assert 2 * np.rad2deg(np.arcsin(q100 * wavelength_A(energy) / (4 * np.pi))) < two_theta < 80
         print(f"maximum panel 2θ {two_theta:.3f}°, outside panel (020) and (002)")
-        maps.append(full.reshape((3, *panel.shape)))
-        traces.append(reference)
-        panels.append(panel_geometry.q_lab_xyz.values[0])
-    np.savez_compressed(args.output / "p3ht-dwba.npz", power=maps, traces=traces, q_lab_Ainv=panels,
-                        alpha_f_deg=elevation, alpha_i_deg=[0.8, 1.6], branches=["born", "absorption", "dwba"])
+        arrays["power"].append(full.reshape((3, *panel.shape)))
+        arrays["q_lab_Ainv"].append(panel_geometry.q_lab_xyz.values[0])
+        arrays["q_lab_corners_Ainv"].append(panel_geometry.q_lab_corners_xyz.values[0])
+        arrays["solid_angle_sr"].append(panel_geometry.solid_angle_sr.values)
+        arrays["exit_angle_deg"].append(panel_geometry.exit_angle_deg.values)
+        if not args.panel_only or args.plot:
+            arrays["traces"].append(intensities(energy, beam, exit_rays, poses, *mats, ray_block=args.ray_block))
+    arrays = {key: np.asarray(value) for key, value in arrays.items()}
+    arrays.update(alpha_f_deg=elevation, alpha_i_deg=np.array([0.8, 1.6]), branches=np.array(["born", "absorption", "dwba"]))
+    np.savez_compressed(args.output / "p3ht-dwba.npz", **arrays)
+    (args.output / "sampling.json").write_text(json.dumps({
+        "rolls": args.rolls, "roll_origin_deg": args.roll_origin_deg, "cell_background_order_per_axis": args.background_order,
+        "discrete_grain_depths_nm": [24, 50, 76], "discrete_tilt_offsets_deg": [-2.5, 2.5],
+        "domain_repeats": [4, 1, 1], "film_thickness_nm": 100, "energy_eV": energy, "beta_plane_normal": beta,
+        "backend": args.backend, "ray_block": args.ray_block, "panel_solve_s": timings,
+    }, indent=2) + "\n")
+    if args.reference is not None:
+        with np.load(args.reference) as refined:
+            worst = convergence(args.output / "convergence.json", arrays, refined)
+        print(f"Worst peak-scaled pixel or relative integral discrepancy {worst:.8g}", flush=True)
+        if (worst >= 1e-6) != args.expect_underresolved:
+            raise AssertionError("unexpected full-panel convergence result")
     if args.plot:
-        draw(args.output / "p3ht-dwba.png", panel_geometry, np.asarray(maps), traces, elevation)
+        draw(args.output / "p3ht-dwba.png", panel_geometry, arrays["power"], arrays["traces"], elevation)
 
 
 if __name__ == "__main__":

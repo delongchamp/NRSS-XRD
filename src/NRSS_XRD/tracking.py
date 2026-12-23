@@ -3,7 +3,7 @@
 import numpy as np
 
 from .conventions import cartesian_A, rotation, wavelength_A
-from .polarization import analyzer_vectors, jones_channels, transverse_frame
+from .polarization import analyzer_vectors, jones_channels, outgoing_analyzers, transverse_frame
 
 
 def prepare_tracking(crystal, q_xyz, energies, experiment, beam, texture, angles_deg):
@@ -35,7 +35,9 @@ def prepare_tracking(crystal, q_xyz, energies, experiment, beam, texture, angles
     pose = specimen_pose @ texture.rotation
     k_out = np.cos(2 * theta)[..., None] * beam.k_in + np.sin(2 * theta)[..., None] * tangent
     q_lab = scale[:, None, None] * (k_out - beam.k_in)
-    outgoing = analyzer_vectors(k_out, s)
+    outgoing, analyzer_attrs = outgoing_analyzers(
+        beam.k_in, k_out, experiment.analyzer_basis, default="scattering_plane", scattering_s=s,
+    )
     incoming = analyzer_vectors(beam.k_in, s)
     fields = beam.fields(angles_deg)
     azimuth = np.deg2rad(np.remainder(experiment.roll_angles_deg, 360))
@@ -52,6 +54,7 @@ def prepare_tracking(crystal, q_xyz, energies, experiment, beam, texture, angles
         "q_lab": q_lab,
         "k_out": k_out,
         "outgoing": outgoing,
+        "analyzer_attrs": analyzer_attrs,
         "incoming": incoming,
         "fields": fields,
         "coherencies": beam.coherencies,
@@ -126,6 +129,10 @@ def project_tracked(
         basis_name: (pairs + ("analyzer", "incoming_basis"), xp.where(live[..., None, None], base, xp.nan), {"units": "electron"}),
         "valid": (pairs, live, {}),
         "support": (pairs, live, {}),
+        "analyzer_basis_xyz": (
+            pairs + ("analyzer", "xyz"), xp.where(live[..., None, None], outgoing, xp.nan), dict(geometry["analyzer_attrs"]),
+        ),
+        "incoming_basis_xyz": (("incoming_basis", "xyz"), canonical, {"second_axis": "s cross k_in"}),
     }
     coordinates = {
         "analyzer": ["s", "p"],
@@ -167,6 +174,8 @@ def project_tracked(
         coordinates["incident_jones_xyz"] = (("incident", "xyz"), incident)
         if len(angles_deg) == len(incident):
             coordinates["incident_angle_deg"] = ("incident", angles_deg, {"units": "degree"})
+    else:
+        variables["incident_coherency_xyz"] = (("incident", "cartesian_out", "cartesian_in"), density, {"frame": "laboratory"})
     weights = xp.asarray(experiment.analyzer_weights, dtype=precision)
     total = xp.einsum("...ab,a->...b", intensity, weights)
     variables["I_analyzed"] = (

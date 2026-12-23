@@ -6,7 +6,7 @@ import numpy as np
 
 from .conventions import frozen, real_array, reciprocal_A, unit_vector
 from .domains import FiniteDomain
-from .polarization import analyzer_weights, coherency_matrices, polarization_vectors
+from .polarization import analyzer_reference, analyzer_weights, coherency_matrices, polarization_vectors
 from .texture import Texture
 
 
@@ -97,6 +97,7 @@ class Experiment:
     roi: np.ndarray | None = None
     specimen_rotation: np.ndarray | None = None
     domain: FiniteDomain | None = None
+    analyzer_basis: str | np.ndarray | None = None
 
     def __post_init__(self):
         if not isinstance(self.apply_displacements, (bool, np.bool_)):
@@ -156,6 +157,7 @@ class Experiment:
         else:
             raise ValueError(f"unknown experiment observable {self.observable!r}")
         if self.observable in ("track_bragg", "fixed_panel"):
+            object.__setattr__(self, "analyzer_basis", analyzer_reference(self.analyzer_basis))
             weights = (1, 1) if self.analyzer_weights is None else self.analyzer_weights
             object.__setattr__(self, "analyzer_weights", analyzer_weights(weights))
             if self.normalize_at_eV is not None:
@@ -163,6 +165,8 @@ class Experiment:
                 if normalizer.ndim != 0 or normalizer <= 0:
                     raise ValueError("normalize_at_eV must be a positive energy")
                 object.__setattr__(self, "normalize_at_eV", float(normalizer))
+        elif self.analyzer_basis is not None:
+            raise ValueError("analyzer_basis requires a tracked reflection or fixed panel")
 
     @classmethod
     def at_q(cls, q_xyz, *, unit="A^-1", solver="born", f0_mode="finite_q", apply_displacements=True, domain=None):
@@ -178,7 +182,7 @@ class Experiment:
     def track_bragg(
         cls, hkl, *, roll_zero_uvw, plane_direction=None, analyzer_weights=None,
         normalize_at_eV=None, solver="born", f0_mode="finite_q", apply_displacements=True,
-        roll_angles_deg=None, roll_weights=None, roll_method="explicit", domain=None,
+        roll_angles_deg=None, roll_weights=None, roll_method="explicit", domain=None, analyzer_basis=None,
     ):
         """Track signed reflections in a fixed laboratory scattering plane.
 
@@ -187,27 +191,31 @@ class Experiment:
         Optional azimuths rotate grains about each signed pole in degrees.
         Nonnegative roll masses are normalized before averaging intensities.
         The harmonic method uses nine node evaluations for larger E1 grids.
+        ``analyzer_basis`` selects the scattering plane, the sample surface
+        or a real laboratory first-axis reference.
         """
         return cls(
             "track_bragg", solver, hkl=hkl, roll_zero_uvw=roll_zero_uvw,
             f0_mode=f0_mode, plane_direction=plane_direction,
             analyzer_weights=analyzer_weights, normalize_at_eV=normalize_at_eV, apply_displacements=apply_displacements,
             roll_angles_deg=roll_angles_deg, roll_weights=roll_weights, roll_method=roll_method, domain=domain,
+            analyzer_basis=analyzer_basis,
         )
 
     @classmethod
     def fixed_panel(
         cls, panel, *, roi=None, specimen_rotation=None, analyzer_weights=None, normalize_at_eV=None,
-        f0_mode="finite_q", apply_displacements=True, domain=None,
+        f0_mode="finite_q", apply_displacements=True, domain=None, analyzer_basis=None,
     ):
         """Evaluate finite-object Born intensity on fixed physical pixels.
 
         ``specimen_rotation`` maps the specimen to the lab. Texture rotations
         map the crystal to the specimen. The same laboratory beam illuminates
         every grain and the accepted pixels remain fixed across energies.
+        ``analyzer_basis`` selects the outgoing basis for ``I_analyzed``.
         """
         return cls(
             "fixed_panel", panel=panel, roi=roi, specimen_rotation=specimen_rotation,
             analyzer_weights=analyzer_weights, normalize_at_eV=normalize_at_eV,
-            f0_mode=f0_mode, apply_displacements=apply_displacements, domain=domain,
+            f0_mode=f0_mode, apply_displacements=apply_displacements, domain=domain, analyzer_basis=analyzer_basis,
         )

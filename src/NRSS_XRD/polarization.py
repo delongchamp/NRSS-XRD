@@ -22,6 +22,64 @@ def analyzer_vectors(k_out, s):
     return np.stack([s, np.cross(s, k_out)], axis=-2)
 
 
+def analyzer_reference(value):
+    """Validate a named outgoing basis or a laboratory first-axis reference."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value not in ("scattering_plane", "surface"):
+            raise ValueError("analyzer_basis must be 'scattering_plane', 'surface' or a laboratory vector")
+        return value
+    return frozen(unit_vector(value, "analyzer_basis"))
+
+
+def surface_azimuth(rays, *, reciprocal=False):
+    """Return the planar ray azimuth with a fixed convention at normal incidence."""
+    x, y = rays[..., 0], rays[..., 1]
+    azimuth = np.arctan2(-y, -x) if reciprocal else np.arctan2(y, x)
+    return np.where((x == 0) & (y == 0), -np.pi if reciprocal else 0., azimuth)
+
+
+def outgoing_analyzers(k_in, k_out, selection, *, default, scattering_s=None):
+    """Resolve real transverse analyzer rows and their laboratory convention."""
+    basis = default if selection is None else selection
+    if isinstance(basis, str) and basis == "surface":
+        phi = surface_azimuth(k_out, reciprocal=True)
+        s = np.stack([np.sin(phi), -np.cos(phi), np.zeros_like(phi)], axis=-1)
+        return np.stack([s, np.cross(k_out, s)], axis=-2), {
+            "convention": "surface",
+            "first_axis": "surface azimuthal s; normal exit uses lab +y",
+            "second_axis": "k_out cross s",
+        }
+    if isinstance(basis, str):
+        if scattering_s is None:
+            reference = np.eye(3)[np.argmin(abs(k_in))]
+            _, fallback = transverse_frame(k_in, reference)
+            cross = np.cross(k_in, k_out)
+            scattering_s = np.where(np.linalg.norm(cross, axis=-1, keepdims=True) < 1e-12, fallback, cross)
+        reference = scattering_s
+        attrs = {
+            "convention": "scattering_plane",
+            "first_axis": "incident cross outgoing; collinear uses scattering plane or least-aligned lab axis",
+            "second_axis": "s cross k_out",
+        }
+    else:
+        reference = basis
+        attrs = {
+            "convention": "laboratory",
+            "first_axis": "projected lab reference; parallel uses least-aligned lab axis",
+            "reference_xyz": basis.tolist(),
+            "second_axis": "s cross k_out",
+        }
+    s = reference - (reference * k_out).sum(axis=-1, keepdims=True) * k_out
+    norm = np.linalg.norm(s, axis=-1, keepdims=True)
+    missing = norm < 1e-12
+    axis = np.eye(3)[np.argmin(abs(k_out), axis=-1)]
+    fallback = axis - (axis * k_out).sum(axis=-1, keepdims=True) * k_out
+    s = np.where(missing, fallback / np.linalg.norm(fallback, axis=-1, keepdims=True), s / np.where(missing, 1., norm))
+    return analyzer_vectors(k_out, s), attrs
+
+
 def polarization_vectors(k_in, fields):
     """Validate and normalize Cartesian complex fields with one incident axis."""
     vectors = np.atleast_2d(fields)

@@ -46,6 +46,16 @@ def _aligned_weight(value, reference, name, *, fraction=False):
     return item
 
 
+def _blur(data, kernel):
+    from scipy.signal import convolve
+
+    v, u = data.get_axis_num("v"), data.get_axis_num("u")
+    shape = [1] * data.ndim
+    shape[v], shape[u] = kernel.shape
+    ordered = kernel if v < u else kernel.T
+    return data.copy(data=convolve(data.values, ordered.reshape(shape), mode="same", method="direct"))
+
+
 def reduce_panel(
     dataset, *, roi=None, exposure=1., efficiency=1., footprint_fraction=1., attenuation=1., background=0., psf=None,
 ):
@@ -55,9 +65,11 @@ def reduce_panel(
     Exposure is relative to the chosen incident monitor. Efficiency,
     footprint and attenuation are probabilities. Background uses the same
     weighted units as the detector output. A nonnegative odd-sized PSF
-    distributes signal before detector efficiency, with zero outside the panel.
+    distributes signal before detector efficiency and masking, with zero
+    outside the panel and at rays blocked by the beamstop. Dead pixels can
+    contribute to adjacent detector pixels. With a cropped solve, all
+    illuminated PSF inputs of each selected pixel must have been computed.
     """
-    from scipy.signal import convolve
     import xarray as xr
 
     if "panel_reduction" in dataset.attrs:
@@ -68,7 +80,14 @@ def reduce_panel(
     raw = dataset.I_raw
     live = dataset.valid
     geometry = dataset.solid_angle_sr
-    chosen = np.ones(geometry.shape, bool) if roi is None else np.asarray(roi)
+    if roi is None:
+        roi = dataset.get("roi", np.ones(geometry.shape, bool))
+    if isinstance(roi, xr.DataArray):
+        _, roi = xr.align(geometry, roi, join="exact", copy=False)
+        if set(roi.dims) != set(geometry.dims):
+            raise ValueError("roi dimensions must match the detector")
+        roi = roi.transpose(*geometry.dims)
+    chosen = np.asarray(roi)
     if chosen.shape != geometry.shape or chosen.dtype.kind != "b":
         raise ValueError("roi must be a boolean array with the detector shape")
     selection = xr.DataArray(chosen, dims=geometry.dims, coords=geometry.coords)
@@ -85,26 +104,36 @@ def reduce_panel(
     }
     if json.loads(dataset.attrs.get("provenance_json", "{}")).get("solver") == "dwba" and np.any(weights["attenuation"].values != 1):
         raise ValueError("DWBA already includes attenuation in the layer fields")
-    signal = raw.where(live, 0) * geometry * weights["exposure"] * weights["footprint_fraction"] * weights["attenuation"]
+    support = dataset.get("support", live)
+    illuminated = dataset.get("illuminated", xr.ones_like(live, dtype=bool))
+    detector_active = dataset.get("detector_active", live)
+    target = illuminated & detector_active & selection
+    signal = dataset.get("I_psf_input", raw).where(support & illuminated, 0)
+    signal = signal * geometry * weights["exposure"] * weights["footprint_fraction"] * weights["attenuation"]
+    complete = support | ~illuminated
     psf_shape = None
     if psf is not None:
         kernel = real_array(psf, "psf")
         if kernel.ndim != 2 or any(size % 2 == 0 for size in kernel.shape) or np.any(kernel < 0) or not np.isfinite(kernel.sum()) or kernel.sum() <= 0:
             raise ValueError("psf must be an odd-sized nonnegative 2D kernel of positive mass")
-        shape = [1] * signal.ndim
-        shape[signal.get_axis_num("v")], shape[signal.get_axis_num("u")] = kernel.shape
-        if signal.get_axis_num("v") > signal.get_axis_num("u"):
-            kernel = kernel.T
-        signal = signal.copy(data=convolve(signal.values, (kernel / kernel.sum()).reshape(shape), mode="same", method="direct"))
-        psf_shape = list(shape)
+        complete = _blur((illuminated & ~support).astype(np.int64), (kernel > 0).astype(np.int64)) == 0
+        if bool((target & ~complete).any()):
+            raise ValueError("PSF requires illuminated rays outside computed support; evaluate a larger panel ROI")
+        signal = _blur(signal, kernel / kernel.sum())
+        psf_shape = list(kernel.shape)
+        effective = target
     signal = (signal * weights["efficiency"]).where(effective)
     measured = signal + weights["background"]
-    coverage = geometry.where(effective).sum(("v", "u")) / geometry.where(selection).sum(("v", "u"))
+    target_area = geometry.where(target).sum(("v", "u"))
+    coverage = target_area / geometry.where(selection).sum(("v", "u"))
+    support_coverage = geometry.where(target & complete).sum(("v", "u")) / target_area.where(target_area > 0)
     result = dataset.assign(
         I_detector=measured.assign_attrs(units="electron^2 sr", background_included="true"),
         I_roi=measured.sum(("v", "u"), skipna=True, min_count=1).assign_attrs(units="electron^2 sr"),
         I_roi_signal=signal.sum(("v", "u"), skipna=True, min_count=1).assign_attrs(units="electron^2 sr"),
         roi_solid_angle_coverage=coverage.assign_attrs(units="1"),
+        roi_psf_support_coverage=support_coverage.assign_attrs(units="1"),
+        psf_support_complete=complete,
     )
     result.attrs["panel_reduction"] = json.dumps({
         "sequence": ["solid_angle", "exposure", "footprint", "attenuation", "psf", "efficiency", "background", "roi"],

@@ -9,7 +9,7 @@ from .crystal import Crystal
 from .domains import FiniteDomain
 from .ensemble import probabilities
 from .layers import LayerStack
-from .polarization import coherency_matrices, polarization_vectors
+from .polarization import analyzer_reference, coherency_matrices, outgoing_analyzers, polarization_vectors, surface_azimuth
 from .results import DiffractionResult
 from .texture import Texture
 
@@ -82,7 +82,7 @@ class ScatteringRegion:
 
 def _surface_basis(direction):
     """Return the surface s and transverse p basis for a downward ray."""
-    azimuth = np.arctan2(direction[1], direction[0])
+    azimuth = surface_azimuth(direction)
     s = np.array([-np.sin(azimuth), np.cos(azimuth), 0.])
     return np.stack([s, np.cross(direction, s)])
 
@@ -128,13 +128,14 @@ class LayeredScattering:
         self.k_in = frozen(k_in)
         self.k_out = frozen(k_out)
         self.incoming_basis = frozen(_surface_basis(k_in))
-        self.outgoing_basis = frozen(np.array([_surface_basis(-ray) * np.array([[-1.], [1.]]) for ray in k_out]))
+        basis, _ = outgoing_analyzers(k_in, k_out, None, default="surface")
+        self.outgoing_basis = frozen(basis)
         scale = 2 * np.pi * np.sqrt(stack.layers[0].permittivity(energy)[0].real) / wavelength_A(energy)
         self.q_lab_Ainv = frozen(scale * (k_out - k_in))
         self._modes_in = modes_in
         self._modes_rev = modes_rev
-        self._azi_in = np.rad2deg(np.arctan2(k_in[1], k_in[0]))
-        self._azi_rev = np.rad2deg(np.arctan2(-k_out[:, 1], -k_out[:, 0]))
+        self._azi_in = np.rad2deg(surface_azimuth(k_in))
+        self._azi_rev = np.rad2deg(surface_azimuth(k_out, reciprocal=True))
 
     def _fields(self, layer, depths, *, paths):
         xp = self.backend.xp
@@ -165,8 +166,9 @@ class LayeredScattering:
             mask = xp.asarray(self.valid).reshape((len(self.valid),) + (1,)*(channels.ndim - 1))
             return xp.where(mask, channels, xp.nan)
 
-    def intensity(self, jones, *, fields=None, coherency=None):
+    def intensity(self, jones, *, fields=None, coherency=None, analyzer_basis=None):
         """Use fixed Cartesian incident pure or mixed fields and return analyzer intensities."""
+        selection = analyzer_reference(analyzer_basis)
         if (fields is None) == (coherency is None):
             raise ValueError("provide exactly one of fields or coherency")
         with self.backend.context():
@@ -174,6 +176,9 @@ class LayeredScattering:
             jones = xp.asarray(jones)
             if jones.shape != (len(self.valid), 2, 2):
                 raise ValueError("Jones array must have shape (ray, analyzer, incoming)")
+            if selection is not None:
+                requested, _ = outgoing_analyzers(self.k_in, self.k_out, selection, default="surface")
+                jones = xp.asarray(requested @ self.outgoing_basis.swapaxes(-1, -2)) @ jones
             basis = xp.asarray(self.incoming_basis)
             if fields is not None:
                 coefficients = xp.asarray(polarization_vectors(self.k_in, fields)) @ basis.T
@@ -182,7 +187,7 @@ class LayeredScattering:
             polarizations = basis @ density @ basis.T
             return xp.einsum("rbi,cij,rbj->rbc", jones, polarizations, jones.conj()).real
 
-    def population(self, members, *, weights=None, fields=None, coherency=None):
+    def population(self, members, *, weights=None, fields=None, coherency=None, analyzer_basis=None):
         """Average intensities over independent groups of explicitly placed coherent regions."""
         members = tuple(members)
         probability, _ = probabilities(weights, len(members))
@@ -190,7 +195,9 @@ class LayeredScattering:
         with self.backend.context():
             for group, mass in zip(members, probability, strict=True):
                 if mass > 0:
-                    term = mass * self.intensity(self.jones(group), fields=fields, coherency=coherency)
+                    term = mass * self.intensity(
+                        self.jones(group), fields=fields, coherency=coherency, analyzer_basis=analyzer_basis,
+                    )
                     out = term if out is None else out + term
         return out
 
@@ -277,7 +284,7 @@ class LayeredScattering:
 
 def layered_panel(
     stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
-    analyzer_weights=(1., 1.), backend="numpy", device=None, ray_block=256, return_xarray=True,
+    analyzer_weights=(1., 1.), analyzer_basis=None, backend="numpy", device=None, ray_block=256, return_xarray=True,
 ):
     """Evaluate grazing diffraction on fixed physical pixels and ordered energies.
 
@@ -300,9 +307,13 @@ def layered_panel(
     if isinstance(ray_block, (bool, np.bool_)) or not isinstance(ray_block, (int, np.integer)) or ray_block < 1:
         raise ValueError("ray_block must be a positive integer")
     transmission = validate_analyzer(analyzer_weights)
+    selection = analyzer_reference(analyzer_basis)
     geometry = panel.geometry(beam, energies_eV, roi=roi)
     rays = geometry.k_out_unit.values.reshape(-1, 3)
-    live_mask = geometry.valid.values & (geometry.k_out_unit.values[..., 2] > 0)
+    outgoing, analyzer_attrs = outgoing_analyzers(beam.k_in, rays, selection, default="surface")
+    illuminated = geometry.illuminated.values & (geometry.k_out_unit.values[..., 2] > 0)
+    support = illuminated & geometry.roi.values
+    live_mask = support & geometry.detector_active.values
     field = beam.fields([0.])
     density = beam.coherencies
     n_fields = len(density) if field is None else len(field)
@@ -317,7 +328,7 @@ def layered_panel(
         angle_in = np.rad2deg(np.arcsin(np.clip(-beam.k_in[2], 0, 1)))
         for i, energy_eV in enumerate(energy):
             items = tuple(members(float(energy_eV))) if base_members is None else base_members
-            allowed = np.flatnonzero(live_mask[i].ravel())
+            allowed = np.flatnonzero(support[i].ravel())
             if not len(allowed):
                 for j, label in enumerate("sp"):
                     specular[i, j] = stack.solve(energy_eV, angle_in, label, backend=backend, device=device).reflectivity
@@ -326,21 +337,38 @@ def layered_panel(
                 solver = LayeredScattering(stack, energy_eV, beam.k_in, rays[subset], backend=backend, device=device)
                 if start == 0:
                     specular[i] = xp.stack([mode.reflectivity for mode in solver._modes_in])
-                all_channels[i, xp.asarray(subset)] = solver.population(items, weights=weights, fields=field, coherency=density)
+                all_channels[i, xp.asarray(subset)] = solver.population(
+                    items, weights=weights, fields=field, coherency=density, analyzer_basis=selection,
+                )
         analyzed = all_channels.reshape((*live_mask.shape, 2, n_fields))
-        raw = xp.einsum("...ab,a->...b", analyzed, analyzer)
+        total = xp.einsum("...ab,a->...b", analyzed, analyzer)
+        live = xp.asarray(live_mask)
+        raw = xp.where(live[..., None], total, xp.nan)
+        if np.any(support & ~live_mask):
+            analyzed = xp.where(live[..., None, None], analyzed, xp.nan)
         angle = xp.asarray(geometry.solid_angle_sr.values)
         dims = ("scan", "v", "u")
         variables = {
-            "valid": (dims, xp.asarray(live_mask), {}),
-            "support": (dims, xp.asarray(live_mask), {}),
+            "valid": (dims, live, {}),
+            "support": (dims, xp.asarray(support), {}),
+            "illuminated": (dims, xp.asarray(illuminated), {}),
+            "detector_active": (("v", "u"), xp.asarray(geometry.detector_active.values), {}),
             "roi": (("v", "u"), xp.asarray(geometry.roi.values), {}),
             "solid_angle_sr": (("v", "u"), angle, {"units": "sr"}),
+            "analyzer_basis_xyz": (("v", "u", "analyzer", "xyz"),
+                                   xp.asarray(outgoing.reshape((*panel.shape, 2, 3))), analyzer_attrs),
+            "incoming_basis_xyz": (("incoming_basis", "xyz"), xp.asarray(_surface_basis(beam.k_in)), {"second_axis": "k_in cross s"}),
             "I_analyzed": (dims + ("analyzer", "incident"), analyzed, {"units": "electron^2"}),
             "I_raw": (dims + ("incident",), raw, {"units": "electron^2"}),
             "I_pixel_solid_angle": (dims + ("incident",), raw * angle[..., None], {"units": "electron^2 sr"}),
             "reflectivity": (("scan", "incoming_basis"), specular, {"units": "1"}),
         }
+        if np.any(support & ~live_mask):
+            variables["I_psf_input"] = (dims + ("incident",), total, {"units": "electron^2"})
+        if density is not None:
+            variables["incident_coherency_xyz"] = (
+                ("incident", "cartesian_out", "cartesian_in"), xp.asarray(density), {"frame": "laboratory"},
+            )
         medium.synchronize()
     ambient = np.sqrt(stack.layers[0].permittivity(energy)[..., 0].real)
     coordinates = {name: (value.dims, value.values, dict(value.attrs)) for name, value in geometry.coords.items()}
@@ -352,6 +380,8 @@ def layered_panel(
     coordinates["analyzer_transmission"] = ("analyzer", transmission)
     if field is not None:
         coordinates["incident_jones_xyz"] = (("incident", "xyz"), field)
+    else:
+        coordinates.update(cartesian_out=["x", "y", "z"], cartesian_in=["x", "y", "z"])
     result = DiffractionResult(variables, coordinates, json.dumps({
         "schema_version": 1, "solver": "dwba", "observable": "fixed_panel", "backend": backend,
         "interface_depth_A": stack.interface_depth_A.tolist(), "layer_names": [item.name for item in stack.layers],

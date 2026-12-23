@@ -22,7 +22,6 @@ dependencies = [
 gpu = ["cupy-cuda13x>=14,<15"]
 md = ["ase>=3.26,<4", "mdanalysis>=2.10,<3"]
 chemistry = ["ase>=3.26,<4"]
-comparison = ["dans-diffraction==3.4.0", "matplotlib>=3.10.8,<3.11"]
 tutorials = ["ipykernel>=7,<8", "matplotlib>=3.10.8,<3.11", "nbclient>=0.10,<1", "nbformat>=5.10,<6"]
 docs = ["sphinx>=8.2,<10"]
 
@@ -40,6 +39,6 @@ testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = [
     "gpu: requires an actual CUDA device",
-    "validation: independent physics or external comparison",
+    "validation: independent physics",
     "notebook: installed notebook execution",
 ]

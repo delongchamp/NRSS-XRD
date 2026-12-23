@@ -105,8 +105,8 @@ class DetectorPanel:
         vertices = np.stack([edges[:-1, :-1], edges[:-1, 1:], edges[1:, 1:], edges[1:, :-1]], axis=-2)
         solid = _solid_angle(vertices)
         angle = np.arctan2(np.linalg.norm(np.cross(beam.k_in, out), axis=-1), out @ beam.k_in)
-        blocked = np.rad2deg(angle) <= self.beamstop_deg if (mask_direct or self.beamstop_deg > 0) else False
-        live = ~(self.mask | blocked)
+        illuminated = np.rad2deg(angle) > self.beamstop_deg if (mask_direct or self.beamstop_deg > 0) else np.ones(self.shape, bool)
+        active = ~self.mask
         selection = np.ones(self.shape, bool) if roi is None else np.asarray(roi)
         if selection.shape != self.shape or selection.dtype.kind != "b":
             raise ValueError("roi must be a boolean array with the detector shape")
@@ -119,7 +119,9 @@ class DetectorPanel:
         scan_axes = ("scan",) + panel_axes
         dataset = xr.Dataset(
             {
-                "valid": (scan_axes, np.broadcast_to(live & selection, q.shape[:3])),
+                "valid": (scan_axes, np.broadcast_to(illuminated & active & selection, q.shape[:3])),
+                "illuminated": (scan_axes, np.broadcast_to(illuminated, q.shape[:3])),
+                "detector_active": (panel_axes, active),
                 "roi": (panel_axes, selection),
                 "solid_angle_sr": (panel_axes, solid, {"units": "sr"}),
             },

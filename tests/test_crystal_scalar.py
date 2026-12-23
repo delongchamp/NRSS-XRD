@@ -49,11 +49,52 @@ def test_cif_special_position_and_double_expansion_guard(tmp_path):
     assert crystal.site_ids == ("C1", "C2", "C2@2")
     assert crystal.provenance.expansion[0].equivalent_operations == ("-x,-y,-z",)
     np.testing.assert_allclose(crystal.fractional[-1], [-0.2, -0.3, -0.4])
+    hkl = np.array([[1, -2, 3], [-1, 2, -3], [1, 1, 0]])
+    f = 3 - 2j
+    result = scalar_controls(crystal, hkl, [f] * 3)
+    expected = f * (1 + 0.8 * np.cos(2 * np.pi * (hkl @ [0.2, 0.3, 0.4])))
+    np.testing.assert_allclose(result.F_scalar[0], expected, atol=5e-14)
+    assert np.max(abs(result.F_scalar[0].values - (expected + f))) > 3
+    angle = np.deg2rad(100)
+    metric = np.array([[16, 0, 24*np.cos(angle)], [0, 25, 0], [24*np.cos(angle), 0, 36]])
+    inv_d_squared = np.einsum("bi,ij,bj->b", hkl, np.linalg.inv(metric), hkl)
+    np.testing.assert_allclose(result.d_A, 1 / np.sqrt(inv_d_squared), atol=3e-14)
     with pytest.raises(ValueError, match="double expansion"):
         Crystal.from_cif(path, symmetry="p1")
     path.write_text(path.read_text() + "\nC3 C 0.8 0.7 0.6 0.4\n")
     with pytest.raises(ValueError, match="C2.*C3.*overlap"):
         Crystal.from_cif(path)
+
+
+def scalar_controls(crystal, hkl, factors, *, backend="numpy"):
+    materials = {i: Material(i, str(i), OpticalConstants.constant(f)) for i, f in enumerate(factors, 1)}
+    return Diffraction(
+        crystal, materials, dict(zip(crystal.site_ids, materials, strict=True)), {"Energies": [2477.5]},
+        experiment=Experiment.structure_factors(hkl, f0_mode="as_tabulated"), backend=backend,
+    ).run()
+
+
+def check_signed_a02_and_half_translation(backend):
+    crystal = Crystal([[0, 0, 0], [.25, 0, 0]], cell=np.diag([8., 5., 7.]), fractional=True)
+    hkl = np.array([[1, 0, 0], [-1, 0, 0]])
+    answer = scalar_controls(crystal, hkl, [1, 1j], backend=backend)
+    np.testing.assert_allclose(answer.F_scalar[0], [2 + 0j, 0j], atol=1e-14)
+    np.testing.assert_allclose(answer.I_raw[0], [4, 0], atol=1e-14)
+    reversed_phase = np.exp(2j * np.pi * hkl @ crystal.fractional.T) @ [1, 1j]
+    assert np.max(abs(answer.F_scalar[0].values - reversed_phase)) > 1.99
+    translation = Crystal([[0, 0, 0], [.5, 0, 0]], cell=crystal.cell_A, fractional=True)
+    equivalent = scalar_controls(translation, [[-2, 0, 0], [-1, 0, 0], [1, 0, 0], [2, 0, 0]],
+                                 [1+1j, 1+1j], backend=backend)
+    np.testing.assert_allclose(equivalent.F_scalar[0], [2+2j, 0, 0, 2+2j], atol=1e-14)
+
+
+def test_scalar_controls_signed_a02_and_half_translation():
+    check_signed_a02_and_half_translation("numpy")
+
+
+@pytest.mark.gpu
+def test_scalar_controls_signed_a02_and_half_translation_cuda():
+    check_signed_a02_and_half_translation("cupy")
 
 
 def test_cif_rejects_inconsistent_setting(tmp_path):

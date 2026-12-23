@@ -571,7 +571,8 @@ class Diffraction:
                 self.crystal, q_xyz, energies, self.experiment, self.beam, self.texture, angles,
             )
             tracking_geometry = MappingProxyType({
-                name: None if value is None else frozen(value) for name, value in geometry.items()
+                name: MappingProxyType(value) if name == "analyzer_attrs" else None if value is None else frozen(value)
+                for name, value in geometry.items()
             })
         displacement = self.crystal.displacement_A2
         if not self.experiment.apply_displacements:
@@ -623,7 +624,7 @@ class Diffraction:
             "k_in": self.beam.k_in.tolist(),
             "incident_jones_real": None if polarization is None else polarization.real.tolist(),
             "incident_jones_imag": None if polarization is None else polarization.imag.tolist(),
-            "jones_handedness": "exp(-i omega t); s=k_in x plane_direction; p=s x k",
+            "jones_handedness": "exp(-i omega t); outgoing axes are given by analyzer_basis_xyz",
             "plane_direction": None if tracking_geometry is None else tracking_geometry["plane"].tolist(),
             "sample_rotation": self.texture.rotations[0].tolist() if len(self.texture.rotations) == 1 else None,
             "texture_probability_coverage": self.texture.coverage,
