@@ -458,6 +458,19 @@ wheels = [
 ]
 
 [[package]]
+name = "h5netcdf"
+version = "1.9.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "packaging" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/cd/67/cc8c2c5849ad8202b9286b60822f31b5c60b8b3d56bf956d9ec04b453c2a/h5netcdf-1.9.0.tar.gz", hash = "sha256:75c1a74d790867d5c55fcde806cd561fbc5cdb2b5e6b620d628cd5162bd19fbe", size = 88604, upload-time = "2026-12-14T13:11:09.058Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/13/01/bf3bf9a48ae31db71778f7dfdc50fc3d96a393fe1488017a43505fd4d521/h5netcdf-1.9.0-py3-none-any.whl", hash = "sha256:131c789c9ff42fe824b89ebaa511da2696dfd7a7b1d6a44595b3d96f5ac3cb15", size = 70441, upload-time = "2026-12-14T13:11:07.811Z" },
+]
+
+[[package]]
 name = "h5py"
 version = "3.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -950,6 +963,7 @@ version = "0.1.0a1"
 source = { editable = "." }
 dependencies = [
     { name = "gemmi" },
+    { name = "h5netcdf" },
     { name = "h5py" },
     { name = "numpy" },
     { name = "pyyaml" },
@@ -990,6 +1004,7 @@ requires-dist = [
     { name = "cupy-cuda13x", marker = "extra == 'gpu'", specifier = ">=14,<15" },
     { name = "dans-diffraction", marker = "extra == 'comparison'", specifier = "==3.4.0" },
     { name = "gemmi", specifier = ">=0.7.5,<1" },
+    { name = "h5netcdf", specifier = ">=1.7,<2" },
     { name = "h5py", specifier = ">=3.16,<4" },
     { name = "ipykernel", marker = "extra == 'tutorials'", specifier = ">=7,<8" },
     { name = "matplotlib", marker = "extra == 'tutorials'", specifier = ">=3.10,<4" },

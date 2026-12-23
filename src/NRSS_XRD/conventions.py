@@ -23,7 +23,7 @@ def real_array(value, name):
 
 def frozen(array):
     """Copy a numeric array to a buffer that cannot be made writable."""
-    array = np.ascontiguousarray(array)
+    array = np.asarray(array)
     return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
 
 
