@@ -10,7 +10,7 @@ def powder_debye(q_magnitude_Ainv, positions_A, factors, *, occupancy=None, u_is
 
     Accept one scattering factor per site or a table (q, site). Each factor
     uses the reduced complex convention. Optional scalar U uses Å² and the
-    supplied |q| values use angular Å⁻¹. Polarization and instrumental
+    supplied q magnitudes use angular Å⁻¹. Polarization and instrumental
     weighting are separate from this reference.
     """
     q = np.atleast_1d(real_array(q_magnitude_Ainv, "q_magnitude_Ainv"))

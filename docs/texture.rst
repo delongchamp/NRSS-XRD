@@ -1,5 +1,5 @@
 Texture, finite domains and reduction
-====================================
+======================================
 
 Texture rotations map the crystal into the specimen. A fixed-panel experiment can also set a separate specimen-to-lab rotation. Beam fields stay in the lab. Texture accepts positive weighted rotations or scalar-first quaternions. The valid mask removes support by probability mass. Solved intensities retain the missing mass in the coverage coordinate.
 
@@ -12,3 +12,5 @@ FiniteDomain gives an exact complex repeat transform with the supplied origin an
 Experiment.fixed_panel evaluates the same physical pixels across the ordered energy schedule. Outputs include signed center and corner q in lab angular Å⁻¹, a validity mask and raw analyzer-resolved intensities. Use reduce_panel once to apply solid angle, relative exposure, footprint, attenuation, PSF, detector efficiency and background. Retain the signal and the background-inclusive ROI result. The reduction reports weighted intensity in electron² sr. The calibration needed for measured counts is experiment specific.
 
 EnergySchedule.average_intensity integrates precomputed node intensities with explicit retained support mass. Use the flattened energy nodes to evaluate the geometry at each energy, then reshape the leading dimension to scan and node. straight_path_absorption gives a separate uniform-film reflection or transmission depth average. Use it only for the Born path model. The runnable panel example is examples/panel_texture.py.
+
+The Dudenko control in scripts/check_p3ht_film.py uses the packet's reconstructed chloride dispersion and film attenuation for a 100 nm film at 0.8 and 1.6 degrees. It compares the direction of tracked changes with those in the packet's area-integrated panel, and checks the 020 and 002 visibility limits. The second sulfur response is an illustrative constant site factor. Quantitative TFSI predictions require measured data.
