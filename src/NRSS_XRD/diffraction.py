@@ -20,7 +20,7 @@ from .experiments import Beam, Experiment, Texture
 from .optics import OpticalConstants, _it92_coefficients
 from .panel_solve import PanelPreparation, prepare_panel, run_panel
 from .results import DiffractionResult, write_netcdf, write_run_config
-from .solvers import build_phase_cache, direct_amplitudes
+from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
 from .tracking import prepare_tracking, project_tracked
 from .tensors import combine_tensors, moment_from_Q, uniaxial_Q
 
@@ -124,7 +124,7 @@ def _angles(schedule):
 def _options(options):
     if not isinstance(options, Mapping):
         raise TypeError("backend_options must be a mapping")
-    unexpected = options.keys() - {"precision", "workspace_bytes", "device", "phase_cache"}
+    unexpected = options.keys() - {"precision", "workspace_bytes", "device", "phase_cache", "contraction"}
     if unexpected:
         raise ValueError(f"unknown backend_options field {next(iter(unexpected))!r}")
     precision = options.get("precision", "double")
@@ -139,7 +139,11 @@ def _options(options):
     cache = options.get("phase_cache", True)
     if not isinstance(cache, bool):
         raise ValueError("backend_options.phase_cache must be a boolean")
-    return MappingProxyType({"precision": precision, "workspace_bytes": workspace, "device": device, "phase_cache": cache})
+    contraction = options.get("contraction", "einsum")
+    if contraction not in ("einsum", "matmul"):
+        raise ValueError("backend_options.contraction must be 'einsum' or 'matmul'")
+    return MappingProxyType({"precision": precision, "workspace_bytes": workspace, "device": device,
+                             "phase_cache": cache, "contraction": contraction})
 
 
 def _checksum(*arrays):
@@ -174,6 +178,7 @@ class PreparedDiffraction:
     displacement_A2: np.ndarray
     scalar_groups: tuple | None
     panel_geometry: PanelPreparation | None
+    _direct_inputs: DirectInputs
 
     def run(self):
         """Execute the immutable plan and return native arrays."""
@@ -182,16 +187,17 @@ class PreparedDiffraction:
         started = perf_counter()
         backend = self.backend
         xp = backend.xp
+        direct = self._direct_inputs
         with backend.context():
             amplitude = direct_amplitudes(
-                backend, self.crystal.positions_A, self.crystal.occupancy, self.displacement_A2,
-                self.q_xyz, self.factors, self.options["precision"], self.options["workspace_bytes"],
-                self.f0_model, phase_cache=self._phase_cache, scalar_groups=self.scalar_groups,
+                backend, direct.positions, direct.occupancy, direct.displacement,
+                direct.q, direct.factors, self.options["precision"], self.options["workspace_bytes"],
+                direct.f0_model, phase_cache=self._phase_cache, scalar_groups=direct.scalar_groups,
+                contraction=self.options["contraction"],
             )
             shape = None
             if self.experiment.domain is not None:
-                q = xp.asarray(self.q_xyz, dtype=amplitude.real.dtype)
-                shape = shape_amplitude(xp, q, self.experiment.domain)
+                shape = shape_amplitude(xp, direct.q, self.experiment.domain)
                 amplitude *= shape if amplitude.ndim == 2 else shape[:, None, None]
             dimension = "ray" if self.experiment.hkl is None else "reflection"
             dims = ("scan", dimension)
@@ -213,11 +219,11 @@ class PreparedDiffraction:
             tracked_coordinates = {}
             if self.tracking_geometry is not None:
                 fixed = {}
-                for frame, factors in self.frame_factors.items():
+                for frame, factors in direct.frame_factors.items():
                     fixed[frame] = direct_amplitudes(
-                        backend, self.crystal.positions_A, self.crystal.occupancy, self.displacement_A2,
-                        self.q_xyz, factors, self.options["precision"], self.options["workspace_bytes"],
-                        phase_cache=self._phase_cache,
+                        backend, direct.positions, direct.occupancy, direct.displacement,
+                        direct.q, factors, self.options["precision"], self.options["workspace_bytes"],
+                        phase_cache=self._phase_cache, contraction=self.options["contraction"],
                     )
                     if shape is not None:
                         fixed[frame] *= shape[:, None, None]
@@ -565,6 +571,10 @@ class Diffraction:
         displacement = self.crystal.displacement_A2
         if not self.experiment.apply_displacements:
             displacement = frozen(np.zeros_like(displacement))
+        direct = DirectInputs.prepare(
+            self._backend, self.backend_options["precision"], self.crystal, displacement,
+            q_xyz if panel_geometry is None else None, factors, frame_factors, f0_model, scalar_groups,
+        )
         geometry_digest = _checksum(
             self.crystal.positions_A, self.crystal.occupancy, displacement, q_xyz,
         )
@@ -579,8 +589,8 @@ class Diffraction:
             phases = self._cached_geometry[1]
         elif self.backend_options["phase_cache"]:
             phases = build_phase_cache(
-                self._backend, self.crystal.positions_A, self.crystal.occupancy, displacement,
-                q_xyz, self.backend_options["precision"], self.backend_options["workspace_bytes"],
+                self._backend, direct.positions, direct.occupancy, direct.displacement,
+                direct.q, self.backend_options["precision"], self.backend_options["workspace_bytes"],
             )
             self._cached_geometry = key, phases
         else:
@@ -635,7 +645,7 @@ class Diffraction:
         self._prepared = PreparedDiffraction(
             self.crystal, self.experiment, self.beam, self.texture, energies, angles, q_xyz, factors,
             self._backend, self.backend_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases,
-            frame_factors, displacement, scalar_groups, panel_geometry,
+            frame_factors, displacement, scalar_groups, panel_geometry, direct,
         )
         return self._prepared
 

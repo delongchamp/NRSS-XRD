@@ -54,18 +54,19 @@ def _panel_scatter(plan, q, scan, crystal_to_lab, sample_to_lab):
     """Sum the signed crystal motif and its responses in their declared frames."""
     xp = plan.backend.xp
     q_crystal = q @ crystal_to_lab
-    parameters = (
-        plan.backend, plan.crystal.positions_A, plan.crystal.occupancy, plan.displacement_A2, q_crystal,
-    )
+    direct = plan._direct_inputs
+    parameters = (plan.backend, direct.positions, direct.occupancy, direct.displacement, q_crystal)
     config = (plan.options["precision"], plan.options["workspace_bytes"])
-    factors = plan.factors[scan:scan + 1]
-    amplitude = direct_amplitudes(*parameters, factors, *config, plan.f0_model, scalar_groups=plan.scalar_groups)[0]
+    factors = direct.factors[scan:scan + 1]
+    contraction = plan.options["contraction"]
+    amplitude = direct_amplitudes(*parameters, factors, *config, direct.f0_model,
+                                  scalar_groups=direct.scalar_groups, contraction=contraction)[0]
     if amplitude.ndim == 1:
         result = amplitude[:, None, None] * xp.eye(3, dtype=amplitude.dtype)
     else:
         result = crystal_to_lab @ amplitude @ crystal_to_lab.T
-    for name, responses in plan.frame_factors.items():
-        fixed = direct_amplitudes(*parameters, responses[scan:scan + 1], *config)[0]
+    for name, responses in direct.frame_factors.items():
+        fixed = direct_amplitudes(*parameters, responses[scan:scan + 1], *config, contraction=contraction)[0]
         result += fixed if name == "lab" else sample_to_lab @ fixed @ sample_to_lab.T
     if plan.experiment.domain is not None:
         result *= shape_amplitude(xp, q_crystal, plan.experiment.domain)[:, None, None]

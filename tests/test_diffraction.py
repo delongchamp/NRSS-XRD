@@ -115,6 +115,48 @@ def test_backend_native_cuda_dimer():
         assert sim.backend_timings["solve"] > 0
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("contraction", ("einsum", "matmul"))
+def test_gpu_direct_resident_inputs_and_partial_tiles(monkeypatch, contraction):
+    import cupy as cp
+
+    rng = np.random.default_rng(970)
+    count = 11
+    positions = rng.uniform(-9, 9, (count, 3))
+    occupancy = rng.uniform(0.35, 1., count)
+    b_iso = np.linspace(0.05, 0.15, count)
+    material = {1: Material(1, "host", OpticalConstants([2810, 2830], [2.0 + 0.3j, 2.4 - 0.1j])),
+                2: Material(2, "edge", OpticalConstants.constant(-1.5 + 0.1j))}
+    crystal = Crystal(positions, occupancy=occupancy, B_iso_A2=b_iso)
+    assignment = {site: 1 + i % 2 for i, site in enumerate(crystal.site_ids)}
+    energies = [2810, 2830, 2810]
+    randomized = rng.uniform(-1, 1, (8, 3))
+    rays = np.concatenate([randomized, -randomized, [[0., 0., 0.]]])
+    per_site = np.where(np.arange(count)[None, :] % 2, -1.5 + 0.1j, np.array([2 + 0.3j, 2.4 - 0.1j, 2 + 0.3j])[:, None])
+    workspace = 8 * (64 * count + len(energies) * 16)
+    sim = Diffraction(crystal, material, assignment, {"Energies": energies}, experiment=Experiment.at_q(rays),
+                     backend="cupy", backend_options={"workspace_bytes": workspace, "phase_cache": False,
+                                                       "contraction": contraction})
+    prepared = sim.prepare()
+    warm_asarray = cp.asarray
+
+    def check_residency(values, *args, **kwargs):
+        assert not isinstance(values, np.ndarray), "a prepared direct solve uploaded a host array"
+        return warm_asarray(values, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cp, "asarray", check_residency)
+        first = prepared.run().native["F_scalar"]
+        second = prepared.run().native["F_scalar"]
+    phase = np.exp(-1j * rays @ positions.T - (rays**2).sum(axis=1)[:, None] * b_iso / (16 * np.pi**2))
+    oracle = per_site @ (occupancy * phase).T
+    assert isinstance(first, cp.ndarray) and first.shape == (3, 17)
+    np.testing.assert_allclose(cp.asnumpy(first), oracle, rtol=1e-13, atol=1e-13)
+    np.testing.assert_array_equal(cp.asnumpy(first), cp.asnumpy(second))
+    with pytest.raises(ValueError, match="shape"):
+        Experiment.at_q(np.empty((0, 3)))
+
+
 def test_results_roundtrip(tmp_path):
     import xarray as xr
 
