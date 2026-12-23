@@ -5,6 +5,7 @@ from importlib.metadata import version
 __version__ = version("NRSS-XRD")
 
 from .backends import available_backends, get_backend_info, known_backends
+from .coherence import GaussianCoherence, binary_occupation_intensity, partially_coherent_intensity
 from .diffraction import (
     Beam,
     Crystal,
@@ -20,13 +21,18 @@ from .diffraction import (
 from .detector import DetectorPanel, reciprocal_detector
 from .domains import FiniteDomain, PeakProfile
 from .energy import EnergySchedule
+from .ensemble import Ensemble, coherent_sum
 from .frames import ChemicalFrame, bond_frame, dft_axes, euler_zyz, plane_frame, topology_frame
+from .layered_scattering import LayeredScattering, ScatteringRegion, layered_panel
+from .layers import Layer, LayerModes, LayerStack
+from .molecular import MolecularFrame, read_molecular_frames
 from .optical_archive import copy_archive, write_archive, write_legacy_view
 from .optics import atomic_f0
 from .powder import powder_debye
 from .reduction import reduce_panel, straight_path_absorption
 from .reflections import ReflectionTable, select_reflections
 from .results import read_netcdf, read_run_config, select_energy
+from .sweeps import disjoint_mixtures, forward_sweep, sensitivity_rank, weighted_residuals
 from .tensors import combine_tensors, dipole_moment, moment_from_Q, uniaxial_Q
 from .texture import joint_tilt_directions
 
@@ -38,6 +44,11 @@ __all__ = [
     "combine_tensors", "dipole_moment", "moment_from_Q", "uniaxial_Q",
     "DetectorPanel", "FiniteDomain", "PeakProfile", "reciprocal_detector", "powder_debye",
     "reduce_panel", "straight_path_absorption",
+    "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel",
+    "Ensemble", "coherent_sum",
+    "GaussianCoherence", "binary_occupation_intensity", "partially_coherent_intensity",
+    "MolecularFrame", "read_molecular_frames",
+    "disjoint_mixtures", "forward_sweep", "sensitivity_rank", "weighted_residuals",
     "joint_tilt_directions",
     "EnergySchedule", "ReflectionTable", "atomic_f0", "select_reflections", "copy_archive", "write_archive", "write_legacy_view",
 ]

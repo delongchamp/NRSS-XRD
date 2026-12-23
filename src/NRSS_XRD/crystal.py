@@ -1,6 +1,8 @@
 """Immutable sample geometry with individually identified sites."""
 
+from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -87,9 +89,16 @@ class Crystal:
 
     @classmethod
     def from_file(cls, path, **kwargs):
-        """Read a CIF structure from a path."""
-        from pathlib import Path
+        """Read a CIF or one structure frame from a molecular file or trajectory."""
+        if Path(path).suffix.lower() == ".cif":
+            return cls.from_cif(path, **kwargs)
+        from .molecular import read_molecular_frames
 
-        if Path(path).suffix.lower() != ".cif":
-            raise ValueError("Crystal.from_file currently accepts .cif")
-        return cls.from_cif(path, **kwargs)
+        frame = kwargs.pop("frame", 0)
+        if isinstance(frame, bool) or not isinstance(frame, (int, np.integer)) or frame < 0:
+            raise ValueError("frame must be a nonnegative integer")
+        with closing(read_molecular_frames(path, frame_slice=slice(frame, frame + 1), **kwargs)) as stream:
+            snapshot = next(stream, None)
+        if snapshot is None:
+            raise ValueError(f"file has no molecular frame {frame}")
+        return snapshot.crystal

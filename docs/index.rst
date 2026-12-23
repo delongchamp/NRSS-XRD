@@ -10,6 +10,8 @@ NRSS-XRD computes signed X-ray diffraction amplitudes from atomic structures and
    comparison
    tracked
    texture
+   molecular
+   layered
    api
 
 Quick start

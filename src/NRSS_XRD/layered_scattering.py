@@ -1,0 +1,360 @@
+"""Reciprocal exit fields, coherent site sums and independent depth probes."""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .conventions import frozen, real_array, unit_vector, wavelength_A
+from .crystal import Crystal
+from .domains import FiniteDomain
+from .ensemble import probabilities
+from .layers import LayerStack
+from .polarization import coherency_matrices, polarization_vectors
+from .results import DiffractionResult
+from .texture import Texture
+
+
+@dataclass(frozen=True, slots=True, eq=False, init=False)
+class ScatteringRegion:
+    """Explicit coherent sites in one host layer, with pre-subtracted electron contrast.
+
+    ``origin_A`` is in laboratory XYZ. Positions and contrast tensors are in
+    local Cartesian coordinates and can be placed by a proper rotation.
+    Each response is a scalar or complex symmetric tensor in reduced electron
+    units. The optical mean used for propagation must already be excluded.
+    """
+
+    layer: str
+    positions_A: np.ndarray
+    contrast: np.ndarray
+    occupancy: np.ndarray
+
+    def __init__(self, layer, positions_A, contrast, *, origin_A=(0, 0, 0), rotation=None, occupancy=None):
+        if not isinstance(layer, str) or not layer:
+            raise ValueError("layer must name the optical host")
+        p = real_array(positions_A, "positions_A")
+        origin = real_array(origin_A, "origin_A")
+        if p.ndim != 2 or p.shape[1] != 3 or not len(p) or origin.shape != (3,):
+            raise ValueError("positions_A and origin_A need Cartesian coordinates")
+        weights = np.ones(len(p)) if occupancy is None else real_array(occupancy, "occupancy")
+        if weights.shape != (len(p),) or np.any((weights < 0) | (weights > 1)):
+            raise ValueError("occupancy must give one value from 0 to 1 per site")
+        f = np.asarray(contrast)
+        if f.dtype.kind not in "fiuc" or not np.all(np.isfinite(f)) or f.shape not in ((len(p),), (len(p), 3, 3)):
+            raise ValueError("contrast must give finite scalar or tensor factors for each site")
+        if f.ndim == 1:
+            f = f[:, None, None] * np.eye(3)
+        if not np.allclose(f, f.swapaxes(-1, -2), rtol=0, atol=1e-13):
+            raise ValueError("site contrast tensors must be symmetric")
+        pose = Texture.single(rotation).rotation
+        object.__setattr__(self, "positions_A", frozen(p @ pose.T + origin))
+        object.__setattr__(self, "contrast", frozen(np.asarray(pose @ f @ pose.T, dtype=np.complex128)))
+        object.__setattr__(self, "occupancy", frozen(weights))
+        object.__setattr__(self, "layer", layer)
+
+    @classmethod
+    def from_crystal(cls, layer, crystal, contrast, *, domain=None, origin_A=(0, 0, 0), rotation=None):
+        """Place a motif and any finite repeats as one coherent object in a layer.
+
+        The domain origin and repeat vectors rotate with the crystal. Each
+        motif contrast uses the Crystal site order. The caller supplies a
+        static contrast or applies any motion model independently.
+        """
+        if not isinstance(crystal, Crystal):
+            raise TypeError("crystal must be a Crystal")
+        if np.any(crystal.displacement_A2):
+            raise ValueError("static DWBA regions require an explicit atomic motion model for nonzero displacement")
+        if domain is None:
+            return cls(layer, crystal.positions_A, contrast, origin_A=origin_A, rotation=rotation, occupancy=crystal.occupancy)
+        if not isinstance(domain, FiniteDomain):
+            raise TypeError("domain must be a FiniteDomain")
+        factors = np.asarray(contrast)
+        count = len(crystal.site_ids)
+        if factors.shape not in ((count,), (count, 3, 3)):
+            raise ValueError("contrast must match the crystal motif")
+        repeats = np.indices(tuple(domain.repeats)).reshape(3, -1).T
+        translations = repeats @ domain.repeat_vectors_A.T + domain.origin_A
+        positions = (translations[:, None, :] + crystal.positions_A[None, :, :]).reshape(-1, 3)
+        tiled_factors = np.tile(factors, (domain.copies,) + (1,) * (factors.ndim - 1))
+        return cls(layer, positions, tiled_factors, origin_A=origin_A, rotation=rotation,
+                   occupancy=np.tile(crystal.occupancy, domain.copies))
+
+
+def _surface_basis(direction):
+    """Return the surface s and transverse p basis for a downward ray."""
+    azimuth = np.arctan2(direction[1], direction[0])
+    s = np.array([-np.sin(azimuth), np.cos(azimuth), 0.])
+    return np.stack([s, np.cross(direction, s)])
+
+
+def _mean_exponential(top, bottom, xp):
+    """Mean exponential when both phase anchors can be attenuated."""
+    take_top = top.real >= bottom.real
+    anchor = xp.where(take_top, top, bottom)
+    offset = xp.where(take_top, bottom - top, top - bottom)
+    safe = xp.where(offset == 0, 1, offset)
+    return xp.exp(anchor) * xp.where(offset == 0, 1, xp.expm1(offset) / safe)
+
+
+class LayeredScattering:
+    """Single-energy elastic DWBA plan for fixed incident and outgoing laboratory rays.
+
+    Jones arrays use (ray, outgoing surface s/p, incoming surface s/p).
+    Invalid exits at or below the surface are masked. The amplitudes retain
+    the signed lateral phase and explicitly bilinear reciprocal field.
+    """
+
+    def __init__(self, stack, energy_eV, k_in, k_out, *, backend="numpy", device=None):
+        if not isinstance(stack, LayerStack):
+            raise TypeError("stack must be a LayerStack")
+        energy = real_array(energy_eV, "energy_eV")
+        if energy.ndim != 0:
+            raise ValueError("LayeredScattering requires one energy in eV")
+        k_in = unit_vector(k_in, "k_in")
+        k_out = np.atleast_2d(real_array(k_out, "k_out"))
+        if k_in[2] >= 0 or k_out.ndim != 2 or k_out.shape[1] != 3 or not len(k_out):
+            raise ValueError("require downward k_in and one or more outgoing unit rays")
+        if not np.allclose(np.linalg.norm(k_out, axis=-1), 1, atol=1e-12, rtol=0):
+            raise ValueError("k_out must have unit Cartesian rows")
+        valid = k_out[:, 2] > 0
+        angle_in = np.rad2deg(np.arcsin(np.clip(-k_in[2], -1, 1)))
+        angle_out = np.rad2deg(np.arcsin(np.clip(np.where(valid, k_out[:, 2], 1.), 0, 1)))
+        modes_in = tuple(stack.solve(energy, angle_in, key, backend=backend, device=device) for key in "sp")
+        modes_rev = tuple(stack.solve(energy, angle_out, key, backend=backend, device=device) for key in "sp")
+        self.stack = stack
+        self.energy_eV = float(energy)
+        self.backend = modes_in[0].backend
+        self.valid = frozen(valid)
+        self.k_in = frozen(k_in)
+        self.k_out = frozen(k_out)
+        self.incoming_basis = frozen(_surface_basis(k_in))
+        self.outgoing_basis = frozen(np.array([_surface_basis(-ray) * np.array([[-1.], [1.]]) for ray in k_out]))
+        scale = 2 * np.pi * np.sqrt(stack.layers[0].permittivity(energy)[0].real) / wavelength_A(energy)
+        self.q_lab_Ainv = frozen(scale * (k_out - k_in))
+        self._modes_in = modes_in
+        self._modes_rev = modes_rev
+        self._azi_in = np.rad2deg(np.arctan2(k_in[1], k_in[0]))
+        self._azi_rev = np.rad2deg(np.arctan2(-k_out[:, 1], -k_out[:, 0]))
+
+    def _fields(self, layer, depths, *, paths):
+        xp = self.backend.xp
+        incident = [m.field(layer, depths, azimuth_deg=self._azi_in, return_paths=paths) for m in self._modes_in]
+        reverse = [m.field(layer, depths[:, None], azimuth_deg=self._azi_rev, return_paths=paths) for m in self._modes_rev]
+        return xp.stack(incident, axis=1), xp.stack([-reverse[0], reverse[1]], axis=2)
+
+    def jones(self, regions, *, return_paths=False):
+        """Coherently sum all sites and regions before forming the measured intensity.
+
+        If requested, return trailing path axes (reciprocal, incident) in
+        downward/upward order. All positions use one common laboratory origin.
+        Independent grain or center populations require separate solves.
+        """
+        regions = (regions,) if isinstance(regions, ScatteringRegion) else tuple(regions)
+        if not regions or not all(isinstance(region, ScatteringRegion) for region in regions):
+            raise TypeError("regions must contain one or more ScatteringRegion objects")
+        with self.backend.context():
+            xp = self.backend.xp
+            q = xp.asarray(self.q_lab_Ainv[:, :2])
+            channels = xp.zeros((len(self.valid), 2, 2, 2, 2) if return_paths else (len(self.valid), 2, 2), complex)
+            for region in regions:
+                incident, backward = self._fields(region.layer, -region.positions_A[:, 2], paths=return_paths)
+                contrast = xp.asarray(region.contrast) * xp.asarray(region.occupancy[:, None, None])
+                phase = xp.exp(-1j * (xp.asarray(region.positions_A[:, :2]) @ q.T))
+                expression = "srbuq,sqp,savp,sr->rbauv" if return_paths else "srbq,sqp,sap,sr->rba"
+                channels += xp.einsum(expression, backward, contrast, incident, phase, optimize=True)
+            mask = xp.asarray(self.valid).reshape((len(self.valid),) + (1,)*(channels.ndim - 1))
+            return xp.where(mask, channels, xp.nan)
+
+    def intensity(self, jones, *, fields=None, coherency=None):
+        """Use fixed Cartesian incident pure or mixed fields and return analyzer intensities."""
+        if (fields is None) == (coherency is None):
+            raise ValueError("provide exactly one of fields or coherency")
+        with self.backend.context():
+            xp = self.backend.xp
+            jones = xp.asarray(jones)
+            if jones.shape != (len(self.valid), 2, 2):
+                raise ValueError("Jones array must have shape (ray, analyzer, incoming)")
+            basis = xp.asarray(self.incoming_basis)
+            if fields is not None:
+                coefficients = xp.asarray(polarization_vectors(self.k_in, fields)) @ basis.T
+                return abs(jones @ coefficients.T)**2
+            density = xp.asarray(coherency_matrices(self.k_in, coherency))
+            polarizations = basis @ density @ basis.T
+            return xp.einsum("rbi,cij,rbj->rbc", jones, polarizations, jones.conj()).real
+
+    def population(self, members, *, weights=None, fields=None, coherency=None):
+        """Average intensities over independent groups of explicitly placed coherent regions."""
+        members = tuple(members)
+        probability, _ = probabilities(weights, len(members))
+        out = None
+        with self.backend.context():
+            for group, mass in zip(members, probability, strict=True):
+                if mass > 0:
+                    term = mass * self.intensity(self.jones(group), fields=fields, coherency=coherency)
+                    out = term if out is None else out + term
+        return out
+
+    def jones_momentum(self, region):
+        """Return four coherent paths using each path's complex depth momentum.
+
+        This reference uses the same finite sites as jones and exposes its
+        (reciprocal, incident) path axes. Each exponential references the
+        least attenuated site depth for that path, controlling its magnitude.
+        """
+        if not isinstance(region, ScatteringRegion):
+            raise TypeError("region must be a ScatteringRegion")
+        names = tuple(medium.name for medium in self.stack.layers)
+        if region.layer not in names:
+            raise ValueError(f"unknown optical layer {region.layer!r}")
+        index = names.index(region.layer)
+        depths = -region.positions_A[:, 2]
+        near, far = depths.min(), depths.max()
+        with self.backend.context():
+            xp = self.backend.xp
+            incoming, reverse = self._fields(region.layer, np.array([near, far]), paths=True)
+            sign = xp.asarray([1, -1])
+            slope_in = xp.stack([m.depth_wave_number_Ainv[..., index] for m in self._modes_in])[:, None] * sign
+            slope_out = xp.stack([m.depth_wave_number_Ainv[..., index] for m in self._modes_rev], axis=1)[..., None] * sign
+            slope = slope_out[:, :, None, :, None] + slope_in[None, None, :, None, :]
+            choose_near = slope.imag >= 0
+            anchor = xp.where(choose_near, near, far)
+            inc = xp.where(choose_near[..., None], incoming[0, None, None, :, None, :, :], incoming[1, None, None, :, None, :, :])
+            rev = xp.where(choose_near[..., None], reverse[0, :, :, None, :, None, :], reverse[1, :, :, None, :, None, :])
+            lateral = xp.asarray(self.q_lab_Ainv[:, :2]) @ xp.asarray(region.positions_A[:, :2]).T
+            depth_phase = slope[..., None] * (xp.asarray(depths) - anchor[..., None])
+            phase = xp.exp(1j * (depth_phase - lateral[:, None, None, None, None, :]))
+            tensors = xp.asarray(region.contrast) * xp.asarray(region.occupancy[:, None, None])
+            F = xp.einsum("rbauvs,sij->rbauvij", phase, tensors)
+            result = xp.einsum("...i,...ij,...j->...", rev, F, inc)
+            return xp.where(xp.asarray(self.valid)[:, None, None, None, None], result, xp.nan)
+
+    def probe(self, layer, contrast=1., *, depth_A=None, weights=None):
+        """Mean power for independent depth probes in both incident and exit channels.
+
+        Uniform depth in a finite layer uses analytic four-path Gram
+        integration. A separate supplied depth grid and nonnegative masses use
+        explicit Jones evaluation. Returned power is in electron² per probe.
+        """
+        index = next((i for i, medium in enumerate(self.stack.layers) if medium.name == layer), None)
+        if index is None:
+            raise ValueError(f"unknown optical layer {layer!r}")
+        if depth_A is not None:
+            depths = np.atleast_1d(real_array(depth_A, "depth_A"))
+            masses = np.ones(len(depths)) if weights is None else real_array(weights, "weights")
+            if depths.ndim != 1 or not len(depths) or masses.shape != depths.shape or np.any(masses < 0) or not np.isfinite(masses.sum()) or masses.sum() <= 0:
+                raise ValueError("depth nodes need a nonempty vector with positive total mass")
+            masses = masses / masses.sum()
+        elif weights is not None or not 0 < index < len(self.stack.layers) - 1:
+            raise ValueError("uniform probe requires a finite host layer; use explicit depths for a half-space")
+        source = ScatteringRegion(layer, [[0, 0, 0]], [contrast])
+        with self.backend.context():
+            xp = self.backend.xp
+            tensor = xp.asarray(source.contrast[0])
+            if depth_A is not None:
+                incident, reverse = self._fields(layer, depths, paths=False)
+                amplitudes = xp.einsum("srbq,qp,sap->srba", reverse, tensor, incident)
+                result = xp.einsum("s,srba->rba", xp.asarray(masses), abs(amplitudes)**2)
+            else:
+                result = self._uniform_probe(layer, index, tensor)
+            return xp.where(xp.asarray(self.valid)[:, None, None], result, xp.nan)
+
+    def _uniform_probe(self, layer, index, tensor):
+        xp = self.backend.xp
+        top, bottom = self.stack.interface_depth_A[index-1:index+1]
+        fields_in, fields_rev = self._fields(layer, np.array([top, bottom]), paths=True)
+        incidence = xp.stack([fields_in[0, :, 0], fields_in[1, :, 1]], axis=-2)
+        exit_field = xp.stack([fields_rev[0, :, :, 0], fields_rev[1, :, :, 1]], axis=-2)
+        amplitude = xp.einsum("rbuq,qp,avp->rbauv", exit_field, tensor, incidence).reshape(len(self.valid), 2, 2, 4)
+        in_rate = 1j * (bottom - top) * xp.stack([m.depth_wave_number_Ainv[..., index] for m in self._modes_in])
+        out_rate = 1j * (bottom - top) * xp.stack([m.depth_wave_number_Ainv[..., index] for m in self._modes_rev], axis=-1)
+        zeros = xp.asarray([0, 1])
+        start = out_rate[:, :, None, None, None] * zeros[None, None, None, :, None] + in_rate[None, None, :, None, None] * zeros[None, None, None, None, :]
+        stop = out_rate[:, :, None, None, None] * (1 - zeros[None, None, None, :, None]) + in_rate[None, None, :, None, None] * (1 - zeros[None, None, None, None, :])
+        start, stop = [item.reshape(len(self.valid), 2, 2, 4) for item in (start, stop)]
+        gram = _mean_exponential(start[..., :, None] + start[..., None, :].conj(), stop[..., :, None] + stop[..., None, :].conj(), xp)
+        return xp.einsum("...i,...ij,...j->...", amplitude, gram, amplitude.conj()).real
+
+
+def layered_panel(
+    stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
+    analyzer_weights=(1., 1.), backend="numpy", device=None, ray_block=256, return_xarray=True,
+):
+    """Evaluate grazing diffraction on fixed physical pixels and ordered energies.
+
+    Members are independent domain populations, each a ScatteringRegion or
+    a coherent sequence of regions. A callable can supply members per eV.
+    All sites use the common laboratory origin. Fixed lab Jones fields or
+    coherencies come from Beam. Stack reflectivity is reported separately.
+    """
+    import json
+
+    from .backends import resolve_backend
+    from .detector import DetectorPanel
+    from .experiments import Beam
+    from .polarization import analyzer_weights as validate_analyzer
+
+    if not isinstance(stack, LayerStack) or not isinstance(beam, Beam) or not isinstance(panel, DetectorPanel):
+        raise TypeError("stack, beam and panel must use their public types")
+    if beam.k_in[2] >= 0:
+        raise ValueError("a layered panel requires downward incidence")
+    if isinstance(ray_block, (bool, np.bool_)) or not isinstance(ray_block, (int, np.integer)) or ray_block < 1:
+        raise ValueError("ray_block must be a positive integer")
+    transmission = validate_analyzer(analyzer_weights)
+    geometry = panel.geometry(beam, energies_eV, roi=roi)
+    rays = geometry.k_out_unit.values.reshape(-1, 3)
+    live_mask = geometry.valid.values & (geometry.k_out_unit.values[..., 2] > 0)
+    field = beam.fields([0.])
+    density = beam.coherencies
+    n_fields = len(density) if field is None else len(field)
+    medium = resolve_backend(backend, device)
+    xp = medium.xp
+    energy = geometry.energy_eV.values
+    base_members = None if callable(members) else tuple(members)
+    with medium.context():
+        analyzer = xp.asarray(transmission)
+        all_channels = xp.full((len(energy), len(rays), 2, n_fields), xp.nan)
+        specular = xp.empty((len(energy), 2))
+        angle_in = np.rad2deg(np.arcsin(np.clip(-beam.k_in[2], 0, 1)))
+        for i, energy_eV in enumerate(energy):
+            items = tuple(members(float(energy_eV))) if base_members is None else base_members
+            allowed = np.flatnonzero(live_mask[i].ravel())
+            if not len(allowed):
+                for j, label in enumerate("sp"):
+                    specular[i, j] = stack.solve(energy_eV, angle_in, label, backend=backend, device=device).reflectivity
+            for start in range(0, len(allowed), ray_block):
+                subset = allowed[start:start+ray_block]
+                solver = LayeredScattering(stack, energy_eV, beam.k_in, rays[subset], backend=backend, device=device)
+                if start == 0:
+                    specular[i] = xp.stack([mode.reflectivity for mode in solver._modes_in])
+                all_channels[i, xp.asarray(subset)] = solver.population(items, weights=weights, fields=field, coherency=density)
+        analyzed = all_channels.reshape((*live_mask.shape, 2, n_fields))
+        raw = xp.einsum("...ab,a->...b", analyzed, analyzer)
+        angle = xp.asarray(geometry.solid_angle_sr.values)
+        dims = ("scan", "v", "u")
+        variables = {
+            "valid": (dims, xp.asarray(live_mask), {}),
+            "support": (dims, xp.asarray(live_mask), {}),
+            "roi": (("v", "u"), xp.asarray(geometry.roi.values), {}),
+            "solid_angle_sr": (("v", "u"), angle, {"units": "sr"}),
+            "I_analyzed": (dims + ("analyzer", "incident"), analyzed, {"units": "electron^2"}),
+            "I_raw": (dims + ("incident",), raw, {"units": "electron^2"}),
+            "I_pixel_solid_angle": (dims + ("incident",), raw * angle[..., None], {"units": "electron^2 sr"}),
+            "reflectivity": (("scan", "incoming_basis"), specular, {"units": "1"}),
+        }
+        medium.synchronize()
+    ambient = np.sqrt(stack.layers[0].permittivity(energy)[..., 0].real)
+    coordinates = {name: (value.dims, value.values, dict(value.attrs)) for name, value in geometry.coords.items()}
+    for name in ("q_lab_xyz", "q_lab_corners_xyz", "q_z", "q_parallel"):
+        dimensions, values, attrs = coordinates[name]
+        corrected = values * ambient.reshape((len(ambient),) + (1,)*(values.ndim - 1))
+        coordinates[name] = (dimensions, corrected, attrs)
+    coordinates.update(analyzer=["s", "p"], incoming_basis=["s", "p"], incident=np.arange(n_fields))
+    coordinates["analyzer_transmission"] = ("analyzer", transmission)
+    if field is not None:
+        coordinates["incident_jones_xyz"] = (("incident", "xyz"), field)
+    result = DiffractionResult(variables, coordinates, json.dumps({
+        "schema_version": 1, "solver": "dwba", "observable": "fixed_panel", "backend": backend,
+        "interface_depth_A": stack.interface_depth_A.tolist(), "layer_names": [item.name for item in stack.layers],
+        "contrast": "explicit reduced electron contrast above the propagation background",
+    }), medium)
+    return result.to_xarray() if return_xarray else result

@@ -83,6 +83,8 @@ def reduce_panel(
             ("background", background, False),
         )
     }
+    if json.loads(dataset.attrs.get("provenance_json", "{}")).get("solver") == "dwba" and np.any(weights["attenuation"].values != 1):
+        raise ValueError("DWBA already includes attenuation in the layer fields")
     signal = raw.where(live, 0) * geometry * weights["exposure"] * weights["footprint_fraction"] * weights["attenuation"]
     psf_shape = None
     if psf is not None:

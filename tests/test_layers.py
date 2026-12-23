@@ -1,0 +1,244 @@
+"""Independent plane-stratified interface and internal field tests."""
+
+import numpy as np
+import pytest
+
+from NRSS_XRD import (
+    Beam, Crystal, DetectorPanel, FiniteDomain, Layer, LayerStack, LayeredScattering, OpticalConstants, ScatteringRegion,
+    euler_zyz, layered_panel, reduce_panel,
+)
+
+
+def index_layer(name, decrement, *, thickness_nm=None):
+    return Layer(name, OpticalConstants(None, decrement, scope="bulk", quantity="index_decrement"), thickness_nm=thickness_nm)
+
+
+def direct_boundary(stack, energy, angle, polarization):
+    """Solve all tangential continuity equations simultaneously for a tiny stack."""
+    dielectric = np.stack([layer.permittivity(energy) for layer in stack.layers])
+    count = len(dielectric)
+    tangential, normal = dielectric.T
+    a = np.deg2rad(angle)
+    lateral2 = tangential[0] * np.cos(a)**2
+    if polarization == "s":
+        w = np.sqrt(tangential - lateral2)
+        admittance = w
+        front_scale = 1.
+    else:
+        w = np.sqrt(tangential * (1 - lateral2 / normal))
+        admittance = w / tangential
+        front_scale = np.sqrt(tangential[0].real)
+    gaps = np.r_[0., np.diff(stack.interface_depth_A), 0.]
+    length = 2 * np.pi * energy / 12398.419843320026
+    travel = np.exp(1j * length * gaps * w)
+    faces = np.empty((2 * (count - 1), 2 * count), complex)
+    for boundary in range(count - 1):
+        forward = np.zeros(2 * count, complex)
+        flux = np.zeros_like(forward)
+        offset = 2*boundary
+        forward[offset:offset+4] = [travel[boundary], 1, -1, -travel[boundary + 1]]
+        flux[offset:offset+4] = [travel[boundary]*admittance[boundary], -admittance[boundary],
+                                -admittance[boundary + 1], travel[boundary + 1]*admittance[boundary + 1]]
+        faces[offset], faces[offset+1] = forward, flux
+    unknown = np.linalg.solve(faces[:, 1:-1], -front_scale * faces[:, 0])
+    return np.r_[front_scale, unknown, 0].reshape(-1, 2)
+
+
+@pytest.mark.parametrize("polarization", ("s", "p"))
+def test_layer_two_films_match_independent_boundary_solve(polarization):
+    stack = LayerStack(
+        Layer("air"), [index_layer("P3HT", np.diag([4.1e-5 + 1e-6j, 4.1e-5 + 1e-6j, 3.8e-5 + 3e-6j]), thickness_nm=83),
+                       index_layer("spacer", 2.9e-5 + 1e-7j, thickness_nm=37)],
+        index_layer("silicon", 7.8e-5 + 1.4e-5j),
+    )
+    angles = np.array([.21, .48, .61, .8, 1.6, 2.7, 45.])
+    modes = stack.solve(2477.6, angles, polarization)
+    expected = np.stack([direct_boundary(stack, 2477.6, angle, polarization) for angle in angles])
+    np.testing.assert_allclose(modes.down, expected[..., 0], atol=5e-11, rtol=5e-11)
+    np.testing.assert_allclose(modes.up, expected[..., 1], atol=5e-11, rtol=5e-11)
+    assert (modes.reflectivity + modes.transmissivity <= 1 + 1e-12).all()
+    film = modes.field("P3HT", 400., azimuth_deg=32.)
+    paths = modes.field("P3HT", 400., azimuth_deg=32., return_paths=True)
+    np.testing.assert_allclose(paths.sum(axis=-2), film)
+    if polarization == "p":
+        assert np.max(abs(film[..., 2])) > 1.
+    with pytest.raises(ValueError, match="outside layer"):
+        modes.field("P3HT", 900.)
+
+
+@pytest.mark.parametrize("polarization", ("s", "p"))
+def test_layer_flux_fresnel_identical_split_and_thick_precision(polarization):
+    air, carrier = Layer("air"), index_layer("carrier", 8e-5)
+    case = LayerStack(air, [], carrier)
+    angles = np.array([.2, .5, 1.2, 90.])
+    bare = case.solve(2477., angles, polarization)
+    np.testing.assert_allclose(bare.reflectivity + bare.transmissivity, 1., atol=1e-14)
+    Fresnel = (1. - (1. - 8e-5)) / (1. + (1. - 8e-5))
+    assert bare.reflectivity[-1] == pytest.approx(Fresnel**2)
+    assert bare.reflectivity[0] == pytest.approx(1.) and bare.transmissivity[0] == 0.
+
+    single = LayerStack(air, [index_layer("one", 4e-5, thickness_nm=80)], carrier).solve(2477., angles, polarization)
+    split_stack = LayerStack(air, [index_layer("front", 4e-5, thickness_nm=20), index_layer("back", 4e-5, thickness_nm=60)], carrier)
+    split = split_stack.solve(2477., angles, polarization)
+    np.testing.assert_allclose(split.reflection, single.reflection, atol=3e-15)
+    np.testing.assert_allclose(split.field("back", 500.), single.field("one", 500.), atol=3e-15)
+    zero = LayerStack(air, [index_layer("zero", 0.02 + .002j, thickness_nm=0)], carrier).solve(2477., angles, polarization)
+    np.testing.assert_allclose(zero.reflection, bare.reflection, atol=2e-15)
+    very_thick = LayerStack(air, [index_layer("very thick", 0.03 + .002j, thickness_nm=5e6)], carrier)
+    thick = very_thick.solve(2477., angles, polarization)
+    assert np.isfinite(thick.field("very thick", 2e7)).all()
+    assert np.max(abs(thick.field("very thick", 2e7))) == 0
+
+
+def test_bulk_response_scope_active_axes_and_energy_errors():
+    with pytest.raises(ValueError, match="bulk optical"):
+        Layer("site", OpticalConstants.constant(1))
+    with pytest.raises(ValueError, match="passive"):
+        index_layer("active", 1e-4 - 1e-6j)
+    tilted = np.eye(3) * 4e-5 + (np.eye(3, k=1) + np.eye(3, k=-1))*1e-6
+    with pytest.raises(ValueError, match="surface-normal"):
+        index_layer("tilted", tilted)
+    response = OpticalConstants([2400, 2450], [1e-4+1e-6j, 2e-4+1e-6j], scope="bulk", quantity="index_decrement")
+    stack = LayerStack(Layer("air"), [Layer("film", response, thickness_nm=10)], Layer("vacuum"))
+    with pytest.raises(ValueError, match="film.*coverage"):
+        stack.solve(2477.6, 1.6, "p")
+
+
+def scattering_rays():
+    alpha = np.deg2rad([.32, .59, 1.1, 2.4])
+    azimuth = np.deg2rad([13, -21, 35, -40.])
+    exit_rays = np.stack([np.cos(alpha)*np.cos(azimuth), np.cos(alpha)*np.sin(azimuth), np.sin(alpha)], axis=-1)
+    incidence = np.deg2rad(1.6)
+    return [np.cos(incidence), 0, -np.sin(incidence)], exit_rays
+
+
+def test_reciprocal_jones_vacuum_phase_and_pure_mixed_fields():
+    stack = LayerStack(Layer("above"), [Layer("first", thickness_nm=10), Layer("second", thickness_nm=25)], Layer("below"))
+    kin, kout_valid = scattering_rays()
+    kout = np.vstack([kout_valid, [0, 1, 0]])
+    calc = LayeredScattering(stack, 2477.6, kin, kout)
+    perturbation = np.array([[2., 0.3j, -.6], [0.3j, 0.9, 0.2+0.3j], [-.6, 0.2+0.3j, 1.7]])
+    grains = (
+        ScatteringRegion("first", [[0, 0, 0], [1, 2, 1.1]], [perturbation, perturbation.conj()],
+                         origin_A=[3., 5., -20.], rotation=euler_zyz(18, 27, -37), occupancy=[1., .8]),
+        ScatteringRegion("second", [[0, 0, 0]], [1.3 - .2j], origin_A=[1., 8., -150.]),
+    )
+    jones = calc.jones(grains)
+    tensor = sum(np.exp(-1j * (calc.q_lab_Ainv @ item.positions_A.T)) @ (item.contrast.reshape(-1, 9) * item.occupancy[:, None]) for item in grains)
+    born = calc.outgoing_basis @ tensor.reshape(-1, 3, 3) @ calc.incoming_basis.T
+    np.testing.assert_allclose(jones[:-1], born[:-1], atol=9e-14)
+    assert np.isnan(jones[-1]).all()
+    component = (calc.incoming_basis[0] + 1j * calc.incoming_basis[1]) / np.sqrt(2)
+    pure = calc.intensity(jones, fields=component)
+    mixed = calc.intensity(jones, coherency=np.outer(component, component.conj()))
+    np.testing.assert_allclose(pure, mixed, atol=1e-14)
+    np.testing.assert_allclose(pure[:-1, :, 0], abs(jones[:-1] @ (np.array([1, 1j]) / np.sqrt(2)))**2, atol=1e-14)
+
+
+def test_layer_coherent_four_paths_and_uniform_depth_gram():
+    kin, kout = scattering_rays()
+    stack = LayerStack(Layer("air"), [index_layer("first", 4.1e-5 + 3e-6j, thickness_nm=70),
+                                     index_layer("second", 3.8e-5 + 1e-6j, thickness_nm=20)], index_layer("Si", 7.8e-5 + 1e-5j))
+    calc = LayeredScattering(stack, 2477.6, kin, kout)
+    F = np.array([[2+1j, -0.6j, 0.2], [-0.6j, 1.4-0.3j, -0.1], [0.2, -0.1, 3.]])
+    regions = [ScatteringRegion(layer, [[0, 1, 0], [2, 0.3, 4]], [F, F.conj()], origin_A=[0, 0, origin])
+               for layer, origin in (("first", -80), ("second", -735))]
+    paths = calc.jones(regions, return_paths=True)
+    separate = sum(calc.jones_momentum(item) for item in regions)
+    np.testing.assert_allclose(paths, separate, atol=2e-14)
+    np.testing.assert_allclose(paths.sum(axis=(-1, -2)), calc.jones(regions), atol=2e-14)
+    assert np.max(abs(abs(paths.sum(axis=(-1, -2)))**2 - (abs(paths)**2).sum(axis=(-1, -2)))) > 0.1
+    with pytest.raises(ValueError, match="outside layer"):
+        calc.jones(ScatteringRegion("second", [[0, 0, -10.]], [1]))
+    depths, weights = np.polynomial.legendre.leggauss(256)
+    expected = calc.probe("first", F, depth_A=350 + 350*depths, weights=weights)
+    np.testing.assert_allclose(calc.probe("first", F), expected, atol=1e-13, rtol=1e-13)
+
+
+def test_layer_crystal_dwba_finite_repeat_partition_and_translation():
+    kin, kout = scattering_rays()
+    film = Layer("first", thickness_nm=12)
+    deep = Layer("second", thickness_nm=14)
+    vacuum = LayerStack(Layer("air"), (film, deep), Layer("bulk"))
+    motif = Crystal([[0, 0, 0], [0.5, 1, 0.9]], occupancy=[1, 0.8])
+    repeat = FiniteDomain((3, 2, 2), np.diag([8., 4., 5.]), origin_A=[2., 1., 0.5])
+    f = np.array([1.8 + 0.4j, 0.9 - 0.3j])
+    rotation = euler_zyz(18, 27, -37)
+    first = ScatteringRegion.from_crystal("first", motif, f, domain=repeat, origin_A=[1, 2, -55], rotation=rotation)
+    second = ScatteringRegion.from_crystal("second", motif, f, domain=repeat, origin_A=[-2, 1, -175], rotation=rotation)
+    vacuum_calc = LayeredScattering(vacuum, 2477.6, kin, kout)
+    basis = vacuum_calc.outgoing_basis @ vacuum_calc.incoming_basis.T
+    motif_factor = np.exp(-1j * (vacuum_calc.q_lab_Ainv @ rotation @ motif.positions_A.T)) @ (f * motif.occupancy)
+    shape_factor = repeat.amplitude(vacuum_calc.q_lab_Ainv @ rotation)
+    phase = np.exp(-1j * (vacuum_calc.q_lab_Ainv @ np.array([[1, 2, -55], [-2, 1, -175]]).T))
+    expected = (motif_factor * shape_factor * phase.sum(axis=-1))[:, None, None] * basis
+    np.testing.assert_allclose(vacuum_calc.jones((first, second)), expected, atol=3e-13)
+    first_film = index_layer("first", 4e-5 + 3e-6j, thickness_nm=12)
+    next_film = index_layer("second", 3.8e-5 + 1e-6j, thickness_nm=14)
+    stack = LayerStack(Layer("air"), (first_film, next_film), index_layer("Si", 7.8e-5 + 1e-5j))
+    actual = LayeredScattering(stack, 2477.6, kin, kout)
+    four = actual.jones((first, second), return_paths=True)
+    np.testing.assert_allclose(four, actual.jones_momentum(first) + actual.jones_momentum(second), atol=3e-13)
+    shifted = ScatteringRegion("first", first.positions_A + [0, 0, -12], first.contrast, occupancy=first.occupancy)
+    assert np.max(abs(actual.jones(first) - actual.jones(shifted))) > 0.1
+    at_interface = first.positions_A.copy()
+    at_interface[0, 2] = -121.
+    with pytest.raises(ValueError, match="outside layer"):
+        actual.jones(ScatteringRegion("first", at_interface, first.contrast, occupancy=first.occupancy))
+
+
+def panel_sample():
+    film = index_layer("film", 4e-5 + 2e-6j, thickness_nm=70)
+    second = index_layer("spacer", 3e-5 + 1e-7j, thickness_nm=55)
+    stack = LayerStack(Layer("air"), [film, second], index_layer("Si", 8e-5+1e-5j))
+    beam = Beam.grazing(1.6, "p")
+    panel = DetectorPanel((5, 7), [115, 2, 1.5], [3, 1], u_hat=[0, 1, 0], v_hat=[0, 0, 1], beamstop_deg=0.45)
+    members = [
+        ScatteringRegion("film", [[0, 1.2, 0], [2.1, 0, 1.4]], [1.7-1.1j, 2+0.4j], origin_A=[1.2, 2.3, -depth],
+                         rotation=euler_zyz(angle, 10, 0))
+        for depth, angle in ((350, 10), (425, 120))
+    ]
+    return stack, beam, panel, members
+
+
+def test_layered_fixed_panel_population_masks_and_double_attenuation():
+    stack, beam, panel, members = panel_sample()
+    answer = layered_panel(stack, [2477.6, 2830., 2477.6], beam, panel, members, weights=[1., 2.], ray_block=3)
+    assert answer.I_raw.dims == ("scan", "v", "u", "incident")
+    assert answer.reflectivity.dims == ("scan", "incoming_basis")
+    assert not answer.valid[0, 0].any()
+    np.testing.assert_array_equal(answer.I_raw[0], answer.I_raw[2])
+    target = answer.isel(scan=0, v=4, u=4)
+    solver = LayeredScattering(stack, 2477.6, beam.k_in, target.k_out_unit.values)
+    reference = sum(mass * solver.intensity(solver.jones(region), fields=beam.fields([0.])) for mass, region in zip([1/3, 2/3], members, strict=True))
+    np.testing.assert_allclose(target.I_analyzed, reference[0], atol=2e-14)
+    assert reduce_panel(answer).I_roi_signal[0, 0] > 0
+    with pytest.raises(ValueError, match="already includes attenuation"):
+        reduce_panel(answer, attenuation=0.9)
+
+
+@pytest.mark.gpu
+def test_layer_native_cuda_vector_fields():
+    import cupy as cp
+
+    stack = LayerStack(Layer("air"), [index_layer("film", 4e-5+1e-6j, thickness_nm=100)], index_layer("substrate", 7.8e-5))
+    for polarization in ("s", "p"):
+        angle = np.array([.45, .5, .52, .6, .71, .8, 1.6])
+        plain = stack.solve(2477.6, angle, polarization)
+        native = stack.solve(2477.6, angle, polarization, backend="cupy")
+        assert isinstance(native.reflection, cp.ndarray)
+        np.testing.assert_allclose(cp.asnumpy(native.reflection), plain.reflection, atol=1e-13)
+        np.testing.assert_allclose(cp.asnumpy(native.field("film", 400)), plain.field("film", 400), atol=2e-13)
+    kin, kout = scattering_rays()
+    point = ScatteringRegion("film", [[0, 0, -375], [11, 4, -402]], [2+0.2j, 1.3-0.6j])
+    plain = LayeredScattering(stack, 2477.6, kin, kout)
+    native = LayeredScattering(stack, 2477.6, kin, kout, backend="cupy")
+    result = native.jones(point)
+    assert isinstance(result, cp.ndarray)
+    np.testing.assert_allclose(cp.asnumpy(result), plain.jones(point), atol=2e-13)
+    np.testing.assert_allclose(cp.asnumpy(native.probe("film")), plain.probe("film"), atol=2e-13)
+    stack, beam, panel, members = panel_sample()
+    expected = layered_panel(stack, [2477.6], beam, panel, members)
+    native_panel = layered_panel(stack, [2477.6], beam, panel, members, backend="cupy", return_xarray=False)
+    assert isinstance(native_panel.native["I_raw"], cp.ndarray)
+    np.testing.assert_allclose(native_panel.to_xarray().I_raw, expected.I_raw, atol=2e-13)

@@ -11,37 +11,54 @@ API reference
    NRSS_XRD.Diffraction
    NRSS_XRD.DiffractionResult
    NRSS_XRD.EnergySchedule
+   NRSS_XRD.Ensemble
    NRSS_XRD.Experiment
    NRSS_XRD.FiniteDomain
+   NRSS_XRD.GaussianCoherence
+   NRSS_XRD.Layer
+   NRSS_XRD.LayerModes
+   NRSS_XRD.LayerStack
+   NRSS_XRD.LayeredScattering
    NRSS_XRD.Material
+   NRSS_XRD.MolecularFrame
    NRSS_XRD.OpticalConstants
    NRSS_XRD.PeakProfile
    NRSS_XRD.PreparedDiffraction
    NRSS_XRD.ReflectionTable
+   NRSS_XRD.ScatteringRegion
    NRSS_XRD.SiteMap
    NRSS_XRD.Texture
    NRSS_XRD.atomic_f0
    NRSS_XRD.available_backends
+   NRSS_XRD.binary_occupation_intensity
    NRSS_XRD.bond_frame
+   NRSS_XRD.coherent_sum
    NRSS_XRD.combine_tensors
    NRSS_XRD.copy_archive
    NRSS_XRD.dft_axes
+   NRSS_XRD.disjoint_mixtures
    NRSS_XRD.dipole_moment
    NRSS_XRD.euler_zyz
+   NRSS_XRD.forward_sweep
    NRSS_XRD.get_backend_info
    NRSS_XRD.joint_tilt_directions
    NRSS_XRD.known_backends
+   NRSS_XRD.layered_panel
    NRSS_XRD.moment_from_Q
+   NRSS_XRD.partially_coherent_intensity
    NRSS_XRD.plane_frame
    NRSS_XRD.powder_debye
    NRSS_XRD.read_netcdf
+   NRSS_XRD.read_molecular_frames
    NRSS_XRD.read_run_config
    NRSS_XRD.reciprocal_detector
    NRSS_XRD.reduce_panel
    NRSS_XRD.select_energy
    NRSS_XRD.select_reflections
+   NRSS_XRD.sensitivity_rank
    NRSS_XRD.straight_path_absorption
    NRSS_XRD.topology_frame
    NRSS_XRD.uniaxial_Q
+   NRSS_XRD.weighted_residuals
    NRSS_XRD.write_archive
    NRSS_XRD.write_legacy_view
