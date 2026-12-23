@@ -34,3 +34,28 @@ The default outgoing axes are the surface azimuthal s axis and :math:`\hat{k}_{o
    np.testing.assert_allclose(scattering_plane.sum(axis=1), intensity.sum(axis=1))
 
 ``scripts/check_layer_fields.py`` compares the sulfur and chlorine point-probe traces with the packet. ``scripts/check_p3ht_dwba.py`` compares Born, absorption and DWBA on the same finite Dudenko P3HT motifs and laboratory rays. Its sulfur factors and bulk optics are reconstructed inputs. The elastic factors are evaluated at (100), and a quadrature of negative contrast supplies the uniform motif background. The domain spans four lamellar repeats. The two tilt offsets and three depth centers are discrete populations in a 100 nm film. The example uses 16 rolls and order 8 per cell axis. Run with ``--rolls 32 --background-order 10 --panel-only`` to produce a finer reference, then pass its archive to ``--reference`` to test the full panel and the 12°–20° exit window. This convergence applies to the supplied fixture. ``scripts/check_p3ht_020.py`` evaluates a separate wide-angle kinematic geometry with finite repeats, sampled optics and explicit detector acceptance.
+
+Exact incident phase reuse
+--------------------------
+
+``LayeredScattering`` and ``layered_panel`` accept the explicit trial option
+``recipe="incident_reuse"``. For atoms in finite passive films, the trial
+projects the incident s and p paths through each site's contrast tensor once
+per ray block. It propagates the reciprocal paths from their respective film
+interfaces and then contracts the exit polarization. The result retains the
+same laboratory origin, signed phase, all four complex paths and independent
+population weights as the sitewise reference.
+
+The default is ``recipe="direct"``. Half spaces, over-budget workspaces and
+allocation failures use sitewise evaluation. ``trial_workspace_bytes`` sets
+the admission estimate for the trial. It defaults to 256 MiB. The native
+solver's ``last_recipe`` identifies the most recent Jones route, including
+any fallback. Crystal regions retain their immutable motif and repeat
+definition in addition to the placed site arrays.
+
+A qualified local Jones scope can be read using ``recipe="auto"`` with a
+``recipe_registry`` on ``LayeredScattering``. A match requires the same
+stack and response, sites, ray list and incident direction, output path
+axes, workspace budget, backend, build and runtime. A missing or stale
+entry uses the sitewise solver. Full panel execution uses the explicit
+recipe argument and has its own measurement scope.

@@ -123,3 +123,55 @@ def restore_contractions(path):
         entry = record["history"].pop()
         record["active"] = entry["previous"]
         _replace(path, record)
+
+
+LAYERED_REGISTRY_FORMAT = "layered-jones-1"
+
+
+def selected_layered_recipe(path, scope):
+    """Read a previously qualified recipe for one exact layered Jones scope."""
+    try:
+        record = json.loads(Path(path).read_text())
+        if record["format"] == LAYERED_REGISTRY_FORMAT and record["active"].get(scope) == "incident_reuse":
+            return "incident_reuse"
+    except (OSError, UnicodeError, AttributeError, TypeError, KeyError, ValueError):
+        pass
+    return "direct"
+
+
+def activate_layered_recipe(path, scope, decision, verify):
+    """Stage a policy-approved scope and publish only after public replay succeeds."""
+    if (not isinstance(scope, str) or len(scope) != 64 or any(c not in "0123456789abcdef" for c in scope)
+            or decision.get("decision") != "promote" or decision.get("baseline") != "direct"
+            or decision.get("winner") != "incident_reuse" or decision.get("runtime_scope") != scope):
+        raise ValueError("provide an approved layered Jones decision for the actual scope")
+    path = Path(path)
+    with _locked(path):
+        previous = json.loads(path.read_text()) if path.exists() else {
+            "format": LAYERED_REGISTRY_FORMAT, "active": {}, "history": [],
+        }
+        if previous["format"] != LAYERED_REGISTRY_FORMAT or scope in previous["active"]:
+            raise ValueError("layered registry format or incumbent has changed")
+        pending = {"format": LAYERED_REGISTRY_FORMAT,
+                   "active": previous["active"] | {scope: "incident_reuse"},
+                   "history": previous["history"] + [{"scope": scope, "previous": previous["active"],
+                                                      "decision": decision}]}
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            stage = Path(directory) / path.name
+            _replace(stage, pending)
+            receipt = verify(stage)
+            _replace(path, pending)
+            return receipt
+
+
+def restore_layered_recipe(path, scope):
+    """Restore the exact active entries preceding the latest layered change."""
+    path = Path(path)
+    with _locked(path):
+        record = json.loads(path.read_text())
+        if (record["format"] != LAYERED_REGISTRY_FORMAT or not record["history"]
+                or record["history"][-1]["scope"] != scope):
+            raise ValueError("identify the most recent layered promotion to restore")
+        entry = record["history"].pop()
+        record["active"] = entry["previous"]
+        _replace(path, record)

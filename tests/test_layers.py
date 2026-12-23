@@ -242,3 +242,173 @@ def test_layer_native_cuda_vector_fields():
     native_panel = layered_panel(stack, [2477.6], beam, panel, members, backend="cupy", return_xarray=False)
     assert isinstance(native_panel.native["I_raw"], cp.ndarray)
     np.testing.assert_allclose(native_panel.to_xarray().I_raw, expected.I_raw, atol=2e-13)
+
+
+def check_incident_reuse(backend):
+    """Exercise explicit paths and populations through the installed trial."""
+    energy = [2460., 2477.6, 2830.]
+    active = OpticalConstants(
+        energy,
+        [np.diag([4e-5 + 3e-5j, 4e-5 + 3e-5j, 3e-5 + 7e-5j]),
+         np.diag([5e-5 + 4e-5j, 5e-5 + 4e-5j, 3e-5 + 9e-5j]),
+         np.diag([1e-4 + 8e-5j, 1e-4 + 8e-5j, 5e-5 + 1e-4j])],
+        scope="bulk", quantity="index_decrement",
+    )
+    stack = LayerStack(
+        Layer("air"),
+        [Layer("front", active, thickness_nm=95),
+         index_layer("deep", .03 + .015j, thickness_nm=5e5)],
+        index_layer("Si", 7.8e-5 + 1e-6j),
+    )
+    crystal = Crystal(
+        [[.1, .25, .33], [.43, .23, .61], [.71, .24, .45]],
+        cell=[[8., -1.2, .5], [0., 8.9, 1.3], [0., 0., 9.8]], fractional=True,
+        site_ids=("a", "b", "c"), occupancy=[.8, 1., 0.],
+    )
+    domain = FiniteDomain((2, 3, 1), crystal.cell_A, origin_A=[1., -2., .3])
+    f = np.array([[2+1j, -0.6j, .2], [-.6j, 1.4-.3j, -.1], [.2, -.1, 3.]])
+    factors = np.stack([f, f.conj(), np.eye(3)])
+    first = ScatteringRegion.from_crystal("front", crystal, factors, domain=domain,
+                                          origin_A=[3., -2., -100.], rotation=euler_zyz(13, 32, 28))
+    opposite = ScatteringRegion.from_crystal("front", crystal, factors, domain=domain,
+                                             origin_A=[3., -2., -120.], rotation=euler_zyz(193, 32, 28))
+    anchors = ScatteringRegion("deep", [[1., 4., -950], [-1., 3., -951.], [3., -6., -5e6]],
+                               [1.7 - .5j, .8, 1.1])
+    extinguished = ScatteringRegion("front", [[2., 3., -100.]] * 2, [1., -1.])
+    assert first.crystal is crystal and first.domain is domain
+    assert not first.motif_contrast.flags.writeable and not first.origin_A.flags.writeable
+    _, directions = scattering_rays()
+    directions = np.vstack([directions, [0, 1, 0], [0, 0, -1]])
+    for e, angle in [(2477.6, 1.6), (2830., .78)]:
+        beam = Beam.grazing(angle, "p")
+        control = LayeredScattering(stack, e, beam.k_in, directions)
+        trial = LayeredScattering(stack, e, beam.k_in, directions, backend=backend, recipe="incident_reuse")
+        host = trial.backend.to_host
+        regions = (first, anchors)
+        paths = host(trial.jones(regions, return_paths=True))
+        assert trial.last_recipe == "incident_reuse"
+        np.testing.assert_allclose(paths, control.jones(regions, return_paths=True), atol=1e-11, rtol=3e-12)
+        np.testing.assert_allclose(paths, sum(control.jones_momentum(region) for region in regions),
+                                   atol=1e-11, rtol=3e-12)
+        assert np.isnan(paths[-2:]).all()
+        np.testing.assert_allclose(host(trial.jones(extinguished))[:-2], 0., atol=2e-14)
+        assert trial.last_recipe == "incident_reuse"
+        groups = [regions, (opposite,), (extinguished,)]
+        s, p = control.incoming_basis
+        coherent = (s + 1j*p) / np.sqrt(2)
+        density = .27 * np.outer(s, s) + .73 * np.outer(p, p)
+        analyzer = np.array([0.2, 1., 0.3])
+        for illumination in (dict(fields=[s, p, coherent]), dict(coherency=density)):
+            opts = dict(weights=[.27, .73, 0.], analyzer_basis=analyzer, **illumination)
+            expected = control.population(groups, **opts)
+            actual = host(trial.population(groups, **opts))
+            np.testing.assert_allclose(actual, expected, atol=2e-10, rtol=5e-12)
+        shifted = ScatteringRegion("front", first.positions_A + [1.3, -.4, -5.],
+                                   first.contrast * (.8+.1j), occupancy=np.linspace(0.2, .9, len(first.occupancy)))
+        np.testing.assert_allclose(host(trial.jones(shifted)), control.jones(shifted), atol=2e-11, rtol=3e-12)
+
+
+def test_layer_incident_reuse_and_workspace_fallback(monkeypatch):
+    check_incident_reuse("numpy")
+    stack, beam, panel, regions = panel_sample()
+    control = layered_panel(stack, [2477.6, 2830., 2477.6], beam, panel, regions,
+                            weights=[1, 2], ray_block=7)
+    tested = layered_panel(stack, [2477.6, 2830., 2477.6], beam, panel, regions,
+                           weights=[1, 2], ray_block=7, recipe="incident_reuse")
+    for field in control.variables:
+        if tested[field].dtype.kind in "fc":
+            np.testing.assert_allclose(tested[field], control[field], atol=3e-12, rtol=3e-12)
+        else:
+            np.testing.assert_array_equal(tested[field], control[field])
+    kin, directions = scattering_rays()
+    calls = []
+    direct = LayeredScattering._sitewise_jones
+
+    def observed(*args, **kwargs):
+        calls.append(args[1])
+        return direct(*args, **kwargs)
+
+    monkeypatch.setattr(LayeredScattering, "_sitewise_jones", observed)
+    calc = LayeredScattering(stack, 2477.6, kin, directions, recipe="incident_reuse",
+                             trial_workspace_bytes=1)
+    calc.jones(regions[0])
+    assert calc.last_recipe == "direct" and len(calls) == 1
+    calc = LayeredScattering(stack, 2477.6, kin, directions, recipe="incident_reuse")
+    ambient = ScatteringRegion("air", [[1., 2., 3.]], [1+0.3j])
+    calc.jones(ambient)
+    assert calc.last_recipe == "direct" and len(calls) == 2
+    with pytest.raises(ValueError, match="outside layer"):
+        calc.jones(ScatteringRegion("film", [[2., 4., -750]], [1.]))
+
+
+@pytest.mark.gpu
+def test_layer_incident_reuse_cuda():
+    check_incident_reuse("cupy")
+
+
+def test_layered_trial_exhaustion_retries_direct(monkeypatch):
+    stack, beam, panel, regions = panel_sample()
+    del panel
+    _, directions = scattering_rays()
+    plain = LayeredScattering(stack, 2477.6, beam.k_in, directions)
+    trial = LayeredScattering(stack, 2477.6, beam.k_in, directions, recipe="incident_reuse")
+
+    def exhaust(*args):
+        raise MemoryError("injected device workspace exhaustion")
+
+    monkeypatch.setattr(LayeredScattering, "_reuse_paths", exhaust)
+    np.testing.assert_array_equal(trial.jones(regions), plain.jones(regions))
+    assert trial.last_recipe == "direct"
+
+
+def test_layered_staged_registry_uses_exact_scope(tmp_path):
+    from NRSS_XRD.qualification import activate_layered_recipe, restore_layered_recipe
+
+    stack, beam, panel, regions = panel_sample()
+    del panel
+    _, directions = scattering_rays()
+    path = tmp_path / "staged-layered.json"
+
+    def lookup(registry, energy=2477.6):
+        return LayeredScattering(stack, energy, beam.k_in, directions,
+                                 recipe="auto", recipe_registry=registry)
+
+    def accepted_for(scope):
+        # Isolated synthetic acceptance for exercising transaction and dispatch only.
+        return dict(decision="promote", runtime_scope=scope, baseline="direct", winner="incident_reuse")
+
+    calc = lookup(path)
+    scope = calc.jones_recipe_scope(regions[0], return_paths=True)
+    held = calc.jones_recipe_scope(regions[1], return_paths=True)
+    truth = calc.jones(regions[0], return_paths=True)
+    assert calc.last_recipe == "direct"
+
+    def verify(stage):
+        actual = lookup(stage)
+        np.testing.assert_allclose(actual.jones(regions[0], return_paths=True), truth, atol=3e-13)
+        assert actual.last_recipe == "incident_reuse"
+        return actual.last_recipe
+
+    assert activate_layered_recipe(path, scope, accepted_for(scope), verify) == "incident_reuse"
+    prior = path.read_bytes()
+
+    def rejected(stage):
+        trial = lookup(stage)
+        trial.jones(regions[1], return_paths=True)
+        assert trial.last_recipe == "incident_reuse"
+        raise ValueError("injected public postcheck failure")
+
+    with pytest.raises(ValueError, match="injected public postcheck"):
+        activate_layered_recipe(path, held, accepted_for(held), rejected)
+    assert path.read_bytes() == prior
+    assert verify(path) == "incident_reuse"
+    for calc, region, paths in ((lookup(path), regions[1], True),
+                                (lookup(path, 2830.), regions[0], True),
+                                (lookup(path), regions[0], False)):
+        calc.jones(region, return_paths=paths)
+        assert calc.last_recipe == "direct"
+
+    restore_layered_recipe(path, scope)
+    calc = lookup(path)
+    np.testing.assert_array_equal(calc.jones(regions[0], return_paths=True), truth)
+    assert calc.last_recipe == "direct"
