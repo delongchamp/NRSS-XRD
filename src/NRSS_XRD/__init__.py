@@ -6,6 +6,7 @@ __version__ = version("NRSS-XRD")
 
 from .backends import available_backends, get_backend_info, known_backends
 from .coherence import GaussianCoherence, binary_occupation_intensity, partially_coherent_intensity
+from .comparison import read_rietan_reflections, read_vesta_factors
 from .diffraction import (
     Beam,
     Crystal,
@@ -47,6 +48,7 @@ __all__ = [
     "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel",
     "Ensemble", "coherent_sum",
     "GaussianCoherence", "binary_occupation_intensity", "partially_coherent_intensity",
+    "read_rietan_reflections", "read_vesta_factors",
     "MolecularFrame", "read_molecular_frames",
     "disjoint_mixtures", "forward_sweep", "sensitivity_rank", "weighted_residuals",
     "joint_tilt_directions",

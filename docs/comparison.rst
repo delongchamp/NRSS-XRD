@@ -13,6 +13,12 @@ Open the same CIF in VESTA. Record the version, setting, origin choice and any c
 
 For Powder Diffraction Pattern, configure the RIETAN-FP executable and template in Preferences. Save the input and report settings for multiplicity, polarization, Lorentz factor, profile, occupancies, displacement and normalization. Record whether the supplied intensity is per order or summed over a family. Use a plane-spacing comparison if the matched scattering table is unavailable. The VESTA and RIETAN-FP exports are separate external qualification records.
 
+The X12 return contains native VESTA 3.5.8 and RIETAN-FP 3.12 exports for five CIFs at 2475.0, 2477.5 and 2484.0 eV. ``read_vesta_factors`` returns signed representatives and their native complex amplitudes. The 0–100 display intensity includes the program's powder factors. ``read_rietan_reflections`` returns one record per indexed powder line with its native sign and integer ``Ical`` on the 0–100000 scale. Each reader preserves the source line number. The returned RIETAN-FP P3HT listings use the unique-b setting. Convert indices from the original unique-c setting by :math:`(h,k,l)\mapsto(-h-k,l,k)`. In geometries with distinct Friedel mates, the listing already gives the signed index.
+
+Run ``scripts/compare_vesta_rietan.py`` with the extracted X12 return and a fresh bulk output directory. It compares the current scalar calculation with the original signed result and with VESTA weights reconstructed from the element-only native exports. It retains missing powder lines and distinguishes systematic absences from algebraically valid orders that lie outside the elastic range. It checks the normalized RIETAN-FP lines with explicit VESTA dispersion and the matching Lorentz-polarization factor. Using the fully polarized factor with these unpolarized listings gives a deliberately large residual.
+
+The returned RIETAN-FP 3.12 automatic dispersion runs show sulfur imaginary corrections between 48.11 and 87.31 electrons at the three requested energies. A cubic interpolation across the abrupt sulfur edge reproduces those values within the recorded precision. Use the explicit shared-dispersion listings for powder intensity parity and the supplied forward factors for the signed scalar amplitude comparison. The automatic runs retain value for geometry and diagnosing the interpolation behavior of this build.
+
 .. _VESTA utilities manual: https://www.jp-minerals.org/vesta/en/doc/VESTAch14.html
 
 See the `VESTA utilities manual`_.

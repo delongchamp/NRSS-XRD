@@ -50,7 +50,9 @@ API reference
    NRSS_XRD.powder_debye
    NRSS_XRD.read_netcdf
    NRSS_XRD.read_molecular_frames
+   NRSS_XRD.read_rietan_reflections
    NRSS_XRD.read_run_config
+   NRSS_XRD.read_vesta_factors
    NRSS_XRD.reciprocal_detector
    NRSS_XRD.reduce_panel
    NRSS_XRD.select_energy
