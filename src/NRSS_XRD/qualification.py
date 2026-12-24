@@ -142,6 +142,10 @@ def selected_layered_recipe(path, scope):
             recipe = record["active"].get(scope)
             if recipe in _LAYERED_RECIPES:
                 return recipe
+        else:
+            from .qualified_recipes import qualified_recipe
+
+            return qualified_recipe(path, scope, record)
     except (OSError, UnicodeError, AttributeError, TypeError, KeyError, ValueError):
         pass
     return "direct"

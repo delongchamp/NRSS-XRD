@@ -1,0 +1,241 @@
+"""Independent positional and optical checks for a periodic azimuth average."""
+
+import numpy as np
+
+from .conventions import real_array
+from .domains import FiniteDomain
+
+_TAU = 2 * np.pi
+_SHIFTS = (.870, .317, .203, .601, .743, .519, .149, .907)
+
+
+class AzimuthConvergenceError(RuntimeError):
+    """An angular average could not be verified within its requested limits.
+
+    The diagnostics attribute records the tolerances, completed levels and
+    failed checks. A failed integral has no verified power result.
+    """
+
+    def __init__(self, reason, diagnostics):
+        super().__init__(reason)
+        self.diagnostics = {**diagnostics, "resolved": False, "reason": reason}
+
+
+def _scalar(value, name):
+    value = real_array(value, name)
+    if value.ndim != 0:
+        raise ValueError(f"{name} must be scalar")
+    return float(value)
+
+
+def _node_count(value, name, low):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < low:
+        raise ValueError(f"{name} must be an integer of at least {low}")
+    return int(value)
+
+
+def _texture_weights(texture, angles):
+    raw = real_array(texture(np.remainder(angles, _TAU)) if callable(texture) else texture, "texture")
+    if raw.ndim == 0:
+        raw = np.full(len(angles), raw)
+    if raw.shape != angles.shape or np.any(raw < 0):
+        raise ValueError("texture needs a nonnegative density at each angle")
+    peak = raw.max()
+    if peak == 0:
+        return None, None, None
+    scaled = raw / peak
+    total = scaled.sum()
+    weights = scaled / total
+    # Raw zeroth moment detects changes hidden by normalization.
+    log_mass = np.log(peak) + np.log(total / len(angles))
+    moments = weights @ np.exp(1j * angles[:, None] * np.arange(1, 5))
+    return weights, log_mass, moments
+
+
+def _difference(candidate, reference, valid):
+    if not valid.any():
+        return dict(peak_channel_error=0., worst=None)
+    lhs, rhs = candidate[valid], reference[valid]
+    if not np.isfinite(lhs).all() or not np.isfinite(rhs).all() or np.any(lhs < 0) or np.any(rhs < 0):
+        return dict(peak_channel_error=None, worst=None, failure="nonfinite or negative live power")
+    peak = abs(rhs).max(axis=0)
+    delta = lhs - rhs
+    with np.errstate(over="ignore"):
+        error = abs(delta) / np.where(peak > 0, peak, 1.)
+    error = np.where((peak == 0) & (delta != 0), np.inf, error)
+    where = np.unravel_index(error.argmax(), error.shape)
+    ray = np.flatnonzero(valid)[where[0]]
+    return dict(peak_channel_error=float(error[where]) if np.isfinite(error[where]) else None,
+                worst=[int(ray), *map(int, where[1:])], signed_electron2=float(delta[where]),
+                reference_peak_electron2=float(peak[where[1:]]))
+
+
+def _passes(check, limit):
+    error = check["peak_channel_error"]
+    return error is not None and error <= limit
+
+
+def _density_error(current, previous):
+    mass, moments = current
+    old_mass, old_moments = previous
+    return max(float(np.expm1(min(1., abs(mass - old_mass)))), float(abs(moments - old_moments).max()))
+
+
+def _pilot(prepared, domain, bandwidth, width):
+    live = prepared.plan.valid
+    span = np.linalg.norm(np.ptp(prepared._local[:, :2], axis=0))
+    _, vectors, copies = prepared._domain_geometry(domain)
+    with np.errstate(over="ignore", invalid="ignore"):
+        span += np.linalg.norm(vectors[:2], axis=0) @ (np.asarray(copies, float) - 1)
+        q = np.linalg.norm(prepared.plan.q_lab_Ainv[live, :2], axis=1).max(initial=0.)
+        phase = q * span if q else 0.
+        required = max(9., 1.2 * phase + 2 * bandwidth + 9., 0. if width is None else 8 * (_TAU / width))
+    return phase, required
+
+
+def _insert_midpoints(nodes):
+    if len(nodes) == 1:
+        return nodes
+    grid = np.empty(2 * len(nodes) - 1)
+    grid[::2] = nodes
+    grid[1::2] = nodes[:-1] + np.diff(nodes) / 2
+    return grid
+
+
+def _optical_checks(prepared, angles, weights, common, recipe, reference, challenge, valid, tol, total_tol,
+                    diagnostics):
+    """Change each optical axis with the accepted positional grid frozen."""
+    from .azimuth import AzimuthResult
+
+    if prepared._u is None or not valid.any():
+        diagnostics["optical_fallback"] = "no optical directions or no live rays"
+        return None
+    u, v, spins = prepared._u, prepared._v, prepared._spins
+    fine_spins = ((3 * spins + 1) // 4) * 2 + 1
+    axes = {"base": (u, v, spins), "spin": (u, v, fine_spins),
+            "detector_u": (_insert_midpoints(u), v, spins), "detector_v": (u, _insert_midpoints(v), spins)}
+    axes["joint"] = (axes["detector_u"][0], axes["detector_v"][1], fine_spins)
+    attempts = diagnostics["optical_axes"]
+    base = None
+    for axis, (uu, vv, mm) in axes.items():
+        if axis in ("detector_u", "detector_v") and (len(uu), len(vv)) == (len(u), len(v)):
+            attempts[axis] = {"status": "fixed coordinate"}
+            continue
+        trial = prepared if axis == "base" else prepared.plan.prepare_azimuth(
+            prepared.region, optical_u=uu, optical_v=vv, optical_spins=mm, stencil=prepared._stencil,
+            coordinates=prepared._coordinates, elastic_terms=dict(prepared._terms),
+            elastic_reference_Ainv=prepared._reference,
+        )
+        try:
+            result = trial._run(angles, weights=weights, recipe=recipe, tolerance=tol,
+                                audit_reference=reference, **common)
+            values = trial.backend.to_host(result.power)
+        finally:
+            if axis != "base":
+                trial.release()
+        row = {"execution": result.diagnostics, "same_grid": _difference(values, reference, valid),
+               "shifted_direct": _difference(values, challenge, valid)}
+        if base is not None:
+            row["change_from_base"] = _difference(values, base[1], valid)
+        attempts[axis] = row
+        if (result.diagnostics["executed_rays"].get(recipe, 0) != int(valid.sum())
+                or not _passes(row["same_grid"], tol / 2)
+                or not _passes(row["shifted_direct"], total_tol)):
+            diagnostics.setdefault("optical_fallback", f"{axis} optical check failed")
+        if axis == "base":
+            base = result, values
+    if "optical_fallback" in diagnostics:
+        return None
+    for axis, row in attempts.items():
+        if "change_from_base" in row and not _passes(row["change_from_base"], tol):
+            diagnostics["optical_fallback"] = f"{axis} optical refinement changed the result"
+            return None
+    result = base[0]
+    return AzimuthResult(result.power, result.paths, {**result.diagnostics, **diagnostics, "resolved": True,
+                                                      "returned_rays": result.diagnostics["executed_rays"]})
+
+
+def _average(prepared, texture, *, density_bandwidth, minimum_width_rad, start_rad, positional_tolerance,
+             optical_tolerance, initial_nodes, max_nodes, recipe, domain, fields, coherency, analyzer_basis):
+    from .azimuth import AzimuthResult
+
+    ptol = _scalar(positional_tolerance, "positional_tolerance")
+    otol = _scalar(optical_tolerance, "optical_tolerance")
+    start = _scalar(start_rad, "start_rad") % _TAU
+    cap = _node_count(max_nodes, "max_nodes", 3)
+    count = None if initial_nodes is None else _node_count(initial_nodes, "initial_nodes", 3)
+    width = None if minimum_width_rad is None else _scalar(minimum_width_rad, "minimum_width_rad")
+    order = 0 if density_bandwidth is None else _node_count(density_bandwidth, "density_bandwidth", 0)
+    if not 0 < ptol < 1 or not 0 < otol < 1:
+        raise ValueError("both relative tolerances need to lie between zero and one")
+    if width is not None and not 0 < width <= _TAU:
+        raise ValueError("minimum_width_rad must be positive and at most 2π")
+    if recipe not in ("direct", "sparse", "harmonic", "harmonic_cached", "auto"):
+        raise ValueError("unknown azimuth recipe")
+    if domain is not None and not isinstance(domain, FiniteDomain):
+        raise TypeError("domain must be a FiniteDomain")
+    if (fields is None) == (coherency is None):
+        raise ValueError("provide exactly one of fields or coherency")
+    if count is not None and count > cap:
+        raise ValueError("initial_nodes must not exceed max_nodes")
+    valid = prepared.plan.valid
+    diag = dict(angular_mode="continuous", estimator="staggered full-live-ray empirical",
+                requested_recipe=recipe, requested_positional_tolerance=ptol, requested_optical_tolerance=otol,
+                max_nodes=cap, start_rad=start, density_bandwidth=None if density_bandwidth is None else order,
+                minimum_width_rad=width, live_mask=valid.tolist(), history=[], optical_axes={},
+                pixel_integration="not requested", positional_evaluations=0, executed_rays={})
+    if callable(texture) and density_bandwidth is None and width is None:
+        raise AzimuthConvergenceError("a callable density needs bandwidth or minimum-width metadata", diag)
+    if texture is None:
+        texture = 1.
+    if not callable(texture) and _scalar(texture, "texture") <= 0:
+        raise ValueError("a constant texture needs positive mass")
+    domain = prepared.region.domain if domain is None else domain
+    phase, minimum = _pilot(prepared, domain, order, width)
+    diag["phase_span_rad"] = float(phase) if np.isfinite(phase) else None
+    diag["estimated_minimum_nodes"] = int(np.ceil(minimum)) if np.isfinite(minimum) else None
+    if count is None:
+        count = min(cap, int(np.ceil(minimum)) | 1) if minimum < cap else cap
+    common = dict(domain=domain, fields=fields, coherency=coherency, analyzer_basis=analyzer_basis)
+    previous = None
+    consecutive = 0
+    while True:
+        shift = _SHIFTS[len(diag["history"]) % len(_SHIFTS)]
+        angles = start + _TAU * (np.arange(count) + shift) / count
+        weights, log_mass, moments = _texture_weights(texture, angles)
+        row = {"nodes": count, "fractional_offset": shift}
+        diag["history"].append(row)
+        if weights is None:
+            row["failure"] = "grid sampled zero density"
+            consecutive, previous = 0, None
+        else:
+            direct = prepared.run(angles, weights=weights, **common)
+            host = prepared.backend.to_host(direct.power)
+            diag["positional_evaluations"] += 1
+            diag["executed_rays"]["direct"] = diag["executed_rays"].get("direct", 0) + int(valid.sum())
+            row.update(weight_sum=float(weights.sum()), log_mean_density=float(log_mass),
+                       density_moments=np.column_stack((moments.real, moments.imag)).tolist(),
+                       executed_rays=direct.diagnostics["executed_rays"])
+            if previous is not None:
+                old_grid, old_w, old_direct, old_host, old_mass, old_moments = previous
+                row["power_change"] = _difference(old_host, host, valid)
+                row["density_change"] = _density_error((log_mass, moments), (old_mass, old_moments))
+                converged = (len(old_grid) >= minimum and _passes(row["power_change"], ptol / 4)
+                             and row["density_change"] <= ptol / 4)
+                consecutive = consecutive + 1 if converged else 0
+                if consecutive >= 3:
+                    diag.update(positional_error=row["power_change"], accepted_nodes=len(old_grid),
+                                challenge_nodes=count, challenge_offset=shift)
+                    if recipe in ("sparse", "harmonic", "harmonic_cached"):
+                        result = _optical_checks(prepared, old_grid, old_w, common, recipe, old_host, host,
+                                                 valid, otol, min(ptol, otol), diag)
+                        if result is not None:
+                            return result
+                    elif recipe == "auto":
+                        diag["optical_fallback"] = "automatic sampled selection is unavailable"
+                    return AzimuthResult(old_direct.power, None, {**old_direct.diagnostics, **diag, "resolved": True,
+                                                                  "returned_rays": old_direct.diagnostics["executed_rays"]})
+            previous = angles, weights, direct, host, log_mass, moments
+        if count == cap:
+            raise AzimuthConvergenceError("positional quadrature is unresolved at max_nodes", diag)
+        count = min(cap, int(np.ceil(1.38 * count)) | 1)

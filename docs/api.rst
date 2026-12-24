@@ -4,7 +4,9 @@ API reference
 .. autosummary::
    :toctree: generated
 
+   NRSS_XRD.AzimuthConvergenceError
    NRSS_XRD.AzimuthResult
+   NRSS_XRD.LatticeMomentCache
    NRSS_XRD.Beam
    NRSS_XRD.ChemicalFrame
    NRSS_XRD.Crystal
@@ -47,6 +49,7 @@ API reference
    NRSS_XRD.joint_tilt_directions
    NRSS_XRD.known_backends
    NRSS_XRD.layered_panel
+   NRSS_XRD.layered_pixel_integral
    NRSS_XRD.moment_from_Q
    NRSS_XRD.partially_coherent_intensity
    NRSS_XRD.path_pair_intensity

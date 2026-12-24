@@ -24,9 +24,12 @@ from .energy import EnergySchedule
 from .ensemble import Ensemble, coherent_sum
 from .frames import ChemicalFrame, bond_frame, dft_axes, euler_zyz, plane_frame, topology_frame
 from .azimuth import AzimuthResult, PreparedAzimuth
+from .azimuth_convergence import AzimuthConvergenceError
 from .harmonics import PathPower, path_pair_intensity
+from .lattice_moments import LatticeMomentCache
 from .layered_scattering import LayeredScattering, ScatteringRegion, layered_panel
 from .layers import Layer, LayerModes, LayerStack
+from .pixel_integral import layered_pixel_integral
 from .molecular import MolecularFrame, read_molecular_frames
 from .optical_archive import copy_archive, write_archive, write_legacy_view
 from .optics import atomic_f0
@@ -46,8 +49,8 @@ __all__ = [
     "combine_tensors", "dipole_moment", "moment_from_Q", "uniaxial_Q",
     "DetectorPanel", "FiniteDomain", "PeakProfile", "reciprocal_detector", "powder_debye",
     "reduce_panel", "straight_path_absorption",
-    "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel",
-    "AzimuthResult", "PreparedAzimuth", "PathPower", "path_pair_intensity",
+    "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel", "layered_pixel_integral",
+    "AzimuthConvergenceError", "AzimuthResult", "PreparedAzimuth", "LatticeMomentCache", "PathPower", "path_pair_intensity",
     "Ensemble", "coherent_sum",
     "GaussianCoherence", "binary_occupation_intensity", "partially_coherent_intensity",
     "MolecularFrame", "read_molecular_frames",

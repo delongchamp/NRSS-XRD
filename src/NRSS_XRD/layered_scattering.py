@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from hashlib import sha256
+from math import fsum
 
 import numpy as np
 
@@ -28,6 +29,7 @@ class ScatteringRegion:
 
     layer: str
     _positions: np.ndarray = field(repr=False)
+    _offsets: np.ndarray = field(repr=False)
     _contrast: np.ndarray = field(repr=False)
     _occupancy: np.ndarray = field(repr=False)
     origin_A: np.ndarray
@@ -54,7 +56,9 @@ class ScatteringRegion:
         if not np.allclose(f, f.swapaxes(-1, -2), rtol=0, atol=1e-13):
             raise ValueError("site contrast tensors must be symmetric")
         pose = Texture.single(rotation).rotation
-        object.__setattr__(self, "_positions", frozen(p @ pose.T + origin))
+        offsets = frozen(p @ pose.T)
+        object.__setattr__(self, "_offsets", offsets)
+        object.__setattr__(self, "_positions", frozen(offsets + origin))
         object.__setattr__(self, "_contrast", frozen(np.asarray(pose @ f @ pose.T, dtype=np.complex128)))
         object.__setattr__(self, "_occupancy", frozen(weights))
         object.__setattr__(self, "layer", layer)
@@ -173,6 +177,13 @@ def _mean_exponential(top, bottom, xp):
     return xp.exp(anchor) * xp.where(offset == 0, 1, xp.expm1(offset) / safe)
 
 
+def _complex_expm1(xp, z):
+    # Compute the small real correction without subtracting nearly equal cosines.
+    sine = xp.sin(z.imag / 2)
+    scale = xp.exp(z.real)
+    return (xp.expm1(z.real) - 2 * scale * sine**2) + 1j * scale * xp.sin(z.imag)
+
+
 def _attenuated_repeat(xp, z, count):
     """Sum one axis with a nonpositive real exponent about its physical end."""
     phase = z.imag - (2*np.pi) * xp.rint(z.imag / (2*np.pi))
@@ -243,6 +254,7 @@ class LayeredScattering:
         self.recipe_registry = recipe_registry
         self.trial_workspace_bytes = int(trial_workspace_bytes)
         self.last_recipe = None
+        self.last_stable_regions = 0
         self.population_recipes = {}
         self.energy_eV = float(energy)
         self.backend = modes_in[0].backend
@@ -284,7 +296,7 @@ class LayeredScattering:
             "k_in": _array_identity(self.k_in), "k_out": _array_identity(self.k_out),
             "energy_eV": self.energy_eV, "paths": bool(return_paths),
             "layers": tuple((layer.name, layer.thickness_nm) for layer in self.stack.layers),
-            "positions": tuple((_array_identity(region._positions), region._domain_identity()) for region in regions),
+            "positions": tuple((_array_identity(region._positions), _array_identity(region._offsets), region._domain_identity()) for region in regions),
             "host_layers": tuple(region.layer for region in regions),
         })
         response = stable_digest({
@@ -358,6 +370,30 @@ class LayeredScattering:
                 channels += xp.einsum(expression, backward, contrast, incident, phase, optimize=True)
         return channels
 
+    def _lateral_and_depth_shape(self, index, vectors, counts, lateral, extent):
+        """Separate modest oblique attenuation from a physical motif evaluation."""
+        xp = self.backend.xp
+        incoming = xp.stack([m.depth_wave_number_Ainv[..., index] for m in self._modes_in])
+        outgoing = xp.stack([m.depth_wave_number_Ainv[:, index] for m in self._modes_rev], axis=1)
+        if extent * (float(abs(incoming.imag).max()) + float(abs(outgoing.imag).max())) > 32:
+            return None
+        sign = xp.asarray([1., -1.])
+        slope = (outgoing[:, :, None, None, None] * sign[None, None, None, :, None]
+                 + incoming[None, None, :, None, None] * sign[None, None, None, None, :])
+        shape = 1.
+        for axis, count in enumerate(counts):
+            if count == 1:
+                continue
+            step = vectors[:, axis]
+            phase = (lateral @ xp.asarray(step[:2]))[:, None, None, None, None]
+            z = 1j * (-slope * step[2] - phase)
+            reverse = z.real > 0
+            # The growth bound keeps this factor representable. Strongly
+            # attenuating domains use _momentum_block's physical end anchor.
+            anchor = xp.exp(xp.where(reverse, (count-1)*z, 0.))
+            shape = shape * anchor * _attenuated_repeat(xp, xp.where(reverse, -z, z), count)
+        return shape
+
     def _compact_jones(self, regions, lateral):
         xp = self.backend.xp
         total = xp.zeros((len(self.valid), 2, 2, 2, 2), dtype=xp.complex128)
@@ -376,22 +412,60 @@ class LayeredScattering:
             # For purely lateral translations all paths share the same real
             # shape amplitude, and the existing incident contraction is cheaper.
             lateral_only = np.all(endpoints == 0) and 0 < index < len(names) - 1
-            scale = 1.
-            if lateral_only and region.domain is not None:
-                vectors_xy = xp.asarray(region.rotation[:2])
-                q_crystal = lateral @ vectors_xy
-                # Positions already contain the domain origin.
-                scale = shape_amplitude(xp, q_crystal, region.domain, include_origin=False)
-                scale = scale[:, None, None, None, None]
+            scale = None
+            if lateral_only:
+                scale = 1.
+                if region.domain is not None:
+                    vectors_xy = xp.asarray(region.rotation[:2])
+                    q_crystal = lateral @ vectors_xy
+                    # Positions already contain the domain origin.
+                    scale = shape_amplitude(xp, q_crystal, region.domain, include_origin=False)
+                    scale = scale[:, None, None, None, None]
+            elif 0 < index < len(names) - 1:
+                top, bottom = self.stack.interface_depth_A[index-1:index+1]
+                if near < top or far > bottom:
+                    raise ValueError(f"depth_A lies outside layer {region.layer!r}")
+                scale = self._lateral_and_depth_shape(index, vectors, counts, lateral, abs(endpoints).sum())
             limit = self._site_limit()
             for start in range(0, region.motif_size, limit):
                 part = slice(start, start+limit)
                 sites = positions[part], region._contrast[part], region._occupancy[part]
-                if lateral_only:
+                if scale is not None:
                     total += self._reuse_paths(region.layer, sites, index, lateral) * scale
                 else:
                     total += self._momentum_block(region.layer, index, sites, lateral, near, far, vectors, counts)
         return total
+
+    def _centered_region(self, region, *, explicit):
+        """Use small local phases when occupied motif coefficients nearly cancel."""
+        if not 2 <= region.motif_size <= 32:
+            return None
+        positions, vectors, counts = region._geometry()
+        if explicit and max(counts) > 16384:
+            return None
+        offsets = region._offsets - region._offsets[0]
+        span = np.max(abs(offsets), axis=0)
+        if np.max(abs(self.q_lab_Ainv[:, :2]), axis=0) @ span[:2] >= .05:
+            return None
+        terms = region._contrast * region._occupancy[:, None, None]
+        mass = abs(terms).sum(axis=0)
+        if not np.any(abs(terms.sum(axis=0)) < .125 * mass):
+            return None
+        names = tuple(layer.name for layer in self.stack.layers)
+        if region.layer not in names:
+            raise ValueError(f"unknown optical layer {region.layer!r}")
+        index = names.index(region.layer)
+        if span[2]:
+            incident = max(float(abs(m.depth_wave_number_Ainv[..., index]).max()) for m in self._modes_in)
+            exit = max(float(abs(m.depth_wave_number_Ainv[..., index]).max()) for m in self._modes_rev)
+            if (incident + exit) * span[2] >= .05:
+                return None
+        total = np.array([complex(fsum(column.real), fsum(column.imag))
+                          for column in terms.reshape(-1, 9).T]).reshape(3, 3)
+        ends = -vectors[2] * (np.array(counts, dtype=float) - 1)
+        near = -positions[:, 2].max() + np.minimum(ends, 0).sum()
+        far = -positions[:, 2].min() + np.maximum(ends, 0).sum()
+        return index, near, far, vectors, counts, (offsets, total)
 
     def jones(self, regions, *, return_paths=False):
         """Coherently sum all sites and regions before forming the measured intensity.
@@ -409,6 +483,17 @@ class LayeredScattering:
             xp = self.backend.xp
             lateral = xp.asarray(self.q_lab_Ainv[:, :2])
             indices = self._reuse_layers(regions) if recipe == "incident_reuse" else None
+            stable, ordinary = [], []
+            for region in regions:
+                centered = self._centered_region(region, explicit=recipe != "compact")
+                if centered is None:
+                    ordinary.append(region)
+                else:
+                    stable.append((region, centered))
+            self.last_stable_regions = len(stable)
+            if indices is not None:
+                indices = tuple(idx for region, idx in zip(regions, indices, strict=True) if region in ordinary)
+            regions = ordinary
             self.last_recipe = "direct"
             channels = None
             if recipe == "compact":
@@ -429,7 +514,7 @@ class LayeredScattering:
                             channels = contribution
                         else:
                             channels += contribution
-                    if not return_paths:
+                    if channels is not None and not return_paths:
                         channels = channels.sum(axis=(-1, -2))
                 except exhausted:
                     channels = None
@@ -437,6 +522,12 @@ class LayeredScattering:
                     self.last_recipe = "incident_reuse"
             if channels is None:
                 channels = self._sitewise_jones(regions, lateral, return_paths)
+            for region, (index, near, far, vectors, counts, centered) in stable:
+                values = self._momentum_block(
+                    region.layer, index, (region._geometry()[0], region._contrast, region._occupancy),
+                    lateral, near, far, vectors, counts, centered=centered, explicit_repeat=recipe != "compact",
+                )
+                channels += values if return_paths else values.sum(axis=(-1, -2))
             mask = xp.asarray(self.valid).reshape((len(self.valid),) + (1,)*(channels.ndim - 1))
             return xp.where(mask, channels, xp.nan)
 
@@ -501,12 +592,20 @@ class LayeredScattering:
             xp = self.backend.xp
             lateral = xp.asarray(self.q_lab_Ainv[:, :2])
             result = xp.zeros((len(self.valid), 2, 2, 2, 2), dtype=xp.complex128)
-            for sites in region._blocks(self._site_limit()):
-                depths = -sites[0][:, 2]
-                result += self._momentum_block(region.layer, index, sites, lateral, depths.min(), depths.max())
+            centered = self._centered_region(region, explicit=True)
+            if centered is None:
+                for sites in region._blocks(self._site_limit()):
+                    depths = -sites[0][:, 2]
+                    result += self._momentum_block(region.layer, index, sites, lateral, depths.min(), depths.max())
+            else:
+                _, near, far, vectors, counts, local = centered
+                sites = region._geometry()[0], region._contrast, region._occupancy
+                result = self._momentum_block(region.layer, index, sites, lateral, near, far,
+                                              vectors, counts, centered=local, explicit_repeat=True)
             return xp.where(xp.asarray(self.valid)[:, None, None, None, None], result, xp.nan)
 
-    def _momentum_block(self, host, index, sites, lateral, near, far, vectors=None, counts=()):
+    def _momentum_block(self, host, index, sites, lateral, near, far, vectors=None, counts=(),
+                        *, centered=None, explicit_repeat=False):
         xp = self.backend.xp
         positions, contrasts, occupancy = sites
         incoming, reverse = self._fields(host, np.array([near, far]), paths=True)
@@ -534,14 +633,34 @@ class LayeredScattering:
             # Physical anchored fields are used before taking the depth exponential.
             depth_shift = depth_shift + xp.where(reverse_axis, (count-1)*depth_step, 0.)
             lateral_shift = lateral_shift + xp.where(reverse_axis, (count-1)*lateral_step, 0.)
-            shape = shape * _attenuated_repeat(xp, xp.where(reverse_axis, -z, z), count)
-        site_lateral = lateral @ xp.asarray(positions[:, :2]).T
-        distance = xp.asarray(-positions[:, 2]) + (depth_shift - anchor)[..., None]
-        phase = xp.exp(1j * (slope[..., None] * distance
-                            - site_lateral[:, None, None, None, None, :]
-                            - xp.asarray(lateral_shift)[..., None]))
+            increment = xp.where(reverse_axis, -z, z)
+            if explicit_repeat:
+                axis_sum = xp.zeros_like(increment)
+                block = max(1, self.trial_workspace_bytes // (32 * increment.size))
+                for first in range(0, count, block):
+                    copies = xp.arange(first, min(first + block, count))
+                    axis_sum += xp.exp(increment[..., None] * copies).sum(axis=-1)
+            else:
+                axis_sum = _attenuated_repeat(xp, increment, count)
+            shape = shape * axis_sum
         tensors = xp.asarray(contrasts) * xp.asarray(occupancy[:, None, None])
-        form = xp.einsum("rbauvs,sij->rbauvij", phase, tensors)
+        if centered is None:
+            site_lateral = lateral @ xp.asarray(positions[:, :2]).T
+            distance = xp.asarray(-positions[:, 2]) + (depth_shift - anchor)[..., None]
+            phase = xp.exp(1j * (slope[..., None] * distance
+                                - site_lateral[:, None, None, None, None, :]
+                                - xp.asarray(lateral_shift)[..., None]))
+            form = xp.einsum("rbauvs,sij->rbauvij", phase, tensors)
+        else:
+            offsets, total = centered
+            local_xy = lateral @ xp.asarray(offsets[:, :2]).T
+            delta = 1j * (-slope[..., None] * xp.asarray(offsets[:, 2])
+                          - local_xy[:, None, None, None, None, :])
+            form = xp.asarray(total) + xp.einsum("rbauvs,sij->rbauvij", _complex_expm1(xp, delta), tensors)
+            common = lateral @ xp.asarray(positions[0, :2])
+            phase = xp.exp(1j * (slope*(-positions[0, 2] + depth_shift - anchor)
+                                - common[:, None, None, None, None] - lateral_shift))
+            form *= phase[..., None, None]
         return xp.einsum("...i,...ij,...j->...", rev, form, inc) * shape
 
     def probe(self, layer, contrast=1., *, depth_A=None, weights=None):

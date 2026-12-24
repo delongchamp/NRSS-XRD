@@ -41,10 +41,11 @@ def _normalize_weights(xp, weights, rays, nodes):
         raise ValueError("weights must be real per azimuth or per ray and azimuth")
     if not bool(xp.all(xp.isfinite(raw) & (raw >= 0))):
         raise ValueError("weights must be finite and nonnegative")
-    total = raw.sum(axis=-1, keepdims=True)
-    if not bool(xp.all(xp.isfinite(total) & (total > 0))):
+    peak = raw.max(axis=-1, keepdims=True)
+    if not bool(xp.all(peak > 0)):
         raise ValueError("every weight row needs positive finite mass")
-    return raw.reshape(-1,nodes)/total.reshape(-1,1)
+    scaled = raw.astype(xp.float64, copy=False) / peak
+    return scaled.reshape(-1, nodes) / scaled.sum(axis=-1, keepdims=True).reshape(-1, 1)
 
 
 def path_pair_intensity(optical, lattice, azimuth_rad, *, weights=None, optical_start_rad=0.,

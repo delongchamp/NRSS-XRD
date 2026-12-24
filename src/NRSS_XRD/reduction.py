@@ -93,6 +93,8 @@ def reduce_panel(
     selection = xr.DataArray(chosen, dims=geometry.dims, coords=geometry.coords)
     if not np.any(chosen):
         raise ValueError("roi must contain at least one pixel")
+    if "pixel_active" in dataset and bool((dataset.pixel_active & selection & ~live).any()):
+        raise ValueError("ROI includes unresolved pixel integrals")
     effective = live & selection
     weights = {
         name: _aligned_weight(value, raw, name, fraction=limits)
@@ -125,7 +127,8 @@ def reduce_panel(
     signal = (signal * weights["efficiency"]).where(effective)
     measured = signal + weights["background"]
     target_area = geometry.where(target).sum(("v", "u"))
-    coverage = target_area / geometry.where(selection).sum(("v", "u"))
+    full_area = dataset.get("pixel_full_solid_angle_sr", geometry)
+    coverage = target_area / full_area.where(selection).sum(("v", "u"))
     support_coverage = geometry.where(target & complete).sum(("v", "u")) / target_area.where(target_area > 0)
     result = dataset.assign(
         I_detector=measured.assign_attrs(units="electron^2 sr", background_included="true"),

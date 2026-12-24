@@ -106,3 +106,68 @@ failure or a failed check uses exact evaluation and reports the reason.
 Complex path requests also use exact evaluation. The prepared operation's
 ``recipe="auto"`` selects exact evaluation. Use the explicit methods to
 measure table setup, edited solves and actual fallback costs.
+
+Continuous azimuth and pixel observables
+----------------------------------------
+
+Use :meth:`NRSS_XRD.PreparedAzimuth.run` for known grain angles and population
+weights. The solver retains nonuniform angles and averages intensities with
+the field and detector fixed in lab XYZ. Use
+:meth:`NRSS_XRD.PreparedAzimuth.average` for a smooth powder or a documented
+periodic density. The callable receives radians about lab +Z. Declare a
+finite Fourier bandwidth or the narrowest angular feature. For long coherent
+domains, inspect the independent positional and optical checks in the
+diagnostics. An unresolved grid raises
+:class:`NRSS_XRD.AzimuthConvergenceError`. The ``max_nodes`` argument caps
+the quadrature at each level. The diagnostics report empirical checks.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Request
+     - Public method
+   * - Known discrete grains
+     - ``run(angles, weights=masses)``
+   * - Smooth powder
+     - ``average()`` or ``average(density, density_bandwidth=order)``
+   * - Longer coherence or a narrow density
+     - ``average(..., max_nodes=cap)`` with the observed positional history
+   * - Small cuts or changed optical support
+     - Direct evaluation
+   * - Repeated tensor edits at fixed propagation
+     - ``with_response(contrast)`` with an explicit ``LatticeMomentCache``
+   * - Full fixed-grain centers
+     - ``layered_panel``
+   * - Integrated pixels or a clipped ROI
+     - ``layered_pixel_integral`` with an explicit error budget
+
+The sampled recipes check the chosen interpolant at the supplied positions.
+For continuous averages the positional grids are checked first. Spin order
+and each outgoing direction axis are changed independently at the accepted
+positions. Exact evaluation is the fallback for optical failures. Sampling
+results retain the power axes (ray, analyzer, incident state).
+
+A cache belongs to the caller. It stores complex128 lattice path-pair
+moments for a specific geometry, domain, angular grid and weights, optical
+propagation, polarization projection, device and amplitude support. A new
+response receives its own optical table and can use the same cached lattice
+moments. For a pure surface s or p input and surface analyzers, the exact
+projection leaves four propagation paths per output stream. Mixed coherency
+or a rotated analyzer retains the full path system. Use ``cache.info()`` to
+inspect the hit count and owned bytes. Use ``cache.release()`` to release its
+arrays and ``prepared.release()`` to release an optical table.
+
+The integral routine reports an upper-half-space area fraction and exact
+clipped solid angle, plus integrated power in electron² sr. Its
+``I_raw`` is the solid-angle mean. The ROI reducer applies the clipped
+solid angle once and rejects unresolved active pixels. A nonzero
+angular beamstop requires its own geometric integration rule.
+
+The reviewed 257-position example used a shifted finite population whose
+same-grid optical agreement was about one part in a billion. As a continuous
+average its worst power residual was +0.47 of the independently resolved
+channel peak at ``|q|`` = 0.39843 Å⁻¹. Lesson 10 includes a lightweight replay
+and the command for the full fixture. For local exact selection use
+``recipe="auto"`` and the verified build registry, if one exists. A missing
+certificate, incompatible runtime or out-of-scope workload resolves to the
+direct route. Registry changes are local to the candidate build job.

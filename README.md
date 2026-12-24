@@ -27,3 +27,10 @@ Use `run(return_xarray=False)` for a `DiffractionResult` with native arrays in `
 `Crystal.from_cif` expands explicit or declared symmetry and records the parent label, operations, disorder group and source SHA-256. Use `x_hkl` and `z_uvw` together to define orthogonal Cartesian axes for site tensors. `select_reflections` returns signed indices, geometric coverage and scalar absence diagnostics.
 
 See the [optical archive and site inputs](docs/optical_inputs.rst), [analytic validation](docs/validation.rst) and [API reference](docs/api.rst).
+
+For a periodic azimuth density, call `PreparedAzimuth.average` with the
+density bandwidth or minimum feature width. The positional quadrature is
+checked independently of sampled optics. `PreparedAzimuth.run` retains the
+finite population contract. `layered_pixel_integral` integrates over the
+physical grazing-exit footprint. Lesson 10 covers convergence diagnostics,
+a shared lattice moment cache and tensor edits. [Layered workflow](docs/layered.rst)

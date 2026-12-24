@@ -4,10 +4,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .azimuth_convergence import _average
 from .conventions import frozen, real_array
 from .domains import FiniteDomain
 from .harmonics import _grid, _normalize_weights, _synthesize, path_pair_intensity
-from .layered_scattering import LayeredScattering, ScatteringRegion, _attenuated_repeat
+from .layered_scattering import LayeredScattering, ScatteringRegion, _array_identity, _attenuated_repeat
+from .lattice_moments import LatticeMomentCache, _contract_short_grid, _short_grid_size, _short_moments
 from .optics import atomic_f0
 from .polarization import analyzer_reference, coherency_matrices, outgoing_analyzers, polarization_vectors
 
@@ -70,7 +72,8 @@ class PreparedAzimuth:
     """
 
     def __init__(self, plan, region, *, optical_u=None, optical_v=None, optical_spins=49,
-                 stencil=8, coordinates="direction", elastic_terms=None, elastic_reference_Ainv=None):
+                 stencil=8, coordinates="direction", elastic_terms=None, elastic_reference_Ainv=None,
+                 lattice_cache=None):
         if not isinstance(plan, LayeredScattering) or not isinstance(region, ScatteringRegion):
             raise TypeError("a layered plan and one coherent region are required")
         if (type(optical_spins) is not int or optical_spins < 3 or optical_spins % 2 != 1
@@ -80,13 +83,16 @@ class PreparedAzimuth:
             raise ValueError("coordinates must be direction or normal")
         if (optical_u is None) != (optical_v is None):
             raise ValueError("supply both optical direction axes or neither")
+        if lattice_cache is not None and not isinstance(lattice_cache, LatticeMomentCache):
+            raise TypeError("lattice_cache must be a LatticeMomentCache")
+        self.lattice_cache = lattice_cache
         self.plan, self.region = plan, region
         self.backend = plan.backend
         self._names = tuple(layer.name for layer in plan.stack.layers)
         if region.layer not in self._names:
             raise ValueError(f"unknown optical layer {region.layer!r}")
         self._index = self._names.index(region.layer)
-        self._local = region._positions - region.origin_A
+        self._local = region._offsets
         self._contrast = region._contrast
         self._spins, self._stencil, self._coordinates = optical_spins, stencil, coordinates
         self._u = None if optical_u is None else _nodes(optical_u, "optical_u")
@@ -115,6 +121,28 @@ class PreparedAzimuth:
     def release(self):
         """Drop the resident optical table, retaining the input configuration."""
         self._table = self._normal = None
+
+    def with_response(self, contrast):
+        """Prepare new local electron contrasts with the same stack and geometry.
+
+        contrast uses the region's original local site order and coordinate
+        system. The caller must conserve the propagation background or
+        prepare a new stack. The returned instance has its own optical table
+        and shares the explicitly supplied lattice cache.
+        """
+        region = ScatteringRegion(
+            self.region.layer, self.region._offsets @ self.region.rotation, contrast,
+            origin_A=self.region.origin_A, rotation=self.region.rotation, occupancy=self.region._occupancy,
+        )
+        # Preserve the original rounded placement and local coordinates.
+        object.__setattr__(region, "_offsets", self.region._offsets)
+        object.__setattr__(region, "_positions", self.region._positions)
+        object.__setattr__(region, "domain", self.region.domain)
+        return self.plan.prepare_azimuth(
+            region, optical_u=self._u, optical_v=self._v, optical_spins=self._spins,
+            stencil=self._stencil, coordinates=self._coordinates, elastic_terms=dict(self._terms),
+            elastic_reference_Ainv=self._reference, lattice_cache=self.lattice_cache,
+        )
 
     def _plan(self, rays, *, recipe="compact"):
         p = self.plan
@@ -307,8 +335,13 @@ class PreparedAzimuth:
             density = p.incoming_basis @ coherency_matrices(p.k_in,coherency) @ p.incoming_basis.T
             values, vectors = np.linalg.eigh(density)
             incoming = vectors.swapaxes(-1,-2)*np.sqrt(np.maximum(0,values))[...,None]
-        basis, _ = outgoing_analyzers(p.k_in,p.k_out,analyzer_reference(analyzer),default="surface")
-        return self.backend.xp.asarray(incoming), self.backend.xp.asarray(basis@p.outgoing_basis.swapaxes(-1,-2))
+        selection = analyzer_reference(analyzer)
+        if selection is None or (isinstance(selection, str) and selection == "surface"):
+            projection = np.broadcast_to(np.eye(2), (len(p.valid), 2, 2))
+        else:
+            basis, _ = outgoing_analyzers(p.k_in, p.k_out, selection, default="surface")
+            projection = basis @ p.outgoing_basis.swapaxes(-1, -2)
+        return self.backend.xp.asarray(incoming), self.backend.xp.asarray(projection)
 
     def _dense(self, paths, w, inc, rev):
         xp = self.backend.xp
@@ -347,12 +380,62 @@ class PreparedAzimuth:
                 path_tiles.append(xp.concatenate(pieces,axis=1))
         return xp.concatenate(powers), xp.concatenate(path_tiles) if return_paths else None, 0., "direct"
 
+    def _cached_power(self, p, angles, w, domain, optics, inc, rev):
+        xp = self.backend.xp
+        order = optics.shape[1]
+        n = len(p.valid)
+        input_host = self.backend.to_host(inc)
+        output_host = self.backend.to_host(rev)
+        reduce = (inc.shape[1] == 1 and np.all(np.count_nonzero(input_host[:, 0, :], axis=1) == 1)
+                  and np.array_equal(output_host, np.broadcast_to(np.eye(2), output_host.shape)))
+        if reduce:
+            b = np.repeat(np.arange(2), len(inc))
+            a = np.tile(np.argmax(abs(input_host[:, 0, :]), axis=1), 2)
+            optical = optics[:, :, b, a, :, :].reshape(n, order, -1, 4)
+            optical *= inc[xp.asarray(np.tile(np.arange(len(inc)), 2)), 0, xp.asarray(a)][None, None, :, None]
+            paths, streams = 4, len(b)
+        else:
+            optical = xp.einsum("rcb,rmbauv,eka->rmcekbauv", rev, optics, inc, optimize=True)
+            optical = optical.reshape(n, order, -1, 16)
+            paths, streams = 16, 1
+        key = (
+            self.backend.name, self.backend.device, "complex128", order, self._index,
+            p.energy_eV, _array_identity(p.k_in), _array_identity(p.k_out), _array_identity(p.valid),
+            tuple((layer.name, layer.thickness_nm, _array_identity(layer.permittivity(p.energy_eV)))
+                  for layer in p.stack.layers),
+            _array_identity(self.region.origin_A), _array_identity(self.region.rotation),
+            _array_identity(self.region._offsets), None if domain is None else (
+                _array_identity(domain.origin_A), _array_identity(domain.repeats),
+                _array_identity(domain.repeat_vectors_A)),
+            _array_identity(angles), _array_identity(self.backend.to_host(w)),
+            _array_identity(input_host), _array_identity(output_host), paths,
+        )
+        size = 16 * n * _short_grid_size(order) * streams * paths**2
+        resident = 0 if self._table is None else self._table.nbytes
+        work = self._workspace() - resident - optics.nbytes - optical.nbytes
+        if size + 16 * n * len(angles) * 16 + 3 * optical.nbytes > work:
+            raise MemoryError("cached contraction exceeds the workspace")
+
+        def build():
+            lattice = xp.broadcast_to(self._lattice(p, angles, domain), (n, len(angles), 2, 2, 2, 2))
+            if reduce:
+                lattice = lattice[:, :, b, a, :, :].reshape(n, len(angles), streams, paths)
+            else:
+                lattice = lattice.reshape(n, len(angles), streams, paths)
+            moments = _short_moments(xp, lattice, angles, w, order, work)
+            self.backend.synchronize()
+            return moments
+
+        h = self.lattice_cache._get(key, size, build)
+        result = _contract_short_grid(xp, optical, h)
+        output = result.power.reshape(n, 2, len(inc), inc.shape[1])
+        return output.sum(axis=-1), result.imaginary_peak
+
     def _evaluate(self, p, angles, w, domain, channels, recipe, return_paths=False):
         xp = self.backend.xp
         inc, rev = channels
         if recipe == "direct" or not self._check_depths(p,domain):
             return self._exact(p,angles,w,domain,channels,return_paths)
-        lattice = self._lattice(p,angles,domain)
         sampled = self._interpolate(p)
         n = self._spins
         modes = np.arange(-(n//2),n//2+1)
@@ -362,6 +445,16 @@ class PreparedAzimuth:
         target = _grid(n+4)
         local = _synthesize(xp,coeff,modes,target).reshape(len(p.valid),len(target),*sampled.shape[2:])
         optics = self._optics(p,local,target)
+        if recipe == "harmonic_cached" and self.lattice_cache is not None:
+            try:
+                power, imaginary = self._cached_power(p, angles, w, domain, optics, inc, rev)
+            except MemoryError:
+                pass
+            else:
+                return power, None, imaginary, recipe
+        if recipe == "harmonic_cached":
+            recipe = "harmonic"
+        lattice = self._lattice(p, angles, domain)
         if recipe == "sparse":
             coeff = xp.fft.fftshift(xp.fft.fft(optics.reshape(len(p.valid),len(target),16,1),axis=1),axes=1)/len(target)
             signed = np.arange(-(len(target)//2),len(target)//2+1)
@@ -376,9 +469,33 @@ class PreparedAzimuth:
                                      device=self.backend.device,workspace_bytes=p.trial_workspace_bytes)
         return result.power.reshape(len(p.valid),*streams).sum(axis=-1), None, result.imaginary_peak, recipe
 
+    def average(self, texture=None, *, density_bandwidth=None, minimum_width_rad=None, start_rad=0.,
+                positional_tolerance=1e-6, optical_tolerance=1e-6, initial_nodes=None, max_nodes=4097,
+                recipe="direct", domain=None, fields=None, coherency=None, analyzer_basis=None):
+        """Average a continuous density of independent rotations about laboratory +Z.
+
+        None or a positive scalar specifies a uniform 2D powder. A deterministic
+        callable receives laboratory azimuths in [0, 2π), in radians, and
+        returns finite nonnegative density values. Its mass is normalized on
+        every grid. Declare its maximum Fourier order with density_bandwidth
+        or the narrowest feature with minimum_width_rad. The incident field
+        and the analyzer stay fixed in the laboratory.
+
+        Staggered grids compare exact optical powers at every live ray before
+        checking any sampled optics. Tolerances are empirical peak-relative
+        errors per analyzer and incident state. max_nodes caps each grid.
+        AzimuthConvergenceError carries the history if the cap is insufficient.
+        Power uses (ray, analyzer, incident state), in electron². Pixels are
+        evaluated at the rays of this plan, with no area quadrature.
+        """
+        return _average(self, texture, density_bandwidth=density_bandwidth, minimum_width_rad=minimum_width_rad,
+                        start_rad=start_rad, positional_tolerance=positional_tolerance,
+                        optical_tolerance=optical_tolerance, initial_nodes=initial_nodes, max_nodes=max_nodes,
+                        recipe=recipe, domain=domain, fields=fields, coherency=coherency, analyzer_basis=analyzer_basis)
+
     def run(self, azimuth_rad, *, weights=None, domain=None, fields=None, coherency=None, analyzer_basis=None,
             recipe="direct", tolerance=None, check_rays=None, return_paths=False):
-        """Integrate independent azimuth states with explicit angular nodes and weights.
+        """Average a finite population at the supplied angular nodes and weights.
 
         Domains retain coherent path phases. Weights can be common or one row
         per detector ray. Power axes are (ray, analyzer, incident state).
@@ -390,17 +507,25 @@ class PreparedAzimuth:
         over-budget check, or unavailable table falls back to exact evaluation.
         ``harmonic`` reduces sampled power only. Requesting complex paths selects
         exact reconstruction with trailing axes (azimuth,b,a,u,v).
+        harmonic_cached uses an explicitly supplied LatticeMomentCache and
+        checks the interpolant against direct power like other sampled modes.
         """
+        return self._run(azimuth_rad, weights=weights, domain=domain, fields=fields, coherency=coherency,
+                         analyzer_basis=analyzer_basis, recipe=recipe, tolerance=tolerance, check_rays=check_rays,
+                         return_paths=return_paths)
+
+    def _run(self, azimuth_rad, *, weights=None, domain=None, fields=None, coherency=None, analyzer_basis=None,
+             recipe="direct", tolerance=None, check_rays=None, return_paths=False, audit_reference=None):
         angles = real_array(azimuth_rad,"azimuth_rad")
         if angles.ndim != 1 or not len(angles):
             raise ValueError("azimuth_rad must be a nonempty vector")
-        if recipe not in ("direct","sparse","harmonic","auto"):
+        if recipe not in ("direct","sparse","harmonic","harmonic_cached","auto"):
             raise ValueError("unknown azimuth recipe")
         if domain is None:
             domain = self.region.domain
         elif not isinstance(domain,FiniteDomain):
             raise TypeError("domain must be a FiniteDomain")
-        if recipe in ("sparse","harmonic"):
+        if recipe in ("sparse","harmonic","harmonic_cached"):
             tolerance = float(real_array(tolerance,"tolerance"))
             if tolerance < 0:
                 raise ValueError("tolerance must be nonnegative")
@@ -409,9 +534,9 @@ class PreparedAzimuth:
             if (raw_checks.ndim != 1 or not raw_checks.size or raw_checks.dtype.kind not in "iu"
                     or np.any(raw_checks < 0) or np.any(raw_checks >= len(self.plan.valid))):
                 raise ValueError("check_rays must identify detector ray indices")
-        use = recipe if recipe in ("sparse","harmonic") and not return_paths else "direct"
+        use = recipe if recipe in ("sparse","harmonic","harmonic_cached") and not return_paths else "direct"
         reasons = {}
-        if return_paths and recipe in ("sparse","harmonic"):
+        if return_paths and recipe in ("sparse","harmonic","harmonic_cached"):
             reasons["complex output"] = 0
         xp = self.backend.xp
         valid = np.flatnonzero(self.plan.valid)
@@ -429,6 +554,12 @@ class PreparedAzimuth:
             resource = (MemoryError, ArithmeticError)
             if self.backend.name == "cupy":
                 resource += (xp.cuda.memory.OutOfMemoryError,)
+            if audit_reference is not None and len(valid):
+                audit_host = np.asarray(audit_reference)
+                audit_peak = xp.asarray(abs(audit_host[valid]).max(axis=0))
+            if use != "direct" and len(valid) and self._u is None:
+                use = "direct"
+                reasons["no optical directions"] = len(valid)
             if use != "direct" and len(valid):
                 try:
                     self._build()
@@ -461,7 +592,14 @@ class PreparedAzimuth:
                         test = (np.unique(np.r_[np.linspace(0,len(ids)-1,min(9,len(ids)),dtype=int),
                                                 np.argmin(uv,axis=0),np.argmax(uv,axis=0)])
                                 if check_rays is None else np.flatnonzero(np.isin(ids,raw_checks)))
-                        if len(test):
+                        if audit_reference is not None:
+                            delta = abs(values - xp.asarray(audit_host[ids]))
+                            scale = xp.where(audit_peak > 0, audit_peak, 1.)
+                            errors = xp.where((audit_peak == 0) & (delta != 0), xp.inf, delta / scale)
+                            error = float(xp.max(errors))
+                            observed = max(observed, error)
+                            checks += len(ids)
+                        elif len(test):
                             target = self._plan(p.k_out[test])
                             oracle = self._evaluate(target,angles,w[ids[test]],domain,(inc,rev[ids[test]]),"direct")[0]
                             peak = xp.maximum(xp.max(abs(oracle),axis=0),np.finfo(float).tiny)
@@ -484,9 +622,11 @@ class PreparedAzimuth:
         self._uses += 1
         return AzimuthResult(power,paths,{
             "requested_recipe":recipe,"executed_rays":counts,"fallbacks":reasons,
-            "angular_nodes":len(angles),"optical_nodes":None if self._u is None else
+            "angular_mode":"population","angular_nodes":len(angles),"optical_nodes":None if self._u is None else
             (len(self._u),len(self._v),self._spins),"coordinates":self._coordinates,
-            "checked_rays":checks,"peak_channel_error":observed if checks else None,
+            "checked_rays":checks,"peak_channel_error":observed if checks and np.isfinite(observed) else None,
+            "optical_estimator_nonfinite":not np.isfinite(observed),
+            "lattice_cache":None if self.lattice_cache is None else self.lattice_cache.info(),
             "imaginary_peak":imag,"table_bytes":0 if self._table is None else self._table.nbytes,
             "table_builds":self._builds,"uses":self._uses,"cold":cold,
             "backend":self.backend.name,"device":self.backend.device,

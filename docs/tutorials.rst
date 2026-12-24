@@ -22,3 +22,7 @@ From the source checkout, ``scripts/run_tutorials.py`` runs the installed notebo
 .. autofunction:: NRSS_XRD.tutorials.list
 
 .. autofunction:: NRSS_XRD.tutorials.copy
+
+Lesson 10 compares a supplied population with an independently refined
+continuous azimuth average. It includes a capped example, a shared lattice
+moment cache and a balanced sulfur tensor edit.

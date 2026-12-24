@@ -1,0 +1,129 @@
+"""Discrete populations, independently refined averages and persistent paths."""
+
+import numpy as np
+import pytest
+
+from NRSS_XRD import (AzimuthConvergenceError, Beam, Crystal, FiniteDomain, Layer, LayerStack, LayeredScattering,
+                      LatticeMomentCache, ScatteringRegion, path_pair_intensity)
+from NRSS_XRD.backends import resolve_backend
+from NRSS_XRD.harmonics import _normalize_weights
+from NRSS_XRD.lattice_moments import _contract_short_grid, _short_moments
+from test_layers import index_layer
+
+
+def setup(backend):
+    stack = LayerStack(Layer("air"), [index_layer("film", 4e-5+1e-6j, thickness_nm=100)],
+                       index_layer("back", 9e-5+4e-6j))
+    beam = Beam.grazing(1.6, "s")
+    u, v = np.array([.16, -.14, .01, 0.]), np.array([.011, .011, -.001, .011])
+    rays = np.column_stack((np.sqrt(1-u*u-v*v), u, v))
+    plan = LayeredScattering(stack, 2477.6, beam.k_in, rays, backend=backend)
+    crystal = Crystal([[0.,0.,0.], [1.6,.8,2.]])
+    f = np.array([np.diag([2+.1j,1,.7]), [[.9,.03j,.3],[.03j,1.3,.5],[.3,.5,2.]]])
+    domain = FiniteDomain((48,1,1), np.diag([17.,8.,12.]), origin_A=[-399.,0,0])
+    g = ScatteringRegion.from_crystal("film", crystal, f, origin_A=[2.,-3.,-540.], domain=domain)
+    return plan, g, f
+
+
+def check_controller(backend):
+    p, g, _ = setup(backend)
+    z = p.prepare_azimuth(g)
+    fields = p.incoming_basis[[0]]
+    def texture(angles):
+        return 1 + .55 * np.cos(angles - .3) + .2 * np.sin(2 * angles)
+    with pytest.raises(AzimuthConvergenceError) as fail:
+        z.average(texture, fields=fields, density_bandwidth=2, initial_nodes=257, max_nodes=257)
+    assert not fail.value.diagnostics["resolved"]
+    assert fail.value.diagnostics["history"][0]["nodes"] == 257
+    with pytest.raises(AzimuthConvergenceError, match="metadata"):
+        z.average(texture, fields=fields)
+    with pytest.raises(AzimuthConvergenceError, match="unresolved"):
+        z.average(lambda a: np.exp(2e6 * (np.cos(a-.37)-1)), fields=fields,
+                  minimum_width_rad=.001, max_nodes=27)
+    with pytest.raises(ValueError):
+        z.average(lambda a: -1, density_bandwidth=0, fields=fields)
+    with pytest.raises(AzimuthConvergenceError):
+        z.average(lambda a: 0, density_bandwidth=0, fields=fields, max_nodes=45)
+    with pytest.raises(ValueError, match="positive"):
+        z.run([0., .2], weights=[0.,0.], fields=fields)
+    nodes = np.array([.83, .7, .7, .21])
+    weights = np.array([1.,2.,0.,2.])
+    finite = z.run(nodes, weights=weights*8e307, fields=fields)
+    expected = z.run(nodes[:], weights=weights, fields=fields)
+    assert finite.diagnostics["angular_mode"] == "population"
+    np.testing.assert_allclose(p.backend.to_host(finite.power),p.backend.to_host(expected.power), rtol=2e-14)
+    a = z.average(texture, density_bandwidth=2, fields=fields,
+                  initial_nodes=65, max_nodes=1103, start_rad=.123)
+    t = 2*np.pi*(np.arange(1429)+.481)/1429
+    b = z.run(t, weights=texture(t), fields=fields)
+    assert a.diagnostics["resolved"] and len(a.diagnostics["history"]) >= 4
+    assert a.diagnostics["live_mask"] == [True, True, False, True]
+    np.testing.assert_allclose(p.backend.to_host(a.power), p.backend.to_host(b.power), rtol=2e-9, atol=2e-10)
+    missing = z.average(fields=fields, recipe="sparse")
+    assert missing.diagnostics["returned_rays"] == {"direct":3}
+    assert "optical_fallback" in missing.diagnostics
+
+
+def check_cache(backend):
+    p, g, response = setup(backend)
+    b = p.backend
+    rng = np.random.default_rng(172093)
+    with b.context():
+        cp = b.xp
+        for n in (17, 22, 123):
+            order = 11
+            angles = 2*np.pi*(np.arange(n)+.381)/n
+            if n == 22:
+                angles += rng.uniform(-.1,.1,n)
+            start = .294
+            values = rng.normal(size=(2,order,3,4)) + 1j*rng.normal(size=(2,order,3,4))
+            lattice = rng.normal(size=(2,n,3,4)) + 1j*rng.normal(size=(2,n,3,4))
+            weights = rng.uniform(size=(2,n))
+            h = _short_moments(cp, cp.asarray(lattice), angles-start, _normalize_weights(cp, weights, 2, n),
+                               order, 32*2**20)
+            short = _contract_short_grid(cp,cp.asarray(values),h)
+            explicit = path_pair_intensity(values,lattice,angles,weights=weights,optical_start_rad=start,
+                                           method="explicit",backend=backend)
+            np.testing.assert_allclose(b.to_host(short.power), b.to_host(explicit.power), rtol=2e-13)
+    angles = 2*np.pi*(np.arange(191)+.31)/191
+    opts = dict(optical_u=np.linspace(-.16,.17,13),optical_v=[.011],optical_spins=27,stencil=11)
+    with LatticeMomentCache(5*2**20) as cache:
+        prepared = p.prepare_azimuth(g, lattice_cache=cache, **opts)
+        kwargs = dict(recipe="harmonic_cached",tolerance=2e-6)
+        for k in (0,1):
+            field = dict(fields=p.incoming_basis[[k]])
+            result = prepared.run(angles, **kwargs, **field)
+            assert result.diagnostics["executed_rays"] == {"harmonic_cached":3}
+            edited = prepared.with_response(response + .1*np.eye(3))
+            edited.run(angles, **kwargs, **field)
+            assert cache.info()["hits"] == k+1 and cache.info()["builds"] == k+1
+        ell = .6*p.incoming_basis[0]+.8j*p.incoming_basis[1]
+        density = .73*np.outer(p.incoming_basis[0],p.incoming_basis[0]) + .27*np.outer(ell,ell.conj())
+        mixed = dict(coherency=density,analyzer_basis=[0,1,.3])
+        result = prepared.run(angles, **kwargs, **mixed)
+        reference = prepared.run(angles, recipe="sparse", tolerance=2e-6, **mixed)
+        assert result.diagnostics["executed_rays"] == {"harmonic_cached":3}
+        np.testing.assert_allclose(b.to_host(result.power), b.to_host(reference.power), rtol=1e-9, atol=1e-10)
+        prepared.run(angles, weights=1+np.cos(angles), **kwargs, **mixed)
+        prepared.run(angles, domain=FiniteDomain((1,1,1),np.eye(3)), **kwargs, **mixed)
+        assert cache.info()["builds"] == 5 and cache.info()["resident_bytes"] > 0
+        assert cache.info()["resident_bytes"] <= cache.info()["max_bytes"]
+    assert cache.info()["resident_bytes"] == 0 and cache.info()["entries"] == 0
+    tiny = p.prepare_azimuth(g, lattice_cache=LatticeMomentCache(1), **opts)
+    fallback = tiny.run(angles, fields=p.incoming_basis[[0]], **kwargs)
+    assert fallback.diagnostics["executed_rays"] == {"harmonic":3}
+
+
+def test_continuous_average():
+    check_controller("numpy")
+
+
+def test_lattice_moment_cache():
+    check_cache("numpy")
+
+
+@pytest.mark.gpu
+def test_continuous_and_cached_cuda():
+    assert resolve_backend("cupy").device is not None
+    check_controller("cupy")
+    check_cache("cupy")
