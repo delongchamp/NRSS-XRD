@@ -24,10 +24,12 @@ from .energy import EnergySchedule
 from .ensemble import Ensemble, coherent_sum
 from .frames import ChemicalFrame, bond_frame, dft_axes, euler_zyz, plane_frame, topology_frame
 from .azimuth import AzimuthResult, PreparedAzimuth
-from .azimuth_convergence import AzimuthConvergenceError
+from .azimuth_convergence import AzimuthConvergenceError, PreparedAzimuthQuadrature
 from .harmonics import PathPower, path_pair_intensity
+from .illumination import IlluminationSchedule
 from .lattice_moments import LatticeMomentCache
 from .layered_scattering import LayeredScattering, ScatteringRegion, layered_panel
+from .layered_scan import PreparedLayeredScan, prepare_layered_scan
 from .layers import Layer, LayerModes, LayerStack
 from .pixel_integral import layered_pixel_integral
 from .molecular import MolecularFrame, read_molecular_frames
@@ -51,11 +53,14 @@ __all__ = [
     "DetectorPanel", "FiniteDomain", "PeakProfile", "reciprocal_detector", "powder_debye",
     "reduce_panel", "reduce_peak_profile", "straight_path_absorption",
     "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel", "layered_pixel_integral",
-    "AzimuthConvergenceError", "AzimuthResult", "PreparedAzimuth", "LatticeMomentCache", "PathPower", "path_pair_intensity",
+    "PreparedLayeredScan", "prepare_layered_scan",
+    "AzimuthConvergenceError", "AzimuthResult", "PreparedAzimuth", "PreparedAzimuthQuadrature",
+    "LatticeMomentCache", "PathPower", "path_pair_intensity",
     "Ensemble", "coherent_sum",
     "GaussianCoherence", "binary_occupation_intensity", "partially_coherent_intensity",
     "MolecularFrame", "read_molecular_frames",
     "disjoint_mixtures", "forward_sweep", "sensitivity_rank", "weighted_residuals",
     "joint_tilt_directions",
-    "EnergySchedule", "ReflectionTable", "atomic_f0", "select_reflections", "copy_archive", "write_archive", "write_legacy_view",
+    "EnergySchedule", "IlluminationSchedule", "ReflectionTable", "atomic_f0", "select_reflections",
+    "copy_archive", "write_archive", "write_legacy_view",
 ]

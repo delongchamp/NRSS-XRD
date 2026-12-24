@@ -193,6 +193,30 @@ def test_continuous_refined_cache(monkeypatch):
     check_refined_cache("numpy", monkeypatch)
 
 
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_reuse_resolved_angular_quadrature(backend):
+    p, g, _ = setup(backend)
+    field = p.incoming_basis[[1]].copy()
+    offset = [.21]
+    texture = lambda angle: 1 + .7*np.cos(angle-offset[0])
+    prepared = p.prepare_azimuth(g)
+    snapshot = prepared.prepare_quadrature(texture, density_bandwidth=1, fields=field)
+    audited = prepared.average(texture, density_bandwidth=1, fields=field)
+    assert snapshot.weights.sum() == pytest.approx(1.)
+    assert snapshot.challenge_weights.sum() == pytest.approx(1.)
+    assert len(snapshot.challenge_weights) > len(snapshot.weights)
+    assert not snapshot.weights.flags.writeable
+    offset[0] += 1.7
+    field[:] = np.nan
+    replayed = snapshot.run()
+    assert replayed.diagnostics["positional_evaluations"] == 1
+    assert replayed.diagnostics["quadrature_reused"]
+    np.testing.assert_array_equal(p.backend.to_host(replayed.power), p.backend.to_host(audited.power))
+    p.energy_eV += 1.
+    with pytest.raises(ValueError, match="plan changed"):
+        snapshot.run()
+
+
 @pytest.mark.gpu
 def test_continuous_and_cached_cuda(monkeypatch):
     assert resolve_backend("cupy").device is not None

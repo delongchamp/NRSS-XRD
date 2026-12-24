@@ -1,8 +1,11 @@
 """Independent positional and optical checks for a periodic azimuth average."""
 
+from dataclasses import dataclass
+import json
+
 import numpy as np
 
-from .conventions import real_array
+from .conventions import frozen, real_array
 from .domains import FiniteDomain
 
 _TAU = 2 * np.pi
@@ -19,6 +22,56 @@ class AzimuthConvergenceError(RuntimeError):
     def __init__(self, reason, diagnostics):
         super().__init__(reason)
         self.diagnostics = {**diagnostics, "resolved": False, "reason": reason}
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class PreparedAzimuthQuadrature:
+    """A resolved discrete quadrature snapshot for one unchanged direct plan.
+
+    Both accepted and shifted grids have immutable stored weights. Replays
+    retain the sampled density snapshot and use the original beam, response,
+    analyzer and domain. To change inputs, prepare and verify a fresh snapshot.
+    """
+
+    azimuth_rad: np.ndarray
+    weights: np.ndarray
+    challenge_azimuth_rad: np.ndarray
+    challenge_weights: np.ndarray
+    _plan: object
+    _identity: tuple
+    _inputs: tuple
+    _diagnostics_json: str
+
+    @property
+    def diagnostics(self):
+        """Return a fresh copy of the preparation's independent audit history."""
+        return json.loads(self._diagnostics_json)
+
+    def run(self):
+        """Evaluate the accepted quadrature on the original native backend."""
+        from .azimuth import AzimuthResult
+
+        if not _same_quadrature_owner(self._plan, self._identity):
+            raise ValueError("the direct azimuth plan changed; prepare and verify a fresh quadrature")
+        domain, fields, coherency, analyzer = self._inputs
+        result = self._plan.run(self.azimuth_rad, weights=self.weights, domain=domain, fields=fields,
+                                coherency=coherency, analyzer_basis=analyzer)
+        diagnostics = {**self.diagnostics, **result.diagnostics, "angular_mode": "continuous",
+                       "quadrature_reused": True, "positional_evaluations": 1,
+                       "returned_rays": result.diagnostics["executed_rays"]}
+        return AzimuthResult(result.power, None, diagnostics)
+
+
+def _quadrature_identity(prepared):
+    p = prepared.plan
+    return (p, prepared.region, prepared.backend, p.stack, p.energy_eV, p.k_in, p.k_out,
+            p.valid, p.q_lab_Ainv, p.trial_workspace_bytes, prepared._local,
+            prepared._contrast, prepared._terms, prepared._reference)
+
+
+def _same_quadrature_owner(prepared, identity):
+    current = _quadrature_identity(prepared)
+    return all(a is b or (type(a) in (int, float) and a == b) for a, b in zip(current, identity, strict=True))
 
 
 def _scalar(value, name):
@@ -161,7 +214,8 @@ def _optical_checks(prepared, angles, weights, common, recipe, reference, challe
 
 
 def _average(prepared, texture, *, density_bandwidth, minimum_width_rad, start_rad, positional_tolerance,
-             optical_tolerance, initial_nodes, max_nodes, recipe, domain, fields, coherency, analyzer_basis):
+             optical_tolerance, initial_nodes, max_nodes, recipe, domain, fields, coherency, analyzer_basis,
+             capture=False):
     from .azimuth import AzimuthResult
 
     ptol = _scalar(positional_tolerance, "positional_tolerance")
@@ -231,6 +285,18 @@ def _average(prepared, texture, *, density_bandwidth, minimum_width_rad, start_r
                 if consecutive >= 3:
                     diag.update(positional_error=row["power_change"], accepted_nodes=len(old_grid),
                                 challenge_nodes=count, challenge_offset=shift)
+                    if capture:
+                        from .polarization import analyzer_reference
+
+                        receipt = {**diag, "resolved": True, "accepted_log_mean_density": old_mass,
+                                   "accepted_density_moments": diag["history"][-2]["density_moments"]}
+                        return PreparedAzimuthQuadrature(
+                            frozen(old_grid), frozen(old_w), frozen(angles), frozen(weights),
+                            prepared, _quadrature_identity(prepared),
+                            (domain, None if fields is None else frozen(fields),
+                             None if coherency is None else frozen(coherency), analyzer_reference(analyzer_basis)),
+                            json.dumps(receipt, allow_nan=False),
+                        )
                     if recipe in ("sparse", "harmonic", "harmonic_cached"):
                         result = _optical_checks(prepared, old_grid, old_w, common, recipe, old_host, host,
                                                  valid, otol, min(ptol, otol), diag)

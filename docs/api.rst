@@ -18,6 +18,7 @@ API reference
    NRSS_XRD.Experiment
    NRSS_XRD.FiniteDomain
    NRSS_XRD.GaussianCoherence
+   NRSS_XRD.IlluminationSchedule
    NRSS_XRD.Layer
    NRSS_XRD.LayerModes
    NRSS_XRD.LayerStack
@@ -28,7 +29,9 @@ API reference
    NRSS_XRD.PathPower
    NRSS_XRD.PeakProfile
    NRSS_XRD.PreparedAzimuth
+   NRSS_XRD.PreparedAzimuthQuadrature
    NRSS_XRD.PreparedDiffraction
+   NRSS_XRD.PreparedLayeredScan
    NRSS_XRD.ReflectionTable
    NRSS_XRD.ScatteringRegion
    NRSS_XRD.SiteMap
@@ -55,6 +58,7 @@ API reference
    NRSS_XRD.path_pair_intensity
    NRSS_XRD.plane_frame
    NRSS_XRD.powder_debye
+   NRSS_XRD.prepare_layered_scan
    NRSS_XRD.read_netcdf
    NRSS_XRD.read_molecular_frames
    NRSS_XRD.read_run_config

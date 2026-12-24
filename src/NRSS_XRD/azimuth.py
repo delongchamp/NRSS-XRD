@@ -466,6 +466,22 @@ class PreparedAzimuth:
                                      device=self.backend.device,workspace_bytes=p.trial_workspace_bytes)
         return result.power.reshape(len(p.valid),*streams).sum(axis=-1), None, result.imaginary_peak, recipe
 
+    def prepare_quadrature(self, texture=None, *, density_bandwidth=None, minimum_width_rad=None, start_rad=0.,
+                           positional_tolerance=1e-6, initial_nodes=None, max_nodes=4097,
+                           domain=None, fields=None, coherency=None, analyzer_basis=None):
+        """Verify and freeze a direct continuous angular integral for exact input reuse.
+
+        The snapshot retains the accepted weights, shifted audit and optical
+        input selection. It will replay the captured density values even if
+        an input callback later changes. Call this method again for a changed
+        response, domain, density or analyzer. Raises AzimuthConvergenceError
+        if the independent positional check cannot resolve within max_nodes.
+        """
+        return _average(self, texture, density_bandwidth=density_bandwidth, minimum_width_rad=minimum_width_rad,
+                        start_rad=start_rad, positional_tolerance=positional_tolerance, optical_tolerance=1e-6,
+                        initial_nodes=initial_nodes, max_nodes=max_nodes, recipe="direct", domain=domain,
+                        fields=fields, coherency=coherency, analyzer_basis=analyzer_basis, capture=True)
+
     def average(self, texture=None, *, density_bandwidth=None, minimum_width_rad=None, start_rad=0.,
                 positional_tolerance=1e-6, optical_tolerance=1e-6, initial_nodes=None, max_nodes=4097,
                 recipe="direct", domain=None, fields=None, coherency=None, analyzer_basis=None):
