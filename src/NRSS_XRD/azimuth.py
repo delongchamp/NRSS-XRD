@@ -63,7 +63,7 @@ class PreparedAzimuth:
 
     The optional ``elastic_terms`` mapping gives an element and one real weight
     per motif site. Its isotropic correction is the weight times
-    f0(|external q|) - f0(elastic_reference_Ainv), before site occupancy.
+    ``f0(|external q|) - f0(elastic_reference_Ainv)``, before site occupancy.
     Supply contrast at that reference, including any optical-mean subtraction.
     Creating a new instance after changing the stack, energy, motif, beam or
     optical nodes establishes a new table. Use release() to free this table.

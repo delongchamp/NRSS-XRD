@@ -62,7 +62,7 @@ report the mix of actually executed routes. Full-panel qualification
 requires timings at the full public panel boundary.
 
 Finite repeats and azimuth sampling
-----------------------------------
+-----------------------------------
 
 ``recipe="compact"`` evaluates exact coherent finite sums for each path,
 including the complex normal momentum of oblique translations. It keeps
