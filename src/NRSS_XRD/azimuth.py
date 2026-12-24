@@ -145,10 +145,7 @@ class PreparedAzimuth:
         )
 
     def _plan(self, rays, *, recipe="compact"):
-        p = self.plan
-        return LayeredScattering(p.stack, p.energy_eV, p.k_in, rays, backend=p.backend.name,
-                                  device=p.backend.device, recipe=recipe,
-                                  trial_workspace_bytes=p.trial_workspace_bytes)
+        return self.plan._with_rays(rays, recipe=recipe)
 
     def _slopes(self, p):
         xp = self.backend.xp

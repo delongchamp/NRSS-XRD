@@ -217,6 +217,31 @@ def test_layered_fixed_panel_population_masks_and_double_attenuation():
         reduce_panel(answer, attenuation=0.9)
 
 
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_layered_panel_reuses_incident_modes(backend, monkeypatch):
+    stack, beam, panel, members = panel_sample()
+    calls = []
+    solve = LayerStack.solve
+
+    def count(self, energy_eV, elevation_deg, polarization, **kwargs):
+        calls.append((float(energy_eV), np.ndim(elevation_deg), polarization))
+        return solve(self, energy_eV, elevation_deg, polarization, **kwargs)
+
+    monkeypatch.setattr(LayerStack, "solve", count)
+    result = layered_panel(stack, [2477.6], beam, panel, members, ray_block=3, backend=backend,
+                           recipe="compact")
+    incident = [item for item in calls if item[1] == 0]
+    assert incident == [(2477.6, 0, "s"), (2477.6, 0, "p")]
+    assert len(calls) == 2 + 2*((int(result.support.sum())+2)//3)
+    whole = layered_panel(stack, [2477.6], beam, panel, members, ray_block=100, backend=backend,
+                          recipe="compact")
+    np.testing.assert_allclose(result.I_analyzed, whole.I_analyzed, rtol=1e-12, atol=1e-13)
+    np.testing.assert_array_equal(result.reflectivity, whole.reflectivity)
+    changed = layered_panel(stack, [2478.2], beam, panel, members, backend=backend)
+    assert not np.array_equal(result.I_analyzed, changed.I_analyzed, equal_nan=True)
+    assert [item for item in calls if item[0] == 2478.2 and item[1] == 0] == [(2478.2, 0, "s"), (2478.2, 0, "p")]
+
+
 @pytest.mark.gpu
 def test_layer_native_cuda_vector_fields():
     import cupy as cp

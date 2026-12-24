@@ -230,6 +230,24 @@ class LayeredScattering:
 
     def __init__(self, stack, energy_eV, k_in, k_out, *, backend="numpy", device=None,
                  recipe="direct", trial_workspace_bytes=256 * 2**20, recipe_registry=None):
+        self._initialize(stack, energy_eV, k_in, k_out, backend, device, recipe,
+                         trial_workspace_bytes, recipe_registry, modes_in=None)
+
+    def _with_rays(self, k_out, *, recipe=None):
+        """Build an exit block tied to this plan's beam, stack, energy and device."""
+        child = LayeredScattering.__new__(LayeredScattering)
+        owner = self._modes_in[0]
+        stack, energy, beam = self._incident_identity
+        reuse = (stack is self.stack and energy == self.energy_eV and np.array_equal(beam, self.k_in)
+                 and owner.backend is self.backend)
+        child._initialize(self.stack, self.energy_eV, self.k_in, k_out, self.backend.name,
+                          self.backend.device, self.recipe if recipe is None else recipe,
+                          self.trial_workspace_bytes, self.recipe_registry if recipe is None else None,
+                          modes_in=self._modes_in if reuse else None)
+        return child
+
+    def _initialize(self, stack, energy_eV, k_in, k_out, backend, device, recipe,
+                    trial_workspace_bytes, recipe_registry, *, modes_in):
         _validate_recipe(recipe, trial_workspace_bytes)
         if recipe_registry is not None and recipe != "auto":
             raise ValueError("recipe_registry requires recipe='auto'")
@@ -238,16 +256,19 @@ class LayeredScattering:
         energy = real_array(energy_eV, "energy_eV")
         if energy.ndim != 0:
             raise ValueError("LayeredScattering requires one energy in eV")
-        k_in = unit_vector(k_in, "k_in")
+        # An internal exit block inherits the already normalized beam verbatim.
+        if modes_in is None:
+            k_in = unit_vector(k_in, "k_in")
         k_out = np.atleast_2d(real_array(k_out, "k_out"))
         if k_in[2] >= 0 or k_out.ndim != 2 or k_out.shape[1] != 3 or not len(k_out):
             raise ValueError("require downward k_in and one or more outgoing unit rays")
         if not np.allclose(np.linalg.norm(k_out, axis=-1), 1, atol=1e-12, rtol=0):
             raise ValueError("k_out must have unit Cartesian rows")
         valid = k_out[:, 2] > 0
-        angle_in = np.rad2deg(np.arcsin(np.clip(-k_in[2], -1, 1)))
         angle_out = np.rad2deg(np.arcsin(np.clip(np.where(valid, k_out[:, 2], 1.), 0, 1)))
-        modes_in = tuple(stack.solve(energy, angle_in, key, backend=backend, device=device) for key in "sp")
+        if modes_in is None:
+            angle_in = np.rad2deg(np.arcsin(np.clip(-k_in[2], -1, 1)))
+            modes_in = tuple(stack.solve(energy, angle_in, key, backend=backend, device=device) for key in "sp")
         modes_rev = tuple(stack.solve(energy, angle_out, key, backend=backend, device=device) for key in "sp")
         self.stack = stack
         self.recipe = recipe
@@ -267,6 +288,7 @@ class LayeredScattering:
         scale = 2 * np.pi * np.sqrt(stack.layers[0].permittivity(energy)[0].real) / wavelength_A(energy)
         self.q_lab_Ainv = frozen(scale * (k_out - k_in))
         self._modes_in = modes_in
+        self._incident_identity = self.stack, self.energy_eV, self.k_in
         self._modes_rev = modes_rev
         self._azi_in = np.rad2deg(surface_azimuth(k_in))
         self._azi_rev = np.rad2deg(surface_azimuth(k_out, reciprocal=True))
@@ -765,14 +787,17 @@ def layered_panel(
             if not len(allowed):
                 for j, label in enumerate("sp"):
                     specular[i, j] = stack.solve(energy_eV, angle_in, label, backend=backend, device=device).reflectivity
+            incident = None
             for start in range(0, len(allowed), ray_block):
                 subset = allowed[start:start+ray_block]
-                solver = LayeredScattering(
-                    stack, energy_eV, beam.k_in, rays[subset], backend=backend, device=device,
-                    recipe=recipe, trial_workspace_bytes=trial_workspace_bytes, recipe_registry=recipe_registry,
-                )
-                if start == 0:
+                if incident is None:
+                    solver = incident = LayeredScattering(
+                        stack, energy_eV, beam.k_in, rays[subset], backend=backend, device=device,
+                        recipe=recipe, trial_workspace_bytes=trial_workspace_bytes, recipe_registry=recipe_registry,
+                    )
                     specular[i] = xp.stack([mode.reflectivity for mode in solver._modes_in])
+                else:
+                    solver = incident._with_rays(rays[subset])
                 all_channels[i, xp.asarray(subset)] = solver.population(
                     items, weights=weights, fields=field, coherency=density, analyzer_basis=selection,
                 )
