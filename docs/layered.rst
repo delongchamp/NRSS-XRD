@@ -106,8 +106,3 @@ failure or a failed check uses exact evaluation and reports the reason.
 Complex path requests also use exact evaluation. The prepared operation's
 ``recipe="auto"`` selects exact evaluation. Use the explicit methods to
 measure table setup, edited solves and actual fallback costs.
-
-.. autoclass:: NRSS_XRD.PreparedAzimuth
-   :members: run, release
-
-.. autofunction:: NRSS_XRD.path_pair_intensity

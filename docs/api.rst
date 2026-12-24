@@ -4,6 +4,7 @@ API reference
 .. autosummary::
    :toctree: generated
 
+   NRSS_XRD.AzimuthResult
    NRSS_XRD.Beam
    NRSS_XRD.ChemicalFrame
    NRSS_XRD.Crystal
@@ -22,7 +23,9 @@ API reference
    NRSS_XRD.Material
    NRSS_XRD.MolecularFrame
    NRSS_XRD.OpticalConstants
+   NRSS_XRD.PathPower
    NRSS_XRD.PeakProfile
+   NRSS_XRD.PreparedAzimuth
    NRSS_XRD.PreparedDiffraction
    NRSS_XRD.ReflectionTable
    NRSS_XRD.ScatteringRegion
@@ -46,6 +49,7 @@ API reference
    NRSS_XRD.layered_panel
    NRSS_XRD.moment_from_Q
    NRSS_XRD.partially_coherent_intensity
+   NRSS_XRD.path_pair_intensity
    NRSS_XRD.plane_frame
    NRSS_XRD.powder_debye
    NRSS_XRD.read_netcdf
