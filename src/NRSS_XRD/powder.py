@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 from time import perf_counter
+from types import MappingProxyType
 
 import numpy as np
 
@@ -67,11 +68,12 @@ def prepare_powder(experiment, beam, energies, angles):
     """Construct vacuum Ewald rays and integrate on x = q²/(2k²), phi."""
     grid = experiment.powder_grid
     k = 2*np.pi / wavelength_A(energies)
-    fields = beam.fields(angles)
+    values = beam.fields(angles)
+    fields = None if values is None else frozen(values)
     if grid.rays is not None:
         outgoing, attrs = outgoing_analyzers(beam.k_in, grid.rays, experiment.analyzer_basis, default="scattering_plane")
         q = k[:, None, None] * (grid.rays - beam.k_in)
-        return PowderPreparation(frozen(q), grid.rays, frozen(outgoing), attrs, fields)
+        return PowderPreparation(frozen(q), grid.rays, frozen(outgoing), MappingProxyType(attrs), fields)
 
     e1, e2 = transverse_frame(beam.k_in, grid.zero)
     mu, wmu = np.polynomial.legendre.leggauss(grid.radial_order)
@@ -97,7 +99,7 @@ def prepare_powder(experiment, beam, energies, angles):
     q = k[:, None, None] * (rays - beam.k_in)
     weights = (omega[..., None, None] * wmu[:, None] * wphi / 4).reshape(*omega.shape, -1)
     outgoing, attrs = outgoing_analyzers(beam.k_in, rays, experiment.analyzer_basis, default="scattering_plane")
-    return PowderPreparation(frozen(q), frozen(rays), frozen(outgoing), attrs, fields,
+    return PowderPreparation(frozen(q), frozen(rays), frozen(outgoing), MappingProxyType(attrs), fields,
                              frozen(weights), frozen(omega), frozen(wanted), frozen(e1))
 
 
@@ -121,12 +123,13 @@ def run_powder(plan):
     ) > 0
     ray_live &= coverage > 0
     live = ray_live if explicit else (config.accepted_omega > 0) & (coverage > 0)
-    variables = {"valid": (dims, live, {})}
+    variables = {}
     coords = {"scan": np.arange(len(plan.energies)), "energy_eV": ("scan", plan.energies, {"units": "eV"}),
               "incident": np.arange(n_fields), "analyzer": ["s", "p"], "xyz": list("xyz"),
               "analyzer_transmission": ("analyzer", experiment.analyzer_weights),
               "texture_coverage": ((), coverage)}
     with backend.context():
+        variables["valid"] = (dims, xp.asarray(live), {})
         incoming = None if fields is None else xp.asarray(fields, dtype=complex_type)
         coherency = None if density is None else xp.asarray(density, dtype=complex_type)
         sample = xp.asarray(experiment.specimen_rotation, dtype=real)
@@ -146,7 +149,8 @@ def run_powder(plan):
         if explicit:
             coords["k_out_unit"] = (("ray", "xyz"), config.rays)
             coords["q_lab_xyz"] = (dims + ("xyz",), config.q_lab_Ainv, {"units": "A^-1"})
-            variables["analyzer_basis_xyz"] = (("ray", "analyzer", "xyz"), config.outgoing, config.analyzer_attrs)
+            variables["analyzer_basis_xyz"] = (("ray", "analyzer", "xyz"), xp.asarray(config.outgoing, dtype=real),
+                                                dict(config.analyzer_attrs))
             analyzed = xp.where(support, channels, xp.nan)
         else:
             omega = xp.asarray(config.accepted_omega, dtype=real)
@@ -156,9 +160,9 @@ def run_powder(plan):
             analyzed = integral / xp.where(omega > 0, omega, 1.)[..., None, None]
             total_integral = xp.einsum("...ab,a->...b", integral, xp.asarray(experiment.analyzer_weights, dtype=real))
             variables.update(
-                solid_angle_sr=(dims, config.accepted_omega, {"units": "sr"}),
-                requested_solid_angle_sr=(dims, config.requested_omega, {"units": "sr"}),
-                geometric_coverage=(dims, config.accepted_omega/config.requested_omega, {}),
+                solid_angle_sr=(dims, omega, {"units": "sr"}),
+                requested_solid_angle_sr=(dims, xp.asarray(config.requested_omega), {"units": "sr"}),
+                geometric_coverage=(dims, xp.asarray(config.accepted_omega/config.requested_omega), {}),
                 I_analyzed_integral=(dims + ("analyzer", "incident"), integral, {"units": "electron^2 sr"}),
                 I_integral=(dims + ("incident",), total_integral, {"units": "electron^2 sr"}),
             )
@@ -187,7 +191,7 @@ def run_powder(plan):
     metadata.update(powder_measure="differential ray" if explicit else "outgoing solid angle",
                     population_convention="absolute texture probability per coherent domain",
                     powder_orders=[grid.radial_order, grid.azimuth_order],
-                    analyzer_basis=config.analyzer_attrs, friedel="all finite-object phases")
+                    analyzer_basis=dict(config.analyzer_attrs), friedel="all finite-object phases")
     metadata["timings_s"]["solve"] = perf_counter() - started
     return DiffractionResult(variables, coords, json.dumps(metadata, sort_keys=True), backend)
 
