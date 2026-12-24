@@ -60,6 +60,7 @@ API reference
    NRSS_XRD.read_run_config
    NRSS_XRD.reciprocal_detector
    NRSS_XRD.reduce_panel
+   NRSS_XRD.reduce_peak_profile
    NRSS_XRD.select_energy
    NRSS_XRD.select_reflections
    NRSS_XRD.sensitivity_rank

@@ -33,6 +33,7 @@ from .pixel_integral import layered_pixel_integral
 from .molecular import MolecularFrame, read_molecular_frames
 from .optical_archive import copy_archive, write_archive, write_legacy_view
 from .optics import atomic_f0
+from .peak_reduction import reduce_peak_profile
 from .powder import powder_debye
 from .reduction import reduce_panel, straight_path_absorption
 from .reflections import ReflectionTable, select_reflections
@@ -48,7 +49,7 @@ __all__ = [
     "ChemicalFrame", "bond_frame", "dft_axes", "euler_zyz", "plane_frame", "topology_frame",
     "combine_tensors", "dipole_moment", "moment_from_Q", "uniaxial_Q",
     "DetectorPanel", "FiniteDomain", "PeakProfile", "reciprocal_detector", "powder_debye",
-    "reduce_panel", "straight_path_absorption",
+    "reduce_panel", "reduce_peak_profile", "straight_path_absorption",
     "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel", "layered_pixel_integral",
     "AzimuthConvergenceError", "AzimuthResult", "PreparedAzimuth", "LatticeMomentCache", "PathPower", "path_pair_intensity",
     "Ensemble", "coherent_sum",
