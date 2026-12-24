@@ -23,6 +23,7 @@ from .domains import FiniteDomain, PeakProfile
 from .energy import EnergySchedule
 from .ensemble import Ensemble, coherent_sum
 from .frames import ChemicalFrame, bond_frame, dft_axes, euler_zyz, plane_frame, topology_frame
+from .harmonics import PathPower, path_pair_intensity
 from .layered_scattering import LayeredScattering, ScatteringRegion, layered_panel
 from .layers import Layer, LayerModes, LayerStack
 from .molecular import MolecularFrame, read_molecular_frames
@@ -45,6 +46,7 @@ __all__ = [
     "DetectorPanel", "FiniteDomain", "PeakProfile", "reciprocal_detector", "powder_debye",
     "reduce_panel", "straight_path_absorption",
     "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel",
+    "PathPower", "path_pair_intensity",
     "Ensemble", "coherent_sum",
     "GaussianCoherence", "binary_occupation_intensity", "partially_coherent_intensity",
     "MolecularFrame", "read_molecular_frames",
