@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .conventions import frozen, real_array, reciprocal_vectors, rotation, unit_vector
+from .conventions import cell_matrix, frozen, real_array, reciprocal_vectors, rotation, unit_vector
 
 
 def _unit_rows(values, name):
@@ -22,8 +22,9 @@ def _vectors_to_axis(poles, datum):
     reference = unit_vector(datum, "roll datum")
     x = reference - (poles @ reference)[:, None] * poles
     lengths = np.linalg.norm(x, axis=1)
-    if np.any(lengths < 1e-12):
-        raise ValueError("roll datum is parallel to an inverse pole")
+    singular = np.flatnonzero(lengths < 1e-12)
+    if singular.size:
+        raise ValueError(f"roll datum is parallel to inverse pole rows {singular.tolist()}; rebase those rows")
     x /= lengths[:, None]
     return np.stack([x, np.cross(poles, x), poles], axis=1)
 
@@ -203,6 +204,99 @@ class Texture:
         poles = _unit_rows(crystal_directions, "crystal_directions")
         return np.einsum("nij,kj->nki", self.rotations, poles)
 
+    def inverse_pole_vectors(self, specimen_normal=(0, 0, 1)):
+        """Return the crystal-frame specimen normal for every pose, including masked rows."""
+        normal = unit_vector(specimen_normal, "specimen_normal")
+        return normal @ self.rotations
+
+    def grain_preview(self, *, limit=12):
+        """Export evenly spaced input rows with axes, absolute masses and validity."""
+        import xarray as xr
+
+        _node_count(limit)
+        rows = np.linspace(0, len(self.weights)-1, min(limit, len(self.weights)), dtype=int)
+        return xr.Dataset(
+            {
+                "crystal_to_specimen": (("pose", "specimen_xyz", "crystal_axis"), self.rotations[rows]),
+                "probability_mass": ("pose", self.weights[rows]),
+                "valid": ("pose", self.valid[rows]),
+            },
+            coords={"pose": rows, "specimen_xyz": list("xyz"), "crystal_axis": list("xyz")},
+            attrs={"input_weight_sum": self.input_weight_sum, "valid_texture_mass": self.coverage},
+        )
+
+    def pole_figure(self, cell_A, indices, chi_edges_rad, azimuth_edges_rad, *, kind="hkl",
+                    specimen_normal=(0, 0, 1), azimuth_zero=(1, 0, 0), fold=False):
+        """Bin signed reciprocal normals or direct axes on the specimen sphere.
+
+        Angles use radians and right-handed azimuth about the declared normal.
+        Set fold=True to invert negative-hemisphere vectors for display. The
+        random reference density is 1/(4π) per sr, or 1/(2π) when folded.
+        Probability uses all input poses as its denominator, including masked
+        poses and mass outside the chosen aperture.
+        """
+        import xarray as xr
+
+        lattice = cell_matrix(cell_A)
+        rows = np.atleast_2d(real_array(indices, "indices"))
+        if rows.ndim != 2 or rows.shape[1] != 3 or not len(rows):
+            raise ValueError("indices must have shape (pole, 3)")
+        if kind == "hkl" and np.all(rows == np.rint(rows)):
+            crystal_poles = reciprocal_vectors(lattice, rows)
+        elif kind == "uvw":
+            crystal_poles = rows @ lattice.T
+        else:
+            raise ValueError("kind must be hkl with integer indices, or uvw")
+        if not isinstance(fold, (bool, np.bool_)):
+            raise ValueError("fold must be boolean")
+        chi = real_array(chi_edges_rad, "chi_edges_rad")
+        phi = real_array(azimuth_edges_rad, "azimuth_edges_rad")
+        for edges in (chi, phi):
+            if edges.ndim != 1 or len(edges) < 2 or np.any(np.diff(edges) <= 0):
+                raise ValueError("angular edges must be one-dimensional and strictly increasing")
+        limit = np.pi/2 if fold else np.pi
+        if chi[0] < 0 or chi[-1] > limit or phi[-1] - phi[0] > 2*np.pi:
+            raise ValueError("angular edges extend beyond the selected sphere")
+        z = unit_vector(specimen_normal, "specimen_normal")
+        x = _vectors_to_axis(z[None], azimuth_zero)[0, 0]
+        y = np.cross(z, x)
+        poles = self.pole_vectors(crystal_poles)[self.valid]
+        height = poles @ z
+        if fold:
+            poles = np.where(height[..., None] < 0, -poles, poles)
+            height = abs(height)
+        px, py = poles @ x, poles @ y
+        tilt = np.arctan2(np.hypot(px, py), height)
+        azimuth = np.where(np.hypot(px, py) < 1e-15, 0., np.arctan2(py, px))
+        azimuth = phi[0] + np.remainder(azimuth - phi[0], 2*np.pi)
+        mass = np.stack([np.histogram2d(tilt[:, i], azimuth[:, i], (chi, phi), weights=self.weights[self.valid])[0]
+                         for i in range(len(rows))])
+        # Difference of cosines in a form that preserves narrow polar bins.
+        solid_angle = 2*np.sin((chi[1:] + chi[:-1])/2)[:, None] * np.sin(np.diff(chi)/2)[:, None] * np.diff(phi)
+        covered = mass.sum(axis=(1, 2))
+        reference = 1 / (2*np.pi if fold else 4*np.pi)
+        dims = ("pole", "chi_bin", "azimuth_bin")
+        return xr.Dataset(
+            {
+                "pole_indices": (("pole", "index_component"), rows),
+                "probability_mass": (dims, mass, {"units": "1"}),
+                "density_per_sr": (dims, mass / solid_angle, {"units": "sr^-1"}),
+                "density_mrd": (dims, mass / (solid_angle*reference), {"units": "1"}),
+                "solid_angle_sr": (dims[1:], solid_angle, {"units": "sr"}),
+                "covered_mass": ("pole", covered),
+                "missing_mass": ("pole", np.maximum(0., 1 - covered)),
+                "specimen_normal": ("xyz", z),
+                "azimuth_zero": ("xyz", x),
+            },
+            coords={"pole": np.arange(len(rows)), "xyz": list("xyz"),
+                    "chi_edges_rad": ("chi_edge", chi, {"units": "rad"}),
+                    "azimuth_edges_rad": ("azimuth_edge", phi, {"units": "rad"})},
+            attrs={"kind": kind, "frame": "specimen", "hemisphere_folded": int(fold),
+                   "azimuth_sense": "right-handed about specimen_normal",
+                   "random_density_per_sr": reference, "valid_texture_mass": self.coverage,
+                   "input_weight_sum": self.input_weight_sum},
+        )
+
 
 def joint_tilt_directions(cell_A, hkl, tilts_deg, branch):
     """Recover signed inverse poles from joint tilts of two distinct reciprocal poles.
@@ -225,6 +319,7 @@ def joint_tilt_directions(cell_A, hkl, tilts_deg, branch):
         raise ValueError("joint branch must give +1 or -1 for every tilt pair")
     in_plane = np.linalg.solve(poles @ poles.T, np.cos(np.deg2rad(tilts)).T).T @ poles
     off_plane = 1 - np.sum(in_plane**2, axis=1)
-    if np.any(off_plane < -1e-11):
-        raise ValueError("joint tilt pair is impossible in the reciprocal metric")
+    bad = np.flatnonzero(off_plane < -1e-11)
+    if bad.size:
+        raise ValueError(f"joint tilt pairs at rows {bad.tolist()} are impossible in the reciprocal metric")
     return in_plane + (branch * np.sqrt(np.maximum(off_plane, 0)))[:, None] * (normal / length)

@@ -109,3 +109,60 @@ def test_explicit_roll_averages_intensity_preserving_fixed_lab_field():
     np.testing.assert_allclose(rebased.I_raw, explicit.I_raw.isel(reflection=[0]), atol=2e-14)
     model.experiment = Experiment.track_bragg(orders, friedel_weight=None, roll_zero_uvw=[0, 0, 1], roll_angles_deg=angles, roll_method="harmonic")
     assert model.run().roll_method_used.item() == "explicit"
+@pytest.mark.parametrize("cell", [np.diag([4., 5., 7.]), [[4, 1, .4], [0, 5, .3], [0, 0, 7]]])
+def test_signed_pole_figure_and_grain_preview(cell):
+    normal = np.array([1., 2., -3.]) / np.sqrt(14.)
+    texture = Texture.from_inverse_poles([normal, -normal], roll_deg=[8, 102],
+                                         crystal_datum=[0, 1, 0], weights=[3, 2], valid=[True, False])
+    np.testing.assert_allclose(texture.inverse_pole_vectors(), np.repeat([normal, -normal], 2, axis=0))
+    chi = np.linspace(0, np.pi, 12)
+    phi = np.linspace(.1, .1 + 2*np.pi, 14)
+    for kind, rows in (("hkl", [[1, 0, 0], [-1, 0, 0], [0, 2, 0]]), ("uvw", [[0, 0, 1]])):
+        ds = texture.pole_figure(cell, rows, chi, phi, kind=kind)
+        vectors = np.asarray(rows) @ (np.linalg.inv(cell) if kind == "hkl" else np.asarray(cell).T)
+        expected = texture.rotations[:2] @ vectors.T
+        for j, vec in enumerate(expected.transpose(2, 0, 1)):
+            expected_chi = np.arctan2(np.linalg.norm(vec[:, :2], axis=1), vec[:, 2])
+            expected_phi = .1 + (np.arctan2(vec[:, 1], vec[:, 0]) - .1) % (2*np.pi)
+            hist = np.histogram2d(expected_chi, expected_phi, bins=(chi, phi), weights=[.3, .3])[0]
+            np.testing.assert_allclose(ds.probability_mass[j], hist, atol=1e-15)
+        np.testing.assert_allclose(ds.covered_mass, .6)
+        np.testing.assert_allclose(ds.missing_mass, .4)
+    assert texture.grain_preview(limit=2).pose.values.tolist() == [0, 3]
+
+
+def test_random_and_shaped_pole_moments():
+    mesh = Texture.powder_3d(10, 24, 1)
+    chi = [0, np.pi/2, np.pi]
+    phi = .11 + np.linspace(0, 2*np.pi, 9)
+    rf = mesh.pole_figure(np.eye(3), [0, 0, 1], chi, phi)
+    np.testing.assert_allclose(rf.density_mrd, 1., atol=2e-14)
+    folded = mesh.pole_figure(np.eye(3), [0, 0, 1], chi[:2], phi, fold=True)
+    np.testing.assert_allclose(folded.density_mrd, 1., atol=2e-14)
+    assert rf.solid_angle_sr.sum().item() == pytest.approx(4*np.pi)
+    z = mesh.pole_vectors([0, 0, 1])[:, 0, 2]
+    assert np.dot(mesh.weights, z**2) == pytest.approx(1/3, abs=1e-14)
+    assert np.dot(mesh.weights, z**4) == pytest.approx(1/5, abs=1e-14)
+
+    def p2(x):
+        return (3*x*x-1)/2
+
+    for count in (10, 16):
+        mesh = Texture.powder_3d(count, 24, 1)
+        u = mesh.pole_vectors([0, 0, 1])[:, 0]
+        n = np.array([2, 3, -1])/np.sqrt(14)
+        g = np.array([1, -2, -2])/3
+        tex = Texture.from_inverse_poles(u, roll_deg=8. + np.linspace(0, 360, 16, endpoint=False),
+                                         crystal_datum=[1, 0, 0], weights=mesh.weights*(1+.6*p2(u @ n)))
+        np.testing.assert_allclose(tex.inverse_pole_vectors(), np.repeat(u, 16, axis=0), atol=1e-14)
+        assert np.dot(tex.weights, p2(tex.pole_vectors(g)[:, 0, 2])) == pytest.approx(.6*p2(n @ g)/5, abs=1e-14)
+
+    opts = dict(poles=[[0, 0, 1], [0, 1, 0]], roll_deg=[10, 100], crystal_datum=[1, 0, 0], weights=[3, 1])
+    a = Texture.from_inverse_poles(**opts, conditional_weights=[[1, 3], [2, 1]])
+    b = Texture.from_inverse_poles(**opts, conditional_weights=[[3, 1], [1, 2]])
+    np.testing.assert_allclose(a.inverse_pole_vectors(), b.inverse_pole_vectors())
+    a_bins, b_bins = (t.pole_figure(np.eye(3), [1, 0, 0], chi, phi).probability_mass.values for t in (a, b))
+    np.testing.assert_allclose(a_bins.sum(axis=-1), b_bins.sum(axis=-1))
+    assert abs(a_bins - b_bins).max() == pytest.approx(7/24, abs=1e-14)
+    with pytest.raises(ValueError, match=r"rows \[1\]"):
+        Texture.from_inverse_poles([[0, 1, 0], [1, 0, 0]], roll_deg=[0], crystal_datum=[1, 0, 0])
