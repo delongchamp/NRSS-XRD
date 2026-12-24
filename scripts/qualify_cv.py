@@ -13,6 +13,7 @@ from statistics import median
 import subprocess
 import sys
 from time import perf_counter_ns
+from zipfile import ZipFile
 
 import numpy as np
 from scipy.optimize import brentq
@@ -85,12 +86,19 @@ class Campaign:
         if len(revision) != 40 or revision == self.design["source"]["commit"]:
             raise ValueError("qualification requires a distinct committed candidate")
         expected_distributions = (self.job / "receipts/distributions.sha256").read_text()
-        distributions = {p.name: sha(p) for p in sorted((self.job / "dist").iterdir())}
+        artifacts = sorted(p for p in (self.job / "dist").iterdir() if p.suffix in (".whl", ".gz"))
+        distributions = {p.name: sha(p) for p in artifacts}
         if sorted(expected_distributions.splitlines()) != sorted(f"{v}  dist/{k}" for k, v in distributions.items()):
             raise ValueError("distribution digests do not match")
         installed = self.job / "installed"
         imported = {p.relative_to(installed).as_posix(): sha(p) for p in sorted((installed / "NRSS_XRD").rglob("*"))
                     if p.is_file() and "__pycache__" not in p.parts}
+        wheel, = (p for p in artifacts if p.suffix == ".whl")
+        with ZipFile(wheel) as archive:
+            archived = {member: sha256(archive.read(member)).hexdigest() for member in archive.namelist()
+                        if member.startswith("NRSS_XRD/") and not member.endswith("/")}
+        if imported != archived:
+            raise ValueError("installed resources differ from the frozen wheel")
         hardware = dict(backend=self.backend, python=sys.version, platform=platform.platform(), host=platform.node(),
                         cores=sorted(os.sched_getaffinity(0)), blas=np.show_config(mode="dicts"),
                         threads={k: os.environ.get(k) for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")},

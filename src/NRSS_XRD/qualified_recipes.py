@@ -76,6 +76,10 @@ def qualified_recipe(path, scope, record):
             or certificate["recipe"] != entry["recipe"] or certificate["verified_gates"] != "passed"
             or not all(_valid_digest(certificate[k]) for k in ("plan_digest", "evidence_digest"))):
         return "direct"
+    # A reader may open a pending generation just before crash recovery.
+    # Confirm the entry still names the current on-disk generation.
+    if json.loads(path.read_bytes()) != record or _journal(path).exists():
+        return "direct"
     return entry["recipe"]
 
 
