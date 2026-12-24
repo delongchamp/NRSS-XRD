@@ -1,13 +1,13 @@
 """Reciprocal exit fields, coherent site sums and independent depth probes."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 
 import numpy as np
 
 from .conventions import frozen, real_array, unit_vector, wavelength_A
 from .crystal import Crystal
-from .domains import FiniteDomain
+from .domains import FiniteDomain, shape_amplitude
 from .ensemble import probabilities
 from .layers import LayerStack
 from .polarization import analyzer_reference, coherency_matrices, outgoing_analyzers, polarization_vectors, surface_azimuth
@@ -27,9 +27,9 @@ class ScatteringRegion:
     """
 
     layer: str
-    positions_A: np.ndarray
-    contrast: np.ndarray
-    occupancy: np.ndarray
+    _positions: np.ndarray = field(repr=False)
+    _contrast: np.ndarray = field(repr=False)
+    _occupancy: np.ndarray = field(repr=False)
     origin_A: np.ndarray
     rotation: np.ndarray
     crystal: Crystal | None
@@ -54,9 +54,9 @@ class ScatteringRegion:
         if not np.allclose(f, f.swapaxes(-1, -2), rtol=0, atol=1e-13):
             raise ValueError("site contrast tensors must be symmetric")
         pose = Texture.single(rotation).rotation
-        object.__setattr__(self, "positions_A", frozen(p @ pose.T + origin))
-        object.__setattr__(self, "contrast", frozen(np.asarray(pose @ f @ pose.T, dtype=np.complex128)))
-        object.__setattr__(self, "occupancy", frozen(weights))
+        object.__setattr__(self, "_positions", frozen(p @ pose.T + origin))
+        object.__setattr__(self, "_contrast", frozen(np.asarray(pose @ f @ pose.T, dtype=np.complex128)))
+        object.__setattr__(self, "_occupancy", frozen(weights))
         object.__setattr__(self, "layer", layer)
         object.__setattr__(self, "origin_A", frozen(origin))
         object.__setattr__(self, "rotation", frozen(pose))
@@ -77,25 +77,84 @@ class ScatteringRegion:
         if np.any(crystal.displacement_A2):
             raise ValueError("static DWBA regions require an explicit atomic motion model for nonzero displacement")
         factors = np.asarray(contrast)
-        if domain is None:
-            region = cls(layer, crystal.positions_A, factors, origin_A=origin_A,
-                         rotation=rotation, occupancy=crystal.occupancy)
-        else:
-            if not isinstance(domain, FiniteDomain):
-                raise TypeError("domain must be a FiniteDomain")
-            count = len(crystal.site_ids)
-            if factors.shape not in ((count,), (count, 3, 3)):
-                raise ValueError("contrast must match the crystal motif")
-            repeats = np.indices(tuple(domain.repeats)).reshape(3, -1).T
-            translations = repeats @ domain.repeat_vectors_A.T + domain.origin_A
-            positions = (translations[:, None, :] + crystal.positions_A[None, :, :]).reshape(-1, 3)
-            tiled_factors = np.tile(factors, (domain.copies,) + (1,) * (factors.ndim - 1))
-            region = cls(layer, positions, tiled_factors, origin_A=origin_A, rotation=rotation,
-                         occupancy=np.tile(crystal.occupancy, domain.copies))
+        if domain is not None and not isinstance(domain, FiniteDomain):
+            raise TypeError("domain must be a FiniteDomain")
+        region = cls(layer, crystal.positions_A, factors, origin_A=origin_A,
+                     rotation=rotation, occupancy=crystal.occupancy)
         object.__setattr__(region, "crystal", crystal)
         object.__setattr__(region, "domain", domain)
         object.__setattr__(region, "motif_contrast", frozen(factors))
         return region
+
+
+    @property
+    def motif_size(self):
+        """Number of resident sites."""
+        return len(self._positions)
+
+    @property
+    def site_count(self):
+        """Logical site count after all copies."""
+        return self.motif_size * (1 if self.domain is None else self.domain.copies)
+
+    def _geometry(self):
+        if self.domain is None:
+            return self._positions, np.eye(3), (1, 1, 1)
+        return (
+            self._positions + self.domain.origin_A @ self.rotation.T,
+            self.rotation @ self.domain.repeat_vectors_A, tuple(map(int, self.domain.repeats)),
+        )
+
+    def _blocks(self, limit):
+        if self.domain is None and self.site_count <= limit:
+            yield self._positions, self._contrast, self._occupancy
+            return
+        if self.site_count > np.iinfo(np.intp).max:
+            raise MemoryError("explicit site indices exceed addressable size; use recipe='compact'")
+        base, vectors, counts = self._geometry()
+        _, ny, nz = counts
+        for start in range(0, self.site_count, limit):
+            linear = np.arange(start, min(start + limit, self.site_count), dtype=np.intp)
+            copy, site = np.divmod(linear, self.motif_size)
+            ix, yz = np.divmod(copy, ny * nz)
+            iy, iz = np.divmod(yz, nz)
+            offset = np.column_stack((ix, iy, iz)) @ vectors.T
+            yield base[site] + offset, self._contrast[site], self._occupancy[site]
+
+    def materialize(self, *, max_bytes=256 * 2**20):
+        """Return read-only lab positions, contrast and occupations for all sites.
+
+        Explicit arrays require bounded host storage. Use the named compact
+        solver for large repeated motifs without materializing them.
+        """
+        if (type(max_bytes) is not int or max_bytes < 1):
+            raise ValueError("max_bytes must be a positive integer")
+        if self.domain is None:
+            return self._positions, self._contrast, self._occupancy
+        if self.site_count * 448 > max_bytes:
+            raise MemoryError("explicit region exceeds the materialization budget")
+        return tuple(frozen(array) for array in next(self._blocks(self.site_count)))
+
+    @property
+    def positions_A(self):
+        """Laboratory positions (site, XYZ), in Å."""
+        return self.materialize()[0]
+
+    @property
+    def contrast(self):
+        """Laboratory electron contrast tensors (site, XYZ, XYZ)."""
+        return self.materialize()[1]
+
+    @property
+    def occupancy(self):
+        """Occupancy of each explicit site in [0, 1]."""
+        return self.materialize()[2]
+
+    def _domain_identity(self):
+        if self.domain is None:
+            return None
+        return (self.domain.repeats.tolist(), self.domain.repeat_vectors_A.tolist(),
+                self.domain.origin_A.tolist(), self.rotation.tolist())
 
 
 def _surface_basis(direction):
@@ -114,6 +173,15 @@ def _mean_exponential(top, bottom, xp):
     return xp.exp(anchor) * xp.where(offset == 0, 1, xp.expm1(offset) / safe)
 
 
+def _attenuated_repeat(xp, z, count):
+    """Sum one axis with a nonpositive real exponent about its physical end."""
+    phase = z.imag - (2*np.pi) * xp.rint(z.imag / (2*np.pi))
+    z = z.real + 1j * phase
+    zero = z == 0
+    safe = xp.where(zero, -1., z)
+    return xp.where(zero, count, xp.expm1(count*safe) / xp.expm1(safe))
+
+
 def _coherent_regions(regions):
     regions = (regions,) if isinstance(regions, ScatteringRegion) else tuple(regions)
     if not regions or not all(isinstance(region, ScatteringRegion) for region in regions):
@@ -126,8 +194,8 @@ def _array_identity(array):
 
 
 def _validate_recipe(recipe, workspace_bytes):
-    if recipe not in ("direct", "incident_reuse", "auto"):
-        raise ValueError("recipe must be 'direct', 'incident_reuse' or 'auto'")
+    if recipe not in ("direct", "incident_reuse", "compact", "translations", "auto"):
+        raise ValueError("recipe must be direct, incident_reuse, compact, translations or auto")
     if (isinstance(workspace_bytes, (bool, np.bool_))
             or not isinstance(workspace_bytes, (int, np.integer)) or workspace_bytes < 1):
         raise ValueError("trial_workspace_bytes must be a positive integer")
@@ -142,7 +210,9 @@ class LayeredScattering:
 
     The default recipe is the explicit sitewise solver. The incident_reuse
     trial accepts finite host layers within its workspace budget in bytes.
-    Other inputs use the sitewise solver. last_recipe records the most recent
+    The compact recipe factorizes identical repeats, including complex
+    normal momentum. The translations recipe evaluates individual copies.
+    Ineligible incident reuse switches to the sitewise solver. last_recipe records the most recent
     successful Jones evaluation's route. The auto recipe accepts a local
     recipe_registry for exact scopes approved through public Jones replay.
     """
@@ -173,6 +243,7 @@ class LayeredScattering:
         self.recipe_registry = recipe_registry
         self.trial_workspace_bytes = int(trial_workspace_bytes)
         self.last_recipe = None
+        self.population_recipes = {}
         self.energy_eV = float(energy)
         self.backend = modes_in[0].backend
         self.valid = frozen(valid)
@@ -213,13 +284,13 @@ class LayeredScattering:
             "k_in": _array_identity(self.k_in), "k_out": _array_identity(self.k_out),
             "energy_eV": self.energy_eV, "paths": bool(return_paths),
             "layers": tuple((layer.name, layer.thickness_nm) for layer in self.stack.layers),
-            "positions": tuple(_array_identity(region.positions_A) for region in regions),
+            "positions": tuple((_array_identity(region._positions), region._domain_identity()) for region in regions),
             "host_layers": tuple(region.layer for region in regions),
         })
         response = stable_digest({
             "permittivity": tuple(_array_identity(layer.permittivity(self.energy_eV)) for layer in self.stack.layers),
-            "contrast": tuple(_array_identity(region.contrast) for region in regions),
-            "occupancy": tuple(_array_identity(region.occupancy) for region in regions),
+            "contrast": tuple(_array_identity(region._contrast) for region in regions),
+            "occupancy": tuple(_array_identity(region._occupancy) for region in regions),
         })
         options = {"device": self.backend.device, "precision": "complex128",
                    "workspace_bytes": self.trial_workspace_bytes, "phase_cache": False}
@@ -232,7 +303,7 @@ class LayeredScattering:
         if None in indices:
             return None
         rays = len(self.valid)
-        sites = max(len(region.positions_A) for region in regions)
+        sites = max(region.site_count for region in regions)
         # One live ray-by-site phase block, its construction temporaries, and small field arrays.
         estimate = 64 * rays * sites + 4096 * (rays + sites)
         budget = self.trial_workspace_bytes
@@ -240,17 +311,18 @@ class LayeredScattering:
             budget = min(budget, int(0.65 * self.backend.xp.cuda.runtime.memGetInfo()[0]))
         return indices if estimate <= budget else None
 
-    def _reuse_paths(self, region, index, lateral):
+    def _reuse_paths(self, layer, sites, index, lateral):
         """Keep both incident fields and paths per site, then contract each exit phase."""
         xp = self.backend.xp
         top, bottom = self.stack.interface_depth_A[index-1:index+1]
-        depths = -region.positions_A[:, 2]
+        position, contrast, occupancy = sites
+        depths = -position[:, 2]
         # The shared field evaluator checks the declared host for every site.
-        incident = self._incident_fields(region.layer, depths, paths=True)
-        reverse = self._reverse_fields(region.layer, np.array([top, bottom]), paths=True)
-        tensor = xp.asarray(region.contrast) * xp.asarray(region.occupancy[:, None, None])
+        incident = self._incident_fields(layer, depths, paths=True)
+        reverse = self._reverse_fields(layer, np.array([top, bottom]), paths=True)
+        tensor = xp.asarray(contrast) * xp.asarray(occupancy[:, None, None])
         source = xp.einsum("sqp,savp->savq", tensor, incident).reshape(len(depths), 12)
-        position = xp.asarray(region.positions_A[:, :2])
+        position = xp.asarray(position[:, :2])
         lateral_phase = xp.exp(-1j * (position @ lateral.T)).T
         paths = xp.empty((len(self.valid), 2, 2, 2, 2), dtype=xp.complex128)
         for polarization, mode in enumerate(self._modes_rev):
@@ -267,17 +339,59 @@ class LayeredScattering:
                 del phase, projected
         return paths
 
-    def _sitewise_jones(self, regions, lateral, return_paths):
+    def _site_limit(self):
+        # Temporary backward fields and contractions dominate one site per ray.
+        return max(1, self.trial_workspace_bytes // (512 * len(self.valid)))
+
+    def _sitewise_jones(self, regions, lateral, return_paths, *, per_copy=False):
         xp = self.backend.xp
         shape = (len(self.valid), 2, 2, 2, 2) if return_paths else (len(self.valid), 2, 2)
         channels = xp.zeros(shape, complex)
         expression = "srbuq,sqp,savp,sr->rbauv" if return_paths else "srbq,sqp,sap,sr->rba"
+        limit = self._site_limit()
         for region in regions:
-            incident, backward = self._fields(region.layer, -region.positions_A[:, 2], paths=return_paths)
-            contrast = xp.asarray(region.contrast) * xp.asarray(region.occupancy[:, None, None])
-            phase = xp.exp(-1j * (xp.asarray(region.positions_A[:, :2]) @ lateral.T))
-            channels += xp.einsum(expression, backward, contrast, incident, phase, optimize=True)
+            block = min(limit, region.motif_size) if per_copy else limit
+            for positions, contrast, occupancy in region._blocks(block):
+                incident, backward = self._fields(region.layer, -positions[:, 2], paths=return_paths)
+                contrast = xp.asarray(contrast) * xp.asarray(occupancy[:, None, None])
+                phase = xp.exp(-1j * (xp.asarray(positions[:, :2]) @ lateral.T))
+                channels += xp.einsum(expression, backward, contrast, incident, phase, optimize=True)
         return channels
+
+    def _compact_jones(self, regions, lateral):
+        xp = self.backend.xp
+        total = xp.zeros((len(self.valid), 2, 2, 2, 2), dtype=xp.complex128)
+        names = tuple(item.name for item in self.stack.layers)
+        for region in regions:
+            if region.layer not in names:
+                raise ValueError(f"unknown optical layer {region.layer!r}")
+            index = names.index(region.layer)
+            positions, vectors, counts = region._geometry()
+            endpoints = -vectors[2] * (np.array(counts, dtype=float) - 1)
+            depths = -positions[:, 2]
+            near = float(depths.min() + np.minimum(endpoints, 0).sum())
+            far = float(depths.max() + np.maximum(endpoints, 0).sum())
+            if not np.isfinite([near, far]).all():
+                raise ValueError("finite domain exceeds the representable layer bounds")
+            # For purely lateral translations all paths share the same real
+            # shape amplitude, and the existing incident contraction is cheaper.
+            lateral_only = np.all(endpoints == 0) and 0 < index < len(names) - 1
+            scale = 1.
+            if lateral_only and region.domain is not None:
+                vectors_xy = xp.asarray(region.rotation[:2])
+                q_crystal = lateral @ vectors_xy
+                # Positions already contain the domain origin.
+                scale = shape_amplitude(xp, q_crystal, region.domain, include_origin=False)
+                scale = scale[:, None, None, None, None]
+            limit = self._site_limit()
+            for start in range(0, region.motif_size, limit):
+                part = slice(start, start+limit)
+                sites = positions[part], region._contrast[part], region._occupancy[part]
+                if lateral_only:
+                    total += self._reuse_paths(region.layer, sites, index, lateral) * scale
+                else:
+                    total += self._momentum_block(region.layer, index, sites, lateral, near, far, vectors, counts)
+        return total
 
     def jones(self, regions, *, return_paths=False):
         """Coherently sum all sites and regions before forming the measured intensity.
@@ -297,12 +411,24 @@ class LayeredScattering:
             indices = self._reuse_layers(regions) if recipe == "incident_reuse" else None
             self.last_recipe = "direct"
             channels = None
-            if indices is not None:
+            if recipe == "compact":
+                channels = self._compact_jones(regions, lateral)
+                if not return_paths:
+                    channels = channels.sum(axis=(-1, -2))
+                self.last_recipe = recipe
+            elif recipe == "translations":
+                channels = self._sitewise_jones(regions, lateral, return_paths, per_copy=True)
+                self.last_recipe = recipe
+            elif indices is not None:
                 exhausted = (MemoryError, xp.cuda.memory.OutOfMemoryError) if self.backend.name == "cupy" else MemoryError
                 try:
-                    channels = self._reuse_paths(regions[0], indices[0], lateral)
-                    for region, index in zip(regions[1:], indices[1:], strict=True):
-                        channels += self._reuse_paths(region, index, lateral)
+                    for region, index in zip(regions, indices, strict=True):
+                        sites = next(region._blocks(region.site_count))
+                        contribution = self._reuse_paths(region.layer, sites, index, lateral)
+                        if channels is None:
+                            channels = contribution
+                        else:
+                            channels += contribution
                     if not return_paths:
                         channels = channels.sum(axis=(-1, -2))
                 except exhausted:
@@ -339,6 +465,7 @@ class LayeredScattering:
         """Average intensities over independent groups of explicitly placed coherent regions."""
         members = tuple(members)
         probability, _ = probabilities(weights, len(members))
+        self.population_recipes = {}
         out = None
         with self.backend.context():
             for group, mass in zip(members, probability, strict=True):
@@ -347,6 +474,8 @@ class LayeredScattering:
                         self.jones(group), fields=fields, coherency=coherency, analyzer_basis=analyzer_basis,
                     )
                     out = term if out is None else out + term
+                route = self.last_recipe
+                self.population_recipes[route] = self.population_recipes.get(route, 0) + 1
         return out
 
     def jones_momentum(self, region):
@@ -362,26 +491,52 @@ class LayeredScattering:
         if region.layer not in names:
             raise ValueError(f"unknown optical layer {region.layer!r}")
         index = names.index(region.layer)
-        depths = -region.positions_A[:, 2]
-        near, far = depths.min(), depths.max()
         with self.backend.context():
             xp = self.backend.xp
-            incoming, reverse = self._fields(region.layer, np.array([near, far]), paths=True)
-            sign = xp.asarray([1, -1])
-            slope_in = xp.stack([m.depth_wave_number_Ainv[..., index] for m in self._modes_in])[:, None] * sign
-            slope_out = xp.stack([m.depth_wave_number_Ainv[..., index] for m in self._modes_rev], axis=1)[..., None] * sign
-            slope = slope_out[:, :, None, :, None] + slope_in[None, None, :, None, :]
-            choose_near = slope.imag >= 0
-            anchor = xp.where(choose_near, near, far)
-            inc = xp.where(choose_near[..., None], incoming[0, None, None, :, None, :, :], incoming[1, None, None, :, None, :, :])
-            rev = xp.where(choose_near[..., None], reverse[0, :, :, None, :, None, :], reverse[1, :, :, None, :, None, :])
-            lateral = xp.asarray(self.q_lab_Ainv[:, :2]) @ xp.asarray(region.positions_A[:, :2]).T
-            depth_phase = slope[..., None] * (xp.asarray(depths) - anchor[..., None])
-            phase = xp.exp(1j * (depth_phase - lateral[:, None, None, None, None, :]))
-            tensors = xp.asarray(region.contrast) * xp.asarray(region.occupancy[:, None, None])
-            F = xp.einsum("rbauvs,sij->rbauvij", phase, tensors)
-            result = xp.einsum("...i,...ij,...j->...", rev, F, inc)
+            lateral = xp.asarray(self.q_lab_Ainv[:, :2])
+            result = xp.zeros((len(self.valid), 2, 2, 2, 2), dtype=xp.complex128)
+            for sites in region._blocks(self._site_limit()):
+                depths = -sites[0][:, 2]
+                result += self._momentum_block(region.layer, index, sites, lateral, depths.min(), depths.max())
             return xp.where(xp.asarray(self.valid)[:, None, None, None, None], result, xp.nan)
+
+    def _momentum_block(self, host, index, sites, lateral, near, far, vectors=None, counts=()):
+        xp = self.backend.xp
+        positions, contrasts, occupancy = sites
+        incoming, reverse = self._fields(host, np.array([near, far]), paths=True)
+        sign = xp.asarray([1, -1])
+        slope_in = xp.stack([m.depth_wave_number_Ainv[..., index] for m in self._modes_in])[:, None] * sign
+        slope_out = xp.stack([m.depth_wave_number_Ainv[..., index] for m in self._modes_rev], axis=1)[..., None] * sign
+        slope = slope_out[:, :, None, :, None] + slope_in[None, None, :, None, :]
+        choose_near = slope.imag >= 0
+        anchor = xp.where(choose_near, near, far)
+        inc = xp.where(choose_near[..., None], incoming[0, None, None, :, None, :, :],
+                       incoming[1, None, None, :, None, :, :])
+        rev = xp.where(choose_near[..., None], reverse[0, :, :, None, :, None, :],
+                       reverse[1, :, :, None, :, None, :])
+        depth_shift = lateral_shift = 0.
+        shape = 1.
+        for j, count in enumerate(counts):
+            if count == 1:
+                continue
+            step = vectors[:, j]
+            lateral_step = (lateral @ xp.asarray(step[:2]))[:, None, None, None, None]
+            depth_step = -step[2]
+            z = 1j * (slope*depth_step - lateral_step)
+            reverse_axis = z.real > 0
+            # Move the origin to the least attenuated end of each path's repeat.
+            # Physical anchored fields are used before taking the depth exponential.
+            depth_shift = depth_shift + xp.where(reverse_axis, (count-1)*depth_step, 0.)
+            lateral_shift = lateral_shift + xp.where(reverse_axis, (count-1)*lateral_step, 0.)
+            shape = shape * _attenuated_repeat(xp, xp.where(reverse_axis, -z, z), count)
+        site_lateral = lateral @ xp.asarray(positions[:, :2]).T
+        distance = xp.asarray(-positions[:, 2]) + (depth_shift - anchor)[..., None]
+        phase = xp.exp(1j * (slope[..., None] * distance
+                            - site_lateral[:, None, None, None, None, :]
+                            - xp.asarray(lateral_shift)[..., None]))
+        tensors = xp.asarray(contrasts) * xp.asarray(occupancy[:, None, None])
+        form = xp.einsum("rbauvs,sij->rbauvij", phase, tensors)
+        return xp.einsum("...i,...ij,...j->...", rev, form, inc) * shape
 
     def probe(self, layer, contrast=1., *, depth_A=None, weights=None):
         """Mean power for independent depth probes in both incident and exit channels.
@@ -433,7 +588,7 @@ class LayeredScattering:
 def layered_panel(
     stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
     analyzer_weights=(1., 1.), analyzer_basis=None, backend="numpy", device=None, ray_block=256, return_xarray=True,
-    recipe="direct", trial_workspace_bytes=256 * 2**20,
+    recipe="direct", trial_workspace_bytes=256 * 2**20, recipe_registry=None,
 ):
     """Evaluate grazing diffraction on fixed physical pixels and ordered energies.
 
@@ -452,6 +607,8 @@ def layered_panel(
     if not isinstance(stack, LayerStack) or not isinstance(beam, Beam) or not isinstance(panel, DetectorPanel):
         raise TypeError("stack, beam and panel must use their public types")
     _validate_recipe(recipe, trial_workspace_bytes)
+    if recipe_registry is not None and recipe != "auto":
+        raise ValueError("recipe_registry requires recipe='auto'")
     if beam.k_in[2] >= 0:
         raise ValueError("a layered panel requires downward incidence")
     if isinstance(ray_block, (bool, np.bool_)) or not isinstance(ray_block, (int, np.integer)) or ray_block < 1:
@@ -471,6 +628,7 @@ def layered_panel(
     xp = medium.xp
     energy = geometry.energy_eV.values
     base_members = None if callable(members) else tuple(members)
+    routes = {}
     with medium.context():
         analyzer = xp.asarray(transmission)
         all_channels = xp.full((len(energy), len(rays), 2, n_fields), xp.nan)
@@ -486,13 +644,15 @@ def layered_panel(
                 subset = allowed[start:start+ray_block]
                 solver = LayeredScattering(
                     stack, energy_eV, beam.k_in, rays[subset], backend=backend, device=device,
-                    recipe=recipe, trial_workspace_bytes=trial_workspace_bytes,
+                    recipe=recipe, trial_workspace_bytes=trial_workspace_bytes, recipe_registry=recipe_registry,
                 )
                 if start == 0:
                     specular[i] = xp.stack([mode.reflectivity for mode in solver._modes_in])
                 all_channels[i, xp.asarray(subset)] = solver.population(
                     items, weights=weights, fields=field, coherency=density, analyzer_basis=selection,
                 )
+                for route, count in solver.population_recipes.items():
+                    routes[route] = routes.get(route, 0) + count
         analyzed = all_channels.reshape((*live_mask.shape, 2, n_fields))
         total = xp.einsum("...ab,a->...b", analyzed, analyzer)
         live = xp.asarray(live_mask)
@@ -539,5 +699,6 @@ def layered_panel(
         "schema_version": 1, "solver": "dwba", "observable": "fixed_panel", "backend": backend,
         "interface_depth_A": stack.interface_depth_A.tolist(), "layer_names": [item.name for item in stack.layers],
         "contrast": "explicit reduced electron contrast above the propagation background",
+        "requested_recipe": recipe, "executed_group_tiles": routes,
     }), medium)
     return result.to_xarray() if return_xarray else result

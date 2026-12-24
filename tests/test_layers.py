@@ -447,3 +447,67 @@ def test_layered_negative_receipt_never_publishes(tmp_path, value):
     assert path.read_bytes() == prior
     assert selected_layered_recipe(path, a) == "incident_reuse"
     assert selected_layered_recipe(path, b) == "direct"
+
+
+def check_compact_domain(backend):
+    """A physical 3D repeat needs different finite sums for all four paths."""
+    stack = LayerStack(Layer("air"), [index_layer("film", .005+.002j, thickness_nm=240)],
+                       index_layer("substrate", .018+.003j))
+    crystal = Crystal([[1., .3, -.4], [4.5, 1.7, 2.8], [3.7, -.4, .8]], occupancy=[1., .7, .19])
+    first = np.array([[1+1j, -.4j, .32], [-.4j, 2, .1j], [.32, .1j, .6]])
+    second = np.array([[.7, .26, -.73j], [.26, 1-.1j, .28], [-.73j, .28, 1.2]])
+    response = [first, second, np.eye(3)]
+    vectors = [[10, 1.3, -.2], [-.4, 7, 1.5], [2.1, -.7, 8.1]]
+    domain = FiniteDomain((3,2,5), vectors, origin_A=[2., -3., -121.])
+    regions = [
+        ScatteringRegion.from_crystal("film", crystal, response, domain=domain,
+                                      origin_A=[0., 2., -274.], rotation=euler_zyz(31, 19, 11)),
+        ScatteringRegion.from_crystal("film", crystal, response, domain=domain,
+                                      origin_A=[3.4, -7., 1.], rotation=euler_zyz(0, 0, 0)),
+    ]
+    assert regions[0].motif_size == 3 and regions[0].site_count == 90
+    expanded = [ScatteringRegion(g.layer, *g.materialize()[:2], occupancy=g.occupancy) for g in regions]
+    kin, rays = scattering_rays()
+    rays = np.vstack((rays, [0,1,0]))
+    direct = LayeredScattering(stack, 2477.6, kin, rays)
+    trial = LayeredScattering(stack, 2477.6, kin, rays, backend=backend, recipe="compact")
+    expected = direct.jones(expanded, return_paths=True)
+    observed = trial.backend.to_host(trial.jones(regions, return_paths=True))
+    np.testing.assert_allclose(observed, expected, rtol=7e-12, atol=3e-12)
+    np.testing.assert_allclose(observed, sum(direct.jones_momentum(g) for g in expanded), atol=3e-12)
+    assert trial.last_recipe == "compact"
+    assert np.isnan(observed[-1]).all()
+    # Full coherent fields, followed by independent grains with unequal weights.
+    fields = np.array([direct.incoming_basis[0] + 1j * direct.incoming_basis[1]])
+    common = dict(weights=[.73, .27], fields=fields, analyzer_basis=[0,1,.3])
+    np.testing.assert_allclose(trial.backend.to_host(trial.population(regions, **common)),
+                               direct.population(expanded, **common), rtol=3e-11, atol=1e-10)
+    invalid = ScatteringRegion.from_crystal("film", crystal, response, domain=domain, origin_A=[0,0,-3000])
+    with pytest.raises(ValueError, match="outside layer"):
+        trial.jones(invalid)
+
+
+def test_path_resolved_compact_domain():
+    check_compact_domain("numpy")
+
+
+@pytest.mark.gpu
+def test_path_resolved_compact_domain_cuda():
+    check_compact_domain("cupy")
+
+
+def test_compact_domain_scaling_and_exact_bragg():
+    stack = LayerStack(Layer("air"), [index_layer("film", 0j, thickness_nm=30)], Layer("vacuum"))
+    beam = Beam.grazing(1.4, "p")
+    ray = [beam.k_in * [1.,1.,-1.]]
+    crystal = Crystal([[0.,0.,0.]])
+    region = ScatteringRegion.from_crystal(
+        "film", crystal, [1.+.2j], origin_A=[0.,0.,-100.],
+        domain=FiniteDomain([10**9,3,1], np.diag([6.1,7.4,8.2])),
+    )
+    motif = ScatteringRegion("film", [[0.,0.,-100.]], [1.+.2j])
+    assert region.site_count == 3*10**9 and region.motif_size == 1
+    with pytest.raises(MemoryError, match="materialization"):
+        region.materialize()
+    trial = LayeredScattering(stack, 2477.6, beam.k_in, ray, recipe="compact")
+    np.testing.assert_allclose(trial.jones(region), 3e9 * trial.jones(motif), rtol=2e-13)

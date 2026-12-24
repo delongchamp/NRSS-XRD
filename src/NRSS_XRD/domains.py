@@ -45,15 +45,18 @@ class FiniteDomain:
         return shape_amplitude(np, q, self)
 
 
-def shape_amplitude(xp, q_xyz, domain):
+def shape_amplitude(xp, q_xyz, domain, *, include_origin=True):
     """Evaluate a phase-preserving sine ratio on the active numerical backend."""
     vectors = xp.asarray(domain.repeat_vectors_A, dtype=q_xyz.dtype)
-    origin = xp.asarray(domain.origin_A, dtype=q_xyz.dtype)
     counts = xp.asarray(domain.repeats, dtype=q_xyz.dtype)
     phase = q_xyz @ vectors / (2 * xp.pi)
     phase -= xp.rint(phase)
     per_axis = counts * xp.sinc(counts * phase) / xp.sinc(phase) * xp.exp(-1j * xp.pi * (counts - 1) * phase)
-    return xp.prod(per_axis, axis=-1) * xp.exp(-1j * (q_xyz @ origin))
+    amplitude = xp.prod(per_axis, axis=-1)
+    if include_origin:
+        origin = xp.asarray(domain.origin_A, dtype=q_xyz.dtype)
+        amplitude *= xp.exp(-1j * (q_xyz @ origin))
+    return amplitude
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
