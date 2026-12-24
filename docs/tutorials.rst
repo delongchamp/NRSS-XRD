@@ -26,3 +26,8 @@ From the source checkout, ``scripts/run_tutorials.py`` runs the installed notebo
 Lesson 10 compares a supplied population with an independently refined
 continuous azimuth average. It includes a capped example, a shared lattice
 moment cache and a balanced sulfur tensor edit.
+
+Lesson 11 exports signed poles, integrates a polarized ring and compares
+its explicit rays against the same fixed-panel samples. Lesson 12 works
+through an ordered layered energy scan, rectangular footprint dose,
+fixed and moving aperture sums and a bin-integrated peak fit.

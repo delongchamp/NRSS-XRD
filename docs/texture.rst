@@ -16,3 +16,32 @@ For a point spread function, solve the full panel and pass the desired reporting
 EnergySchedule.average_intensity integrates precomputed node intensities with explicit retained support mass. Use the flattened energy nodes to evaluate the geometry at each energy, then reshape the leading dimension to scan and node. straight_path_absorption gives a separate uniform-film reflection or transmission depth average. Use it only for the Born path model. The runnable panel example is examples/panel_texture.py.
 
 The Dudenko control in scripts/check_p3ht_film.py uses the packet's reconstructed chloride dispersion and film attenuation for a 100 nm film at 0.8 and 1.6 degrees. It compares the direction of tracked changes with those in the packet's area-integrated panel, and checks the 020 and 002 visibility limits. The second sulfur response is an illustrative constant site factor. Quantitative TFSI predictions require measured data.
+Polarized sectors
+-----------------
+
+Use ``Texture.pole_figure`` with the column-vector cell and signed indices.
+The default preserves pole polarity. ``kind="uvw"`` selects the direct metric.
+The result includes bin masses, solid angles, densities in multiples of random
+distribution and missing probability. ``inverse_pole_vectors`` returns the
+normal in each grain's crystal frame, and ``grain_preview`` exports a sample
+of input rotations and weights. ``fold=True`` combines opposite hemispheres
+for display and uses a random density of 1/(2π) per steradian.
+
+``Experiment.powder`` accepts increasing radial edges in angular Å⁻¹ and
+azimuth edges in radians, measured about the incident beam. Provide the
+transverse azimuth reference and the texture in the Diffraction constructor.
+The integral uses outgoing solid angle in vacuum. ``I_analyzed_integral``
+has units electron² sr per coherent domain. ``I_analyzed`` is its solid-angle
+mean. ``geometric_coverage`` describes the admitted part of the requested
+bin and ``texture_coverage`` gives the independent probability of valid
+grain poses. Empty support produces NaN. ``Experiment.powder_rays`` samples
+differential power on an explicit list of directions. Both methods retain
+each analyzer and chronological energy slot.
+
+Finite-object power includes the complete complex phase sum. Use the same
+domain and texture in both a powder request and a fixed panel. Resolved
+bin integrals require independent refinement of radial and azimuth orders
+and grain sampling. Lesson 11 exercises these APIs on an oblique example.
+``PeakProfile.lab_bin_mass`` integrates isolated reciprocal envelopes over
+finite Cartesian bins in the target frame, including clipped tails. It raises
+RuntimeError if the adaptive integration cannot resolve a box.

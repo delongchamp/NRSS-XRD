@@ -171,3 +171,35 @@ and the command for the full fixture. For local exact selection use
 ``recipe="auto"`` and the verified build registry, if one exists. A missing
 certificate, incompatible runtime or out-of-scope workload resolves to the
 direct route. Registry changes are local to the candidate build job.
+Bandwidth and divergence
+------------------------
+
+``IlluminationSchedule`` combines an ``EnergySchedule`` with incident tangent
+angles in radians. Supply explicit joint energy and angle weights, or use the
+Gaussian constructor for independent standard deviations. Its shortest-arc
+rotation transports Jones vectors and coherencies to each incident direction.
+``dose`` builds a chronological ledger of incident and intercepted weights
+for a centered uniform rectangular footprint, with an explicit absorption
+fraction and mass for absolute dose.
+
+``prepare_layered_scan`` resolves the active nodes and an energy-dependent
+population of ``ScatteringRegion`` objects on one physical panel.
+Inspect ``preflight`` for native energies, weights and donor coverage before
+calling ``run(backend="numpy")`` or ``run(backend="cupy")``. Choose
+``missing="mask"`` to retain partial support and the missing node mass.
+When ``pixel_integral=True``, an unresolved contributing footprint raises
+an error. The labeled result preserves per-node geometry, individual
+analyzer powers, solid-angle integrals and combined powers in chronological
+scan order. Node averaging runs on the host after native scattering.
+
+``reduce_peak_profile`` consumes a physical signed linecut as an array of
+bin-integrated values. Fixed and predicted-center apertures return clipped
+observed areas. A local Gaussian with affine background returns a separate
+model area, centroid, FWHM, height and uncertainty. Report truncation and
+overlap flags with the estimated areas. Lesson 12 shows the preflight,
+ordered scan and peak fit from an installed wheel.
+
+``PreparedAzimuth.prepare_quadrature`` freezes the accepted weights and
+shifted audit for a direct continuous average. Its ``run`` method repeats
+the accepted angular grid with the original inputs. Prepare a fresh
+quadrature for a new optical response, field, density or domain.
