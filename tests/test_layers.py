@@ -511,3 +511,39 @@ def test_compact_domain_scaling_and_exact_bragg():
         region.materialize()
     trial = LayeredScattering(stack, 2477.6, beam.k_in, ray, recipe="compact")
     np.testing.assert_allclose(trial.jones(region), 3e9 * trial.jones(motif), rtol=2e-13)
+
+
+def test_compact_staged_replay_runs_public_jones(tmp_path):
+    from time import perf_counter
+    from NRSS_XRD.qualification import activate_layered_recipe, restore_layered_recipe
+
+    stack = LayerStack(Layer("air"), [index_layer("film",4e-5+2e-6j,thickness_nm=100)], Layer("back"))
+    kin, rays = scattering_rays()
+    region = ScatteringRegion.from_crystal(
+        "film", Crystal([[0.,0.,1.],[2.,-.3,2.]]), [1.+.2j,-.9],
+        domain=FiniteDomain([6,2,1], np.diag([6.1,7.4,8.2])), origin_A=[2.,0.,-400.],
+    )
+    registry = tmp_path / "local.json"
+    p = LayeredScattering(stack,2477.6,kin,rays)
+    reference = p.jones(region,return_paths=True)
+    scope = p.jones_recipe_scope(region,return_paths=True)
+    decision = dict(decision="promote",winner="compact",baseline="incident_reuse",runtime_scope=scope)
+
+    def replay(stage):
+        solver = LayeredScattering(stack,2477.6,kin,rays,recipe="auto",recipe_registry=stage)
+        start = perf_counter()
+        y = solver.jones(region,return_paths=True)
+        np.testing.assert_allclose(y,reference,rtol=3e-12,atol=3e-12)
+        return dict(observed_recipe=solver.last_recipe,wall_ms=1e3*(perf_counter()-start),
+                    errors={"paths":float(np.max(abs(y-reference))/np.max(abs(reference)))})
+
+    with pytest.raises(ValueError,match="numerical evidence"):
+        activate_layered_recipe(registry,scope,decision,lambda _: "compact")
+    assert not registry.exists()
+    assert activate_layered_recipe(registry,scope,decision,replay)["observed_recipe"] == "compact"
+    p.recipe, p.recipe_registry = "auto", registry
+    p.jones(region)
+    assert p.last_recipe == "direct"
+    assert replay(registry)["observed_recipe"] == "compact"
+    restore_layered_recipe(registry,scope)
+    assert replay(registry)["observed_recipe"] == "direct"

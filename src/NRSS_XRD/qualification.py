@@ -127,6 +127,7 @@ def restore_contractions(path):
 
 
 LAYERED_REGISTRY_FORMAT = "layered-jones-1"
+_LAYERED_RECIPES = ("incident_reuse", "compact")
 
 
 def _finite_measurement(value, *, positive=False):
@@ -137,8 +138,10 @@ def selected_layered_recipe(path, scope):
     """Read a previously qualified recipe for one exact layered Jones scope."""
     try:
         record = json.loads(Path(path).read_text())
-        if record["format"] == LAYERED_REGISTRY_FORMAT and record["active"].get(scope) == "incident_reuse":
-            return "incident_reuse"
+        if record["format"] == LAYERED_REGISTRY_FORMAT:
+            recipe = record["active"].get(scope)
+            if recipe in _LAYERED_RECIPES:
+                return recipe
     except (OSError, UnicodeError, AttributeError, TypeError, KeyError, ValueError):
         pass
     return "direct"
@@ -153,9 +156,12 @@ def activate_layered_recipe(path, scope, decision, verify):
     ``wall_ms``. Raise on any physics failure. A negative, missing or
     ambiguous return leaves the current registry unchanged.
     """
+    winner = decision.get("winner")
+    baseline = decision.get("baseline")
+    valid_baseline = baseline == "direct" or (winner == "compact" and baseline == "incident_reuse")
     if (not isinstance(scope, str) or len(scope) != 64 or any(c not in "0123456789abcdef" for c in scope)
-            or decision.get("decision") != "promote" or decision.get("baseline") != "direct"
-            or decision.get("winner") != "incident_reuse" or decision.get("runtime_scope") != scope):
+            or decision.get("decision") != "promote" or not valid_baseline
+            or winner not in _LAYERED_RECIPES or decision.get("runtime_scope") != scope):
         raise ValueError("provide an approved layered Jones decision for the actual scope")
     path = Path(path)
     with _locked(path):
@@ -165,7 +171,7 @@ def activate_layered_recipe(path, scope, decision, verify):
         if previous["format"] != LAYERED_REGISTRY_FORMAT or scope in previous["active"]:
             raise ValueError("layered registry format or incumbent has changed")
         pending = {"format": LAYERED_REGISTRY_FORMAT,
-                   "active": previous["active"] | {scope: "incident_reuse"},
+                   "active": previous["active"] | {scope: winner},
                    "history": previous["history"] + [{"scope": scope, "previous": previous["active"],
                                                       "decision": decision}]}
         with tempfile.TemporaryDirectory(dir=path.parent) as directory:
@@ -186,7 +192,11 @@ def activate_layered_recipe(path, scope, decision, verify):
                     raise ValueError("invalid layered replay errors")
             else:
                 observed = receipt
-            if not isinstance(observed, str) or observed != decision["winner"]:
+            if winner == "compact" and (
+                not isinstance(receipt, dict) or not receipt.get("errors") or "wall_ms" not in receipt
+            ):
+                raise ValueError("compact layered replay needs numerical evidence and elapsed time")
+            if not isinstance(observed, str) or observed != winner:
                 raise ValueError("layered replay did not confirm the selected recipe")
             _replace(path, pending)
             return receipt
