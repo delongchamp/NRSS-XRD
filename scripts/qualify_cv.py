@@ -45,6 +45,16 @@ def array_digest(array):
     return sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
 
 
+def host_peak_rss():
+    """Measure the worker image independently of the exec caller's RSS."""
+    status = Path("/proc/self/status")
+    if status.is_file():
+        for line in status.read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
 def trial_order(seed, role):
     order = ["AB"] * 8 + ["BA"] * 8
     random.Random(seed + 961 * ROLES.index(role)).shuffle(order)
@@ -248,7 +258,7 @@ class Campaign:
             raw["cases"][case] = dict(pairs=rows, warm=warm, arrays=data.name, bytes=sha(data))
         save(self.out / f"session-{index}.json", raw)
 
-    def memory(self, role, index, registry=None):
+    def memory(self, role, index, registry=None, *, report=False):
         recipe = ARMS[index] if registry is None else "auto"
         b, region = self.solver(role, recipe, registry=registry)
         medium = b.backend
@@ -264,8 +274,8 @@ class Campaign:
         else:
             for _ in range(3):
                 self.observe(b,region,ARMS[index])
-        data["host_rss"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-        if registry is not None:
+        data["host_rss"] = host_peak_rss()
+        if report:
             print(json.dumps(data, allow_nan=False))
         else:
             save(self.out / f"memory-{role}-{index}.json", data)
@@ -303,13 +313,14 @@ class Campaign:
         if mid < limits["primary_median_min"] or low <= limits["primary_lower_strict"]:
             raise ValueError("public automatic replay lost the required speed margin")
         memory = json.loads(self.worker("--replay-memory",str(registry)))
-        incumbent = json.loads((self.out / "memory-primary-0.json").read_text())
+        incumbent = json.loads(self.worker("--replay-incumbent-memory"))
         for name, cap in self.definition["memory_cap"].items():
             if (name not in memory or memory[name] > cap
                     or memory[name] > limits["peak_byte_ratio_max"] * incumbent[name]):
-                raise ValueError(f"public automatic replay lacks comparable {name}")
+                raise ValueError(f"public automatic replay lacks comparable {name}: "
+                                 f"{memory.get(name)} candidate vs {incumbent.get(name)} incumbent")
         print(json.dumps(dict(observed_recipe=solver.last_recipe, errors=metrics, worst=where, wall_ms=elapsed[0],
-                              median=mid,lower=low,peak=memory,pairs=rows,
+                              median=mid,lower=low,peak=memory,incumbent_peak=incumbent,pairs=rows,
                               exclusions="ordered rays and explicit direct"),allow_nan=False))
 
     def worker(self, *extra):
@@ -317,7 +328,10 @@ class Campaign:
         launch = [sys.executable, __file__, "--job", str(args.job), "--backend", args.backend,
                   "--packet", str(args.packet), "--out", str(args.out), "--plan", str(args.plan),
                   "--registry-root", str(args.registry_root), *extra]
-        return subprocess.check_output(launch, text=True, timeout=900)
+        completed = subprocess.run(launch, capture_output=True, text=True, timeout=900)
+        if completed.returncode:
+            raise ValueError(completed.stderr.strip() or f"qualification worker exited {completed.returncode}")
+        return completed.stdout
 
     def decide(self, session_seals, memory_seals):
         record = {**self.definition, "plan":stable_digest(self.definition), "executed_backend":self.args.backend,
@@ -424,6 +438,7 @@ def main():
     modes.add_argument("--memory", nargs=2)
     modes.add_argument("--replay", nargs=2)
     modes.add_argument("--replay-memory", type=Path)
+    modes.add_argument("--replay-incumbent-memory", action="store_true")
     args = parser.parse_args()
     campaign = Campaign(args)
     if args.freeze:
@@ -441,7 +456,10 @@ def main():
         campaign.memory(args.memory[0],int(args.memory[1]))
         return
     if args.replay_memory is not None:
-        campaign.memory("primary", 1, args.replay_memory)
+        campaign.memory("primary", 1, args.replay_memory, report=True)
+        return
+    if args.replay_incumbent_memory:
+        campaign.memory("primary", 0, report=True)
         return
     if args.replay is not None:
         campaign.replay(Path(args.replay[0]), int(args.replay[1]))
