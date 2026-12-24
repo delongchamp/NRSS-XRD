@@ -120,3 +120,122 @@ class PeakProfile:
             masses = [np.diff(np.arctan(2 * grid / width)) / np.pi for grid, width in zip(edges, self.fwhm_Ainv, strict=True)]
             result += fraction * np.einsum("i,j,k->ijk", *masses)
         return result
+
+    def lab_bin_mass(self, x_edges, y_edges, z_edges, *, atol=1e-11, rtol=1e-8, max_subdivisions=120):
+        """Integrate the rotated density on finite reciprocal Cartesian boxes.
+
+        Edges are angular Å⁻¹ offsets from the peak center along the target
+        axes. The integration clips the box in principal coordinates and
+        uses adaptive quadrature in marginal probability coordinates. Missing
+        tails stay unnormalized. An unresolved box raises RuntimeError.
+        """
+        edges = tuple(real_array(e, "lab bin edges") for e in (x_edges, y_edges, z_edges))
+        if any(e.ndim != 1 or len(e) < 2 or np.any(np.diff(e) <= 0) for e in edges):
+            raise ValueError("each finite lab edge vector must be strictly increasing")
+        absolute, relative = real_array([atol, rtol], "lab integral tolerances")
+        if absolute <= 0 or relative <= 0 or type(max_subdivisions) is not int or max_subdivisions < 10:
+            raise ValueError("give positive integral tolerances and max_subdivisions of at least 10")
+        if np.array_equal(self.rotation, np.eye(3)):
+            return self.bin_mass(*edges)
+        result = np.empty(tuple(len(e)-1 for e in edges))
+        for idx in np.ndindex(result.shape):
+            bounds = np.array([e[i:i+2] for e, i in zip(edges, idx, strict=True)])
+            try:
+                parts = []
+                for weight, cauchy, divisor in (
+                    (1-self.lorentzian_fraction, False, np.sqrt(8*np.log(2))),
+                    (self.lorentzian_fraction, True, 2.),
+                ):
+                    if weight > 0:
+                        scale = self.fwhm_Ainv / divisor
+                        parts.append(weight * _rotated_box(
+                            self.rotation, scale, bounds, cauchy, absolute, relative, max_subdivisions,
+                        ))
+                result[idx] = sum(parts)
+            except (ArithmeticError, RuntimeError) as exc:
+                raise RuntimeError(f"reciprocal bin {idx} did not resolve at the requested tolerance: {exc}") from exc
+        return result
+
+
+def _tail(x, cauchy):
+    """Survival probability on the nonnegative half of a symmetric marginal."""
+    from scipy.special import ndtr
+
+    return np.arctan2(1., x)/np.pi if cauchy else ndtr(-x)
+
+
+def _interval_mass(a, b, cauchy):
+    if a >= 0:
+        return _tail(a, cauchy) - _tail(b, cauchy)
+    if b <= 0:
+        return _tail(-b, cauchy) - _tail(-a, cauchy)
+    return 1 - _tail(-a, cauchy) - _tail(b, cauchy)
+
+
+def _weighted_integral(func, lo, hi, breaks, cauchy, absolute, relative, cap):
+    import warnings
+
+    from scipy.integrate import IntegrationWarning, quad
+    from scipy.special import ndtri
+
+    total = 0.
+    for sign, a, b in ((-1, max(0., -hi), -lo), (1, max(0., lo), hi)):
+        if a >= b:
+            continue
+        pa, pb = _tail(b, cauchy), _tail(a, cauchy)
+        if pb <= pa:
+            continue
+        physical = np.asarray(breaks)*sign
+        points = _tail(physical[(physical > a) & (physical < b)], cauchy)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", IntegrationWarning)
+            try:
+                total += quad(lambda p: func(sign*(1/np.tan(np.pi*p) if cauchy else -ndtri(p))),
+                              pa, pb, points=np.unique(points[(points > pa) & (points < pb)]),
+                              epsabs=absolute/2, epsrel=relative, limit=cap)[0]
+            except IntegrationWarning as exc:
+                raise RuntimeError(str(exc)) from exc
+    return total
+
+
+def _rotated_box(rotation, scale, bounds, cauchy, absolute, relative, cap):
+    # Express physical slab constraints in standardized principal coordinates.
+    # Each row with z coefficient nonzero defines affine bounds on z(x,y).
+    rows = rotation * scale
+    corners = np.stack(np.meshgrid(*bounds, indexing="ij"), axis=-1).reshape(-1, 3) @ rotation / scale
+    if not np.isfinite(corners).all() or not np.isfinite(rows).all():
+        raise ArithmeticError("box extends beyond representable principal coordinates")
+    x_min, y_min, _ = corners.min(axis=0)
+    x_max, y_max, _ = corners.max(axis=0)
+    index = rows[:, 2] != 0
+    z_factor = rows[index, 2]
+    yz_slope = -rows[index, 1]/z_factor
+    y_constraints = rows[~index, 1]
+
+    def slice_mass(x):
+        shifted = bounds - rows[:, 0, None]*x
+        intercept = shifted[index]/z_factor[:, None]
+        lower, upper = intercept.min(axis=-1), intercept.max(axis=-1)
+        # All lower/upper pairs must admit a common z, which yields y bounds.
+        a = np.r_[y_constraints, -y_constraints, np.subtract.outer(yz_slope, yz_slope).ravel()]
+        b = np.r_[shifted[~index, 1], -shifted[~index, 0], np.subtract.outer(upper, lower).T.ravel()]
+        if np.any((a == 0) & (b < 0)):
+            return 0.
+        lo = max(y_min, np.max(b[a < 0]/a[a < 0], initial=-np.inf))
+        hi = min(y_max, np.min(b[a > 0]/a[a > 0], initial=np.inf))
+        if lo >= hi:
+            return 0.
+        i, j = np.triu_indices(len(z_factor), 1)
+        usable = yz_slope[i] != yz_slope[j]
+        i, j = i[usable], j[usable]
+        denominator = yz_slope[i] - yz_slope[j]
+        splits = np.r_[(lower[j]-lower[i])/denominator, (upper[j]-upper[i])/denominator]
+
+        def line_mass(y):
+            delta = yz_slope*y
+            a, b = (lower+delta).max(), (upper+delta).min()
+            return max(0., _interval_mass(a, b, cauchy)) if b > a else 0.
+
+        return _weighted_integral(line_mass, lo, hi, splits, cauchy, absolute/8, relative/8, cap)
+
+    return _weighted_integral(slice_mass, x_min, x_max, corners[:, 0], cauchy, absolute/2, relative/2, cap)
