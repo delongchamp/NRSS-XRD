@@ -440,6 +440,12 @@ class LayeredScattering:
             mask = xp.asarray(self.valid).reshape((len(self.valid),) + (1,)*(channels.ndim - 1))
             return xp.where(mask, channels, xp.nan)
 
+    def prepare_azimuth(self, region, **options):
+        """Prepare one coherent motif for weighted independent rotations about lab Z."""
+        from .azimuth import PreparedAzimuth
+
+        return PreparedAzimuth(self, region, **options)
+
     def intensity(self, jones, *, fields=None, coherency=None, analyzer_basis=None):
         """Use fixed Cartesian incident pure or mixed fields and return analyzer intensities."""
         selection = analyzer_reference(analyzer_basis)

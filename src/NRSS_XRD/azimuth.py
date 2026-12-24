@@ -1,0 +1,493 @@
+"""Prepared complex motif sampling for an azimuth distribution about lab Z."""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from .conventions import frozen, real_array
+from .domains import FiniteDomain
+from .harmonics import _grid, _normalize_weights, _synthesize, path_pair_intensity
+from .layered_scattering import LayeredScattering, ScatteringRegion, _attenuated_repeat
+from .optics import atomic_f0
+from .polarization import analyzer_reference, coherency_matrices, outgoing_analyzers, polarization_vectors
+
+
+@dataclass(frozen=True, slots=True)
+class AzimuthResult:
+    """Backend-native analyzer intensities, optional paths, and run provenance."""
+
+    power: object
+    paths: object
+    diagnostics: dict
+
+
+def _rotations(a):
+    c, s = np.cos(a), np.sin(a)
+    r = np.zeros((len(a), 3, 3))
+    r[:, 0, 0] = r[:, 1, 1] = c
+    r[:, 1, 0], r[:, 0, 1], r[:, 2, 2] = s, -s, 1
+    return r
+
+
+def _nodes(values, name):
+    values = real_array(values, name)
+    if values.ndim != 1 or not len(values) or np.any(np.diff(values) <= 0):
+        raise ValueError(f"{name} must be a nonempty increasing vector")
+    return frozen(values)
+
+
+def _stencils(nodes, query, width, node_coordinate=None, query_coordinate=None):
+    width = min(width, len(nodes))
+    offsets = np.searchsorted(nodes, query) - width//2
+    indices = np.clip(offsets, 0, len(nodes)-width)[:, None] + np.arange(width)
+    lhs = nodes[indices] if node_coordinate is None else node_coordinate[indices]
+    rhs = query if query_coordinate is None else query_coordinate
+    numerator = rhs[:, None, None] - lhs[:, None, :]
+    denominator = lhs[:, :, None] - lhs[:, None, :]
+    diag = np.arange(width)
+    numerator = np.broadcast_to(numerator, denominator.shape).copy()
+    denominator[:, diag, diag] = numerator[:, diag, diag] = 1
+    if np.any(denominator == 0):
+        raise ArithmeticError("indistinguishable optical stencil nodes")
+    return indices, np.prod(numerator/denominator, axis=-1)
+
+
+class PreparedAzimuth:
+    """A fixed beam, stack, detector, and motif with editable domain and weights.
+
+    Optical samples are complex local path form factors on a Cartesian product
+    of outgoing unit-vector components (k_y, k_z) in the forward hemisphere,
+    and an odd periodic grid of spins about the laboratory surface normal.
+    Exact detector fields, domain phases and elastic factors are applied at
+    query points. A region's origin stays fixed while its motif and domain spin.
+
+    The optional ``elastic_terms`` mapping gives an element and one real weight
+    per motif site. Its isotropic correction is the weight times
+    f0(|external q|) - f0(elastic_reference_Ainv), before site occupancy.
+    Supply contrast at that reference, including any optical-mean subtraction.
+    Creating a new instance after changing the stack, energy, motif, beam or
+    optical nodes establishes a new table. Use release() to free this table.
+    """
+
+    def __init__(self, plan, region, *, optical_u=None, optical_v=None, optical_spins=49,
+                 stencil=8, coordinates="direction", elastic_terms=None, elastic_reference_Ainv=None):
+        if not isinstance(plan, LayeredScattering) or not isinstance(region, ScatteringRegion):
+            raise TypeError("a layered plan and one coherent region are required")
+        if (type(optical_spins) is not int or optical_spins < 3 or optical_spins % 2 != 1
+                or type(stencil) is not int or stencil < 2):
+            raise ValueError("use an odd optical spin count of at least three and stencil of at least two")
+        if coordinates not in ("direction", "normal"):
+            raise ValueError("coordinates must be direction or normal")
+        if (optical_u is None) != (optical_v is None):
+            raise ValueError("supply both optical direction axes or neither")
+        self.plan, self.region = plan, region
+        self.backend = plan.backend
+        self._names = tuple(layer.name for layer in plan.stack.layers)
+        if region.layer not in self._names:
+            raise ValueError(f"unknown optical layer {region.layer!r}")
+        self._index = self._names.index(region.layer)
+        self._local = region._positions - region.origin_A
+        self._contrast = region._contrast
+        self._spins, self._stencil, self._coordinates = optical_spins, stencil, coordinates
+        self._u = None if optical_u is None else _nodes(optical_u, "optical_u")
+        self._v = None if optical_v is None else _nodes(optical_v, "optical_v")
+        if self._u is not None and (self._v[0] <= 0 or np.max(self._u**2)+self._v[-1]**2 >= 1):
+            raise ValueError("optical directions must lie above the surface in the forward hemisphere")
+        self._terms = tuple((key, frozen(real_array(value, "elastic term")))
+                            for key, value in (elastic_terms or {}).items())
+        if any(value.shape != (region.motif_size,) for _, value in self._terms):
+            raise ValueError("each elastic term needs one weight per site")
+        self._reference = elastic_reference_Ainv
+        if self._terms:
+            self._reference = float(real_array(elastic_reference_Ainv, "elastic_reference_Ainv"))
+            if self._reference < 0:
+                raise ValueError("elastic reference momentum must be nonnegative")
+        self._reference_f0 = [atomic_f0(key, self._reference) for key, _ in self._terms]
+        self._table = self._normal = None
+        self._builds = self._uses = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def release(self):
+        """Drop the resident optical table, retaining the input configuration."""
+        self._table = self._normal = None
+
+    def _plan(self, rays, *, recipe="compact"):
+        p = self.plan
+        return LayeredScattering(p.stack, p.energy_eV, p.k_in, rays, backend=p.backend.name,
+                                  device=p.backend.device, recipe=recipe,
+                                  trial_workspace_bytes=p.trial_workspace_bytes)
+
+    def _slopes(self, p):
+        xp = self.backend.xp
+        sign = xp.asarray([1., -1.])
+        hin = xp.stack([m.depth_wave_number_Ainv[..., self._index] for m in p._modes_in])
+        hout = xp.stack([m.depth_wave_number_Ainv[:, self._index] for m in p._modes_rev], axis=1)
+        return hout, hout[..., None]*sign, hin[:, None]*sign
+
+    def _domain_geometry(self, domain):
+        if domain is None:
+            return np.zeros(3), np.eye(3), (1, 1, 1)
+        return (self.region.rotation @ domain.origin_A, self.region.rotation @ domain.repeat_vectors_A,
+                tuple(map(int, domain.repeats)))
+
+    def _check_depths(self, p, domain):
+        origin, vectors, counts = self._domain_geometry(domain)
+        ends = -vectors[2] * (np.array(counts, dtype=float)-1)
+        near = -(self.region._positions[:, 2].max()+origin[2]) + np.minimum(0, ends).sum()
+        far = -(self.region._positions[:, 2].min()+origin[2]) + np.maximum(0, ends).sum()
+        # Validate the entire repeated domain with the public field bounds.
+        p._incident_fields(self.region.layer, np.array([near, far]), paths=True)
+        _, ho, hi = self._slopes(p)
+        depth = -self.region.origin_A[2]
+        exertion = max(abs(near-depth), abs(far-depth), np.max(abs(self._local[:, 2])))
+        return ((float(abs(ho.imag).max()) + float(abs(hi.imag).max()))*exertion < 100
+                and self._origin_valid(p, depth))
+
+    def _origin_valid(self, p, depth):
+        try:
+            p._incident_fields(self.region.layer, np.array([depth]), paths=True)
+        except ValueError:
+            return False
+        return True
+
+    def _f0(self, p):
+        if not self._terms:
+            return None
+        q = np.linalg.norm(p.q_lab_Ainv, axis=-1)
+        return np.stack([atomic_f0(key, q)-reference
+                         for (key, _), reference in zip(self._terms, self._reference_f0, strict=True)], axis=1)
+
+    def _form(self, p, angles):
+        xp = self.backend.xp
+        depth = xp.asarray(-self._local[:, 2])
+        _, ho, hi = self._slopes(p)
+        xy = xp.asarray((_rotations(angles) @ self._local.T)[:, :2].transpose(1, 0, 2).copy()).reshape(2, -1)
+        phase = xp.exp(-1j*(xp.asarray(p.q_lab_Ainv[:, :2]) @ xy)).reshape(len(p.valid),len(angles),-1)
+        components = [self._contrast.reshape(-1, 9), *(w[:, None] for _, w in self._terms)]
+        packed = xp.asarray(np.column_stack(components)*self.region._occupancy[:, None])
+        packing = xp.exp(1j*hi[..., None]*depth)[..., None] * packed
+        packing = packing.transpose(2, 0, 1, 3).reshape(len(depth), -1)
+        out = xp.empty((*phase.shape[:2], 2, 2, 2, 2, packed.shape[-1]), dtype=xp.complex128)
+        for b, u in ((0,0),(0,1),(1,0),(1,1)):
+            rephase = xp.exp(1j*ho[:, b, u, None]*depth)
+            values = (phase*rephase[:, None]) @ packing
+            out[:, :, b, :, u] = values.reshape(*phase.shape[:2], 2, 2, packed.shape[-1])
+        return out
+
+    def _workspace(self):
+        memory = self.plan.trial_workspace_bytes
+        if self.backend.name == "cupy":
+            memory = min(memory, int(.65*self.backend.xp.cuda.runtime.memGetInfo()[0]))
+        return memory
+
+    def _form_bytes(self):
+        return 64*(self.region.motif_size + 16*(9+len(self._terms)))
+
+    def _tile(self, angles, recipe):
+        resident = 0 if self._table is None else self._table.nbytes
+        if recipe == "direct":
+            per_ray = len(angles)*self._form_bytes()
+        else:
+            per_ray = (self._spins+4)*self._form_bytes()+4*16*16*len(angles)
+        return max(1, (self._workspace()-resident)//per_ray)
+
+    def _build(self):
+        if self._table is not None:
+            return
+        if self._u is None:
+            raise ValueError("sampled recipes require explicit optical direction nodes")
+        angles = _grid(self._spins)
+        u, v = np.meshgrid(self._u, self._v, indexing="ij")
+        axes = np.column_stack((np.sqrt(1-u.ravel()**2-v.ravel()**2),u.ravel(),v.ravel()))
+        width = 9+len(self._terms)
+        need = len(axes)*self._spins*16*width*16
+        available = self._workspace()-need
+        per_ray = len(angles)*self._form_bytes()
+        if available < per_ray:
+            raise MemoryError("optical table exceeds the trial workspace")
+        xp = self.backend.xp
+        table = xp.empty((len(axes),self._spins,2,2,2,2,width), dtype=xp.complex128)
+        tile = max(1,available//per_ray)
+        for start in range(0,len(axes),tile):
+            part = slice(start,start+tile)
+            value = self._form(self._plan(axes[part]),angles)
+            if not bool(xp.all(xp.isfinite(value))):
+                raise ArithmeticError("nonfinite local optical form")
+            table[part] = value
+        self._normal = self.backend.to_host(self._slopes(self._plan(axes[:len(self._v)]))[0])
+        self._table = table.reshape(len(self._u),len(self._v),*table.shape[1:])
+        self._builds += 1
+
+    def _interpolate(self, p):
+        xp = self.backend.xp
+        u, v = p.k_out[:, 1:].T
+        ix, wx = _stencils(self._u,u,self._stencil)
+        result = xp.zeros((len(u), *self._table.shape[2:]), dtype=xp.complex128)
+        normal = self.backend.to_host(self._slopes(p)[0]) if self._coordinates == "normal" else None
+        for b in range(2):
+            iz, wz = _stencils(self._v, v, self._stencil,
+                              None if normal is None else self._normal[:, b],
+                              None if normal is None else normal[:, b])
+            for j in range(ix.shape[1]):
+                for k in range(iz.shape[1]):
+                    weight = xp.asarray(wx[:,j]*wz[:,k]).reshape((-1,1,1,1,1,1))
+                    result[:, :, b] += self._table[ix[:,j],iz[:,k],:,b]*weight
+        return result
+
+    def _optics(self, p, local, angles):
+        xp = self.backend.xp
+        f0 = self._f0(p)
+        tensor = local[..., :9].reshape(*local.shape[:-1],3,3)
+        if f0 is not None:
+            elastic = xp.einsum("rm...e,re->rm...",local[...,9:],xp.asarray(f0))
+            tensor = tensor + elastic[..., None, None]*xp.eye(3)
+        rot = xp.asarray(_rotations(angles))
+        inc, rev = p._fields(self.region.layer, np.array([-self.region.origin_A[2]]), paths=True)
+        field_out = xp.einsum("rbuq,mqi->rmbui",rev[0],rot)
+        field_in = xp.einsum("avq,mqj->mavj",inc[0],rot)
+        projected = xp.einsum("rmbui,rmbauvij,mavj->rmbauv",field_out,tensor,field_in,optimize=True)
+        origin = xp.exp(-1j*(xp.asarray(p.q_lab_Ainv[:, :2]) @ xp.asarray(self.region.origin_A[:2])))
+        return projected*origin[:,None,None,None,None,None]
+
+    def _lattice(self, p, angles, domain):
+        xp = self.backend.xp
+        origin, cell, counts = self._domain_geometry(domain)
+        _, ho, hi = self._slopes(p)
+        hz = ho[:,None,:,None,:,None]+hi[None,None,None,:,None,:]
+        rot = _rotations(angles)
+        qxy = xp.asarray(p.q_lab_Ainv[:, :2])
+        def phase(vector):
+            xy = qxy @ xp.asarray((rot@vector)[:, :2]).T
+            return -1j*(xy[...,None,None,None,None]+hz*vector[2])
+        anchor = phase(origin)
+        shape = 1.
+        for axis, number in enumerate(counts):
+            if number > 1:
+                z = phase(cell[:, axis])
+                flip = z.real > 0
+                shape = shape * _attenuated_repeat(xp,xp.where(flip,-z,z),number)
+                anchor = anchor + xp.where(flip,(number-1)*z,0.)
+        return xp.exp(anchor)*shape
+
+    def _explicit_paths(self, p, angles, domain):
+        # Use independently anchored compact solves when local phases would be
+        # poorly scaled or the motif anchor is outside the host.
+        xp = self.backend.xp
+        dynamic = self._f0(p)
+        if dynamic is not None:
+            weights = np.column_stack([weight for _, weight in self._terms])
+        paths = []
+        for iray, ray in enumerate(p.k_out):
+            pp = self._plan(ray)
+            changes = 0 if dynamic is None else (weights@dynamic[iray])[:,None,None]*np.eye(3)
+            tensors = self._contrast + changes
+            ray_paths = []
+            for r in _rotations(angles):
+                pose = r @ self.region.rotation
+                g = ScatteringRegion(self.region.layer, self._local @ self.region.rotation,
+                                     self.region.rotation.T @ tensors @ self.region.rotation,
+                                     rotation=pose, origin_A=self.region.origin_A,
+                                     occupancy=self.region._occupancy)
+                object.__setattr__(g, "domain", domain)
+                ray_paths.append(pp.jones(g,return_paths=True)[0])
+            paths.append(xp.stack(ray_paths))
+        return xp.stack(paths)
+
+    def _channels(self, p, fields, coherency, analyzer):
+        if (fields is None) == (coherency is None):
+            raise ValueError("provide exactly one of fields or coherency")
+        if fields is not None:
+            incoming = (polarization_vectors(p.k_in,fields) @ p.incoming_basis.T)[:,None,:]
+        else:
+            density = p.incoming_basis @ coherency_matrices(p.k_in,coherency) @ p.incoming_basis.T
+            values, vectors = np.linalg.eigh(density)
+            incoming = vectors.swapaxes(-1,-2)*np.sqrt(np.maximum(0,values))[...,None]
+        basis, _ = outgoing_analyzers(p.k_in,p.k_out,analyzer_reference(analyzer),default="surface")
+        return self.backend.xp.asarray(incoming), self.backend.xp.asarray(basis@p.outgoing_basis.swapaxes(-1,-2))
+
+    def _dense(self, paths, w, inc, rev):
+        xp = self.backend.xp
+        signal = xp.einsum("rcb,rmba,eka->rmcek",rev,paths.sum(axis=(-2,-1)),inc,optimize=True)
+        return xp.einsum("rm,rmcek->rce",w,abs(signal)**2)
+
+    def _exact(self,p,angles,w,domain,channels,return_paths):
+        xp = self.backend.xp
+        inc, rev = channels
+        stable = self._check_depths(p,domain)
+        resident = 0 if self._table is None else self._table.nbytes
+        per_spin = self._form_bytes()
+        available = self._workspace()-resident
+        # The output requested by the caller is separate from trial workspace.
+        # Tile both axes when the direct audit or a fallback outgrows the trial.
+        rays = max(1,available//(per_spin*len(angles)))
+        powers, path_tiles = [], []
+        for start in range(0,len(p.valid),rays):
+            ids = slice(start,start+rays)
+            part = p if len(p.valid) <= rays else self._plan(p.k_out[ids])
+            block = max(1,available//(per_spin*len(part.valid)))
+            total = xp.zeros((len(part.valid),2,len(inc)),dtype=xp.float64)
+            pieces = []
+            for m in range(0,len(angles),block):
+                spins = angles[m:m+block]
+                if stable:
+                    current = self._form(part,spins)
+                    paths = self._optics(part,current,spins)*self._lattice(part,spins,domain)
+                else:
+                    paths = self._explicit_paths(part,spins,domain)
+                total += self._dense(paths,w[ids,m:m+block],inc,rev[ids])
+                if return_paths:
+                    pieces.append(paths)
+            powers.append(total)
+            if return_paths:
+                path_tiles.append(xp.concatenate(pieces,axis=1))
+        return xp.concatenate(powers), xp.concatenate(path_tiles) if return_paths else None, 0., "direct"
+
+    def _evaluate(self, p, angles, w, domain, channels, recipe, return_paths=False):
+        xp = self.backend.xp
+        inc, rev = channels
+        if recipe == "direct" or not self._check_depths(p,domain):
+            return self._exact(p,angles,w,domain,channels,return_paths)
+        lattice = self._lattice(p,angles,domain)
+        sampled = self._interpolate(p)
+        n = self._spins
+        modes = np.arange(-(n//2),n//2+1)
+        coeff = xp.fft.fftshift(xp.fft.fft(sampled.reshape(len(p.valid),n,-1,1),axis=1),axes=1)/n
+        # Lab tensor rotation adds two signed modes at either end of the
+        # local form spectrum. Contract fields before dense reconstruction.
+        target = _grid(n+4)
+        local = _synthesize(xp,coeff,modes,target).reshape(len(p.valid),len(target),*sampled.shape[2:])
+        optics = self._optics(p,local,target)
+        if recipe == "sparse":
+            coeff = xp.fft.fftshift(xp.fft.fft(optics.reshape(len(p.valid),len(target),16,1),axis=1),axes=1)/len(target)
+            signed = np.arange(-(len(target)//2),len(target)//2+1)
+            phase = _synthesize(xp,coeff,signed,angles).reshape(len(p.valid),len(angles),2,2,2,2)
+            return self._dense(phase*lattice,w,inc,rev), None, 0., recipe
+        opt = xp.einsum("rcb,rmbauv,eka->rmcekbauv",rev,optics,inc,optimize=True)
+        streams = opt.shape[2:5]
+        opt = opt.reshape(len(p.valid),len(target),-1,16)
+        lat = xp.broadcast_to(lattice,(len(p.valid),len(angles),2,2,2,2)).reshape(len(p.valid),len(angles),1,16)
+        lat = xp.broadcast_to(lat,(len(p.valid),len(angles),opt.shape[2],16))
+        result = path_pair_intensity(opt,lat,angles,weights=w,backend=self.backend.name,
+                                     device=self.backend.device,workspace_bytes=p.trial_workspace_bytes)
+        return result.power.reshape(len(p.valid),*streams).sum(axis=-1), None, result.imaginary_peak, recipe
+
+    def run(self, azimuth_rad, *, weights=None, domain=None, fields=None, coherency=None, analyzer_basis=None,
+            recipe="direct", tolerance=None, check_rays=None, return_paths=False):
+        """Integrate independent azimuth states with explicit angular nodes and weights.
+
+        Domains retain coherent path phases. Weights can be common or one row
+        per detector ray. Power axes are (ray, analyzer, incident state).
+        ``direct`` uses exact motif phases on every requested node. Sampled modes
+        require a peak-relative tolerance and independent same-grid ray checks.
+        Default checks include up to nine spread points and coordinate extrema.
+        Supply ``check_rays`` for a denser audit. The audit does not prove convergence
+        between rays or of the supplied azimuth quadrature. An unsupported tile,
+        over-budget check, or unavailable table falls back to exact evaluation.
+        ``harmonic`` reduces sampled power only. Requesting complex paths selects
+        exact reconstruction with trailing axes (azimuth,b,a,u,v).
+        """
+        angles = real_array(azimuth_rad,"azimuth_rad")
+        if angles.ndim != 1 or not len(angles):
+            raise ValueError("azimuth_rad must be a nonempty vector")
+        if recipe not in ("direct","sparse","harmonic","auto"):
+            raise ValueError("unknown azimuth recipe")
+        if domain is None:
+            domain = self.region.domain
+        elif not isinstance(domain,FiniteDomain):
+            raise TypeError("domain must be a FiniteDomain")
+        if recipe in ("sparse","harmonic"):
+            tolerance = float(real_array(tolerance,"tolerance"))
+            if tolerance < 0:
+                raise ValueError("tolerance must be nonnegative")
+        if check_rays is not None:
+            raw_checks = np.asarray(check_rays)
+            if (raw_checks.ndim != 1 or not raw_checks.size or raw_checks.dtype.kind not in "iu"
+                    or np.any(raw_checks < 0) or np.any(raw_checks >= len(self.plan.valid))):
+                raise ValueError("check_rays must identify detector ray indices")
+        use = recipe if recipe in ("sparse","harmonic") and not return_paths else "direct"
+        reasons = {}
+        if return_paths and recipe in ("sparse","harmonic"):
+            reasons["complex output"] = 0
+        xp = self.backend.xp
+        valid = np.flatnonzero(self.plan.valid)
+        cold = self._table is None
+        counts = {}
+        with self.backend.context():
+            w = _normalize_weights(xp,weights,len(self.plan.valid),len(angles))
+            w = xp.broadcast_to(w,(len(self.plan.valid),len(angles)))
+            inc, rev = self._channels(self.plan,fields,coherency,analyzer_basis)
+            power = xp.full((len(self.plan.valid),2,len(inc)),xp.nan)
+            paths = (xp.full((len(self.plan.valid),len(angles),2,2,2,2),xp.nan,dtype=xp.complex128)
+                     if return_paths else None)
+            observed = imag = 0.
+            checks = 0
+            resource = (MemoryError, ArithmeticError)
+            if self.backend.name == "cupy":
+                resource += (xp.cuda.memory.OutOfMemoryError,)
+            if use != "direct" and len(valid):
+                try:
+                    self._build()
+                except resource as exc:
+                    use = "direct"
+                    reasons[type(exc).__name__] = len(valid)
+            # Check actual sparse output at the supplied positional nodes.
+            tile = self._tile(angles,use)
+            for start in range(0,len(valid),tile):
+                ids = valid[start:start+tile]
+                p = self._plan(self.plan.k_out[ids])
+                arm = use
+                uv = p.k_out[:,1:]
+                if arm != "direct" and (np.any(p.k_out[:,0] <= 0) or
+                    np.any(uv < np.array([self._u[0],self._v[0]])-2e-15) or
+                    np.any(uv > np.array([self._u[-1],self._v[-1]])+2e-15)):
+                    arm = "direct"
+                    reasons["outside optical support"] = reasons.get("outside optical support",0)+len(ids)
+                if arm == "direct":
+                    values, pp, residue, actual = self._evaluate(p,angles,w[ids],domain,(inc,rev[ids]),arm,return_paths)
+                else:
+                    try:
+                        values, pp, residue, actual = self._evaluate(p,angles,w[ids],domain,(inc,rev[ids]),arm)
+                    except resource as exc:
+                        actual, values = "direct", None
+                        reason = type(exc).__name__
+                    else:
+                        reason = "unstable local phase anchor"
+                    if actual != "direct":
+                        test = (np.unique(np.r_[np.linspace(0,len(ids)-1,min(9,len(ids)),dtype=int),
+                                                np.argmin(uv,axis=0),np.argmax(uv,axis=0)])
+                                if check_rays is None else np.flatnonzero(np.isin(ids,raw_checks)))
+                        if len(test):
+                            target = self._plan(p.k_out[test])
+                            oracle = self._evaluate(target,angles,w[ids[test]],domain,(inc,rev[ids[test]]),"direct")[0]
+                            peak = xp.maximum(xp.max(abs(oracle),axis=0),np.finfo(float).tiny)
+                            error = float(xp.max(abs(values[test]-oracle)/peak))
+                            observed = max(observed,error)
+                            checks += len(test)
+                        else:
+                            error = np.inf
+                        if not np.isfinite(error) or error > tolerance:
+                            actual, values, reason = "direct", None, "independent ray check exceeded tolerance"
+                    if actual == "direct":
+                        reasons[reason] = reasons.get(reason,0)+len(ids)
+                        if values is None:
+                            values, pp, residue, actual = self._evaluate(p,angles,w[ids],domain,(inc,rev[ids]),actual)
+                power[ids] = values
+                if paths is not None:
+                    paths[ids] = pp
+                counts[actual] = counts.get(actual,0)+len(ids)
+                imag = max(imag,residue)
+        self._uses += 1
+        return AzimuthResult(power,paths,{
+            "requested_recipe":recipe,"executed_rays":counts,"fallbacks":reasons,
+            "angular_nodes":len(angles),"optical_nodes":None if self._u is None else
+            (len(self._u),len(self._v),self._spins),"coordinates":self._coordinates,
+            "checked_rays":checks,"peak_channel_error":observed if checks else None,
+            "imaginary_peak":imag,"table_bytes":0 if self._table is None else self._table.nbytes,
+            "table_builds":self._builds,"uses":self._uses,"cold":cold,
+            "backend":self.backend.name,"device":self.backend.device,
+        })
