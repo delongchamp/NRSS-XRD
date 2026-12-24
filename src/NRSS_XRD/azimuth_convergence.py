@@ -124,7 +124,7 @@ def _optical_checks(prepared, angles, weights, common, recipe, reference, challe
         trial = prepared if axis == "base" else prepared.plan.prepare_azimuth(
             prepared.region, optical_u=uu, optical_v=vv, optical_spins=mm, stencil=prepared._stencil,
             coordinates=prepared._coordinates, elastic_terms=dict(prepared._terms),
-            elastic_reference_Ainv=prepared._reference,
+            elastic_reference_Ainv=prepared._reference, lattice_cache=prepared.lattice_cache,
         )
         try:
             result = trial._run(angles, weights=weights, recipe=recipe, tolerance=tol,
@@ -138,12 +138,17 @@ def _optical_checks(prepared, angles, weights, common, recipe, reference, challe
         if base is not None:
             row["change_from_base"] = _difference(values, base[1], valid)
         attempts[axis] = row
-        if (result.diagnostics["executed_rays"].get(recipe, 0) != int(valid.sum())
+        if result.diagnostics["fallbacks"].get("lattice cache unavailable", 0):
+            diagnostics.setdefault("optical_fallback", f"{axis} lattice cache unavailable")
+        elif (result.diagnostics["executed_rays"].get(recipe, 0) != int(valid.sum())
                 or not _passes(row["same_grid"], tol / 2)
                 or not _passes(row["shifted_direct"], total_tol)):
             diagnostics.setdefault("optical_fallback", f"{axis} optical check failed")
         if axis == "base":
             base = result, values
+    diagnostics["checked_recipes"] = {
+        axis: row["execution"]["executed_rays"] for axis, row in attempts.items() if "execution" in row
+    }
     if "optical_fallback" in diagnostics:
         return None
     for axis, row in attempts.items():

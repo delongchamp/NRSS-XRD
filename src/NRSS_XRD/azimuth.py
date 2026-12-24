@@ -588,6 +588,9 @@ class PreparedAzimuth:
                         reason = type(exc).__name__
                     else:
                         reason = "unstable local phase anchor"
+                    if arm == "harmonic_cached" and actual == "harmonic":
+                        key = "lattice cache unavailable"
+                        reasons[key] = reasons.get(key, 0) + len(ids)
                     if actual != "direct":
                         test = (np.unique(np.r_[np.linspace(0,len(ids)-1,min(9,len(ids)),dtype=int),
                                                 np.argmin(uv,axis=0),np.argmax(uv,axis=0)])

@@ -122,8 +122,80 @@ def test_lattice_moment_cache():
     check_cache("numpy")
 
 
+def check_refined_cache(backend, monkeypatch):
+    p, g, _ = setup(backend)
+    opts = dict(optical_u=np.linspace(-.16, .17, 13), optical_v=[.009, .011, .013],
+                optical_spins=27, stencil=11)
+    ell = .6*p.incoming_basis[0] + .8j*p.incoming_basis[1]
+    density = .73*np.outer(p.incoming_basis[0], p.incoming_basis[0]) + .27*np.outer(ell, ell.conj())
+
+    def shifted(a):
+        return 1 + .5*np.cos(a-.71) + .2*np.sin(2*a)
+
+    weights = dict(texture=shifted, density_bandwidth=2, start_rad=.31)
+    with LatticeMomentCache() as cache, p.prepare_azimuth(g, lattice_cache=cache, **opts) as prepared:
+        for state in (dict(fields=p.incoming_basis[[1]]), dict(coherency=density, analyzer_basis=[0, 1, .3])):
+            before = cache.info()
+            result = prepared.average(recipe="harmonic_cached", **state, **weights)
+            assert result.diagnostics["requested_recipe"] == "harmonic_cached"
+            assert result.diagnostics["returned_rays"] == {"harmonic_cached": 3}
+            assert result.diagnostics["checked_recipes"] == dict.fromkeys(
+                ("base", "spin", "detector_u", "detector_v", "joint"), {"harmonic_cached": 3}
+            )
+            first = cache.info()
+            assert first["builds"] > before["builds"]
+            warm = prepared.average(recipe="harmonic_cached", **state, **weights)
+            assert cache.info()["hits"] > first["hits"] and cache.info()["builds"] == first["builds"]
+            for recipe in ("direct", "sparse"):
+                reference = prepared.average(recipe=recipe, **state, **weights)
+                np.testing.assert_allclose(p.backend.to_host(warm.power), p.backend.to_host(reference.power),
+                                           rtol=1e-9, atol=1e-11)
+        state = dict(fields=p.incoming_basis[[0]])
+        paths = prepared.run([0., .73], **state, recipe="harmonic_cached", tolerance=1e-6, return_paths=True)
+        assert paths.diagnostics["executed_rays"] == {"direct": 3}
+        assert paths.paths.shape == (4, 2, 2, 2, 2, 2)
+
+        cls = type(prepared)
+        original = cls._run
+        for axis, shape in zip(("spin", "detector_u", "detector_v", "joint"),
+                               ((13, 3, 41), (25, 3, 27), (13, 5, 27), (25, 5, 41)), strict=True):
+            temporary = []
+
+            def fail_axis(self, *args, **kwargs):
+                result = original(self, *args, **kwargs)
+                if kwargs.get("recipe") != "harmonic_cached":
+                    return result
+                if self is not prepared:
+                    temporary.append(self)
+                if result.diagnostics["optical_nodes"] == shape:
+                    result.power[p.valid] *= 1.01
+                return result
+
+            with monkeypatch.context() as patch:
+                patch.setattr(cls, "_run", fail_axis)
+                fallback = prepared.average(recipe="harmonic_cached", **state)
+            assert fallback.diagnostics["optical_fallback"] == f"{axis} optical check failed"
+            assert fallback.diagnostics["returned_rays"] == {"direct": 3}
+            assert len(temporary) == 4 and all(trial._table is None for trial in temporary)
+            assert prepared._table is not None and cache.info()["resident_bytes"] > 0
+
+    for size, reason in ((1, "base lattice cache unavailable"), (150000, None)):
+        with LatticeMomentCache(size) as cache, p.prepare_azimuth(g, lattice_cache=cache, **opts) as prepared:
+            result = prepared.average(recipe="harmonic_cached", **state)
+            assert result.diagnostics.get("optical_fallback") == reason
+            assert result.diagnostics["returned_rays"] == {("direct" if reason else "harmonic_cached"): 3}
+            assert cache.info()["resident_bytes"] <= size
+            if reason is None:
+                assert cache.info()["evictions"] > 0
+
+
+def test_continuous_refined_cache(monkeypatch):
+    check_refined_cache("numpy", monkeypatch)
+
+
 @pytest.mark.gpu
-def test_continuous_and_cached_cuda():
+def test_continuous_and_cached_cuda(monkeypatch):
     assert resolve_backend("cupy").device is not None
     check_controller("cupy")
     check_cache("cupy")
+    check_refined_cache("cupy", monkeypatch)
