@@ -3,7 +3,7 @@ Layered grazing diffraction
 
 ``LayerStack`` represents a lossless ambient, finite films in order of increasing depth, and a semi-infinite substrate. Laboratory Z points out of the sample. Bulk permittivity may be isotropic or uniaxial with its axis normal to the surface. Supply optical constants independently of the atomic response. The ``index_decrement`` quantity represents :math:`\delta+i\beta`, which the solver converts to :math:`n=1-\delta+i\beta` under the :math:`e^{-i\omega t}` convention. Elevations are in degrees measured from the surface. The solver uses the limiting propagation constant when the lossless normal wave number is exactly zero.
 
-``LayeredScattering`` evaluates both incident and reciprocal exit fields. The Jones matrix uses outgoing surface s/p and incident surface s/p. Its four complex paths use a common laboratory origin and add coherently. Group regions in a tuple to keep interfering sites in distinct layers. Site positions must fit their assigned layers. ``ScatteringRegion.from_crystal`` can place finite repeats explicitly with a rigid rotation and translation. You supply the reduced electron contrast after subtracting the background represented by the bulk optical model.
+``LayeredScattering`` evaluates both incident and reciprocal exit fields. The Jones matrix uses outgoing surface s/p and incident surface s/p. Its four complex paths use a common laboratory origin and add coherently. Group regions in a tuple to keep interfering sites in distinct layers. Site positions must fit their assigned layers. ``ScatteringRegion.from_crystal`` can place compact finite repeats with a rigid rotation and translation. You supply the reduced electron contrast after subtracting the background represented by the bulk optical model.
 
 Use ``population`` or ``layered_panel`` to average independent grains or center depths after summing each grain's coherent paths and forming its intensity. ``layered_panel`` uses the physical panel rays, masks exits at or below the surface and reports specular reflectivity separately. Its outputs retain analyzed intensity, ``analyzer_basis_xyz`` and the incident field labels. The DWBA result already includes attenuation through the layer fields. Use ``straight_path_absorption`` when evaluating a separate Born model.
 
@@ -50,12 +50,64 @@ The default is ``recipe="direct"``. Half spaces, over-budget workspaces and
 allocation failures use sitewise evaluation. ``trial_workspace_bytes`` sets
 the admission estimate for the trial. It defaults to 256 MiB. The native
 solver's ``last_recipe`` identifies the most recent Jones route, including
-any fallback. Crystal regions retain their immutable motif and repeat
-definition in addition to the placed site arrays.
+any fallback. Crystal regions retain their immutable motif and repeat definition. The placed
+site arrays are expanded on demand by ``materialize(max_bytes=...)``.
 
 A qualified local Jones scope can be read using ``recipe="auto"`` with a
 ``recipe_registry`` on ``LayeredScattering``. A match requires the same
 stack and response, sites, ray list and incident direction, output path
 axes, workspace budget, backend, build and runtime. A missing or stale
-entry uses the sitewise solver. Full panel execution uses the explicit
-recipe argument and has its own measurement scope.
+entry uses the sitewise solver. Panels accept the same registry for exact Jones tiles. Their attributes
+report the mix of actually executed routes. Full-panel qualification
+requires timings at the full public panel boundary.
+
+Finite repeats and azimuth sampling
+----------------------------------
+
+``recipe="compact"`` evaluates exact coherent finite sums for each path,
+including the complex normal momentum of oblique translations. It keeps
+only the motif and the domain definition resident. Compare against
+``recipe="translations"`` for bounded explicit repeats or ``recipe="direct"``
+for the expanded sitewise reference. ``return_paths=True`` preserves both
+incident and reciprocal path axes.
+
+A prepared azimuth calculation models independent grains spinning about
+lab Z from the motif's declared pose, with a fixed laboratory incident
+field and a fixed detector. Use explicit azimuth nodes and nonnegative
+weights. Each grain's finite domain and each motif site rotate with it.
+Average the powers of distinct prepared poses using their population
+fractions. A coherent sum of sites belongs in the motif itself.
+
+.. code-block:: python
+
+   with solver.prepare_azimuth(grain, optical_u=[-.04, 0, .04],
+                               optical_v=np.linspace(.004, .015, 9),
+                               optical_spins=49, coordinates="normal") as prepared:
+       spins = 2*np.pi*(np.arange(129)+0.3)/129
+       exact = prepared.run(spins, fields=beam.fields([0.]))
+       sampled = prepared.run(spins, fields=beam.fields([0.]),
+                              recipe="sparse", tolerance=1e-6)
+       print(sampled.diagnostics)
+
+Detector nodes are components of a forward outgoing unit vector.
+``coordinates="normal"`` interpolates the depth-dependent part in each
+exit polarization's complex normal momentum. Prepare a new table after
+changing optics, energy, beam, rays, motif or the sampling grid. Domain
+and population weights can change between runs. Grouped ``elastic_terms``
+apply neutral-atom factors at the exact external momentum, relative to the
+contrast supplied at ``elastic_reference_Ainv``.
+
+``recipe="harmonic"`` reduces the power of the same optical interpolant
+using signed, weighted discrete path-pair moments. This identity preserves
+the intended angular quadrature. Optical interpolation and the quadrature
+still require independent convergence checks. The sparse and harmonic
+methods need an explicit tolerance. An out-of-support tile, a workspace
+failure or a failed check uses exact evaluation and reports the reason.
+Complex path requests also use exact evaluation. The prepared operation's
+``recipe="auto"`` selects exact evaluation. Use the explicit methods to
+measure table setup, edited solves and actual fallback costs.
+
+.. autoclass:: NRSS_XRD.PreparedAzimuth
+   :members: run, release
+
+.. autofunction:: NRSS_XRD.path_pair_intensity

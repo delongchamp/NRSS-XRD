@@ -7,7 +7,7 @@ from NRSS_XRD import tutorials
 
 def test_tutorials_packaged_copy_and_replace(tmp_path):
     files = tutorials.copy(tmp_path)
-    assert len(files) == 9 and tuple(path.name for path in files) == tutorials.list()
+    assert len(files) == 10 and tuple(path.name for path in files) == tutorials.list()
     for i, path in enumerate(files):
         assert path.name.startswith(f"{i:02d}-")
         lesson = json.loads(path.read_text())

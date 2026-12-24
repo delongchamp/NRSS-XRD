@@ -1,4 +1,4 @@
-"""Execute the nine installed lessons in clean kernels and writable working directories."""
+"""Execute the installed lessons in clean kernels and writable working directories."""
 
 import argparse
 import json
@@ -17,7 +17,10 @@ from NRSS_XRD import tutorials
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--lesson", action="append", choices=tuple(f"{i:02d}" for i in range(9)))
+    lessons = tutorials.list()
+    lesson_ids = tuple(name.split("-", 1)[0] for name in lessons)
+    assert lesson_ids == tuple(f"{i:02d}" for i in range(len(lessons)))
+    parser.add_argument("--lesson", action="append", choices=lesson_ids)
     parser.add_argument("--html", action="store_true", help="Also render HTML using nbconvert")
     args = parser.parse_args()
     if args.html:
@@ -26,7 +29,7 @@ def main():
     destination = args.output.resolve()
     destination.mkdir(parents=True)
     paths = tutorials.copy(destination / "input")
-    assert len(paths) == 9
+    assert tuple(path.name for path in paths) == lessons
     kernels = destination / "jupyter/kernels/nrss-xrd-tutorial"
     kernels.mkdir(parents=True)
     (kernels / "kernel.json").write_text(json.dumps({
