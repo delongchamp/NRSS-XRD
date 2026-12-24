@@ -9,6 +9,7 @@ import numpy as np
 from .conventions import frozen, real_array, reciprocal_A, unit_vector
 from .domains import FiniteDomain
 from .polarization import analyzer_reference, analyzer_weights, coherency_matrices, polarization_vectors
+from .powder import PowderGrid
 from .texture import Texture
 
 
@@ -101,6 +102,7 @@ class Experiment:
     domain: FiniteDomain | None = None
     analyzer_basis: str | np.ndarray | None = None
     friedel_weight: float | None | Literal["auto"] = "auto"
+    powder_grid: PowderGrid | None = None
 
     def __post_init__(self):
         weight = self.friedel_weight
@@ -126,8 +128,12 @@ class Experiment:
             raise ValueError("roll quadrature requires a tracked reflection")
         if self.domain is not None and not isinstance(self.domain, FiniteDomain):
             raise TypeError("domain must be a FiniteDomain")
-        if self.observable != "fixed_panel" and any(value is not None for value in (self.panel, self.roi, self.specimen_rotation)):
-            raise ValueError("panel, roi and specimen_rotation require a fixed panel")
+        if self.observable != "fixed_panel" and (self.panel is not None or self.roi is not None):
+            raise ValueError("panel and roi require a fixed panel")
+        if self.observable not in ("fixed_panel", "powder") and self.specimen_rotation is not None:
+            raise ValueError("specimen_rotation requires a laboratory aperture")
+        if self.observable != "powder" and self.powder_grid is not None:
+            raise ValueError("powder_grid requires a powder observable")
         if self.observable == "at_q":
             if self.q_xyz is None or self.hkl is not None or self.roll_zero_uvw is not None:
                 raise ValueError("at_q requires q_xyz")
@@ -182,9 +188,13 @@ class Experiment:
                     raise ValueError("roi must be a boolean array with the detector shape")
                 object.__setattr__(self, "roi", frozen(roi))
             object.__setattr__(self, "specimen_rotation", Texture.single(self.specimen_rotation).rotation)
+        elif self.observable == "powder":
+            if not isinstance(self.powder_grid, PowderGrid) or self.q_xyz is not None or self.hkl is not None:
+                raise ValueError("powder requires radial and azimuth bins or explicit outgoing directions")
+            object.__setattr__(self, "specimen_rotation", Texture.single(self.specimen_rotation).rotation)
         else:
             raise ValueError(f"unknown experiment observable {self.observable!r}")
-        if self.observable in ("track_bragg", "fixed_panel"):
+        if self.observable in ("track_bragg", "fixed_panel", "powder"):
             object.__setattr__(self, "analyzer_basis", analyzer_reference(self.analyzer_basis))
             weights = (1, 1) if self.analyzer_weights is None else self.analyzer_weights
             object.__setattr__(self, "analyzer_weights", analyzer_weights(weights))
@@ -194,7 +204,7 @@ class Experiment:
                     raise ValueError("normalize_at_eV must be a positive energy")
                 object.__setattr__(self, "normalize_at_eV", float(normalizer))
         elif self.analyzer_basis is not None:
-            raise ValueError("analyzer_basis requires a tracked reflection or fixed panel")
+            raise ValueError("analyzer_basis requires a laboratory observable")
 
     @property
     def signed_hkl(self):
@@ -266,3 +276,30 @@ class Experiment:
             analyzer_weights=analyzer_weights, normalize_at_eV=normalize_at_eV,
             f0_mode=f0_mode, apply_displacements=apply_displacements, domain=domain, analyzer_basis=analyzer_basis,
         )
+
+    @classmethod
+    def powder(cls, radial_edges_Ainv, azimuth_edges_rad, *, azimuth_zero, radial_order=6, azimuth_order=8,
+               specimen_rotation=None, analyzer_weights=None, analyzer_basis=None, domain=None,
+               f0_mode="finite_q", apply_displacements=True):
+        """Integrate finite-object Born power in beam-centered polar detector bins.
+
+        Supply an explicit Texture to Diffraction for the grain population.
+        The two quadrature orders apply within each bin in q²/(2k²) and
+        azimuth respectively. Refine each independently for narrow peaks.
+        The integral uses outgoing solid angle, and finite domains are per
+        coherent domain. Azimuth is right-handed about the beam from the
+        transverse projection of azimuth_zero.
+        """
+        grid = PowderGrid.bins(radial_edges_Ainv, azimuth_edges_rad, azimuth_zero, radial_order, azimuth_order)
+        return cls("powder", powder_grid=grid, specimen_rotation=specimen_rotation,
+                   analyzer_weights=analyzer_weights, analyzer_basis=analyzer_basis,
+                   domain=domain, f0_mode=f0_mode, apply_displacements=apply_displacements)
+
+    @classmethod
+    def powder_rays(cls, k_out, *, specimen_rotation=None, analyzer_weights=None, analyzer_basis=None,
+                    domain=None, f0_mode="finite_q", apply_displacements=True):
+        """Evaluate differential powder power at explicit outgoing unit rays without angular integration."""
+        grid = PowderGrid.directions(k_out)
+        return cls("powder", powder_grid=grid, specimen_rotation=specimen_rotation,
+                   analyzer_weights=analyzer_weights, analyzer_basis=analyzer_basis,
+                   domain=domain, f0_mode=f0_mode, apply_displacements=apply_displacements)

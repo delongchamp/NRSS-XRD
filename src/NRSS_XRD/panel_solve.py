@@ -69,6 +69,18 @@ def _panel_scatter(plan, q, scan, crystal_to_lab, sample_to_lab):
     return result
 
 
+def grain_power(plan, q, scan, outgoing, fields, density, sample, rotations, available):
+    """Accumulate finite-grain powers in a common lab frame on one scan slot."""
+    xp = plan.backend.xp
+    n_incident = len(density) if fields is None else len(fields)
+    result = xp.zeros((len(q), 2, n_incident), dtype=q.dtype)
+    for pose in available:
+        lab = _panel_scatter(plan, q, scan, rotations[pose], sample)
+        _, grain = project_fields(xp, lab, outgoing, fields, density)
+        result += plan.texture.weights[pose] * grain
+    return result
+
+
 def run_panel(plan):
     """Evaluate each scan's live q rows and average only grain intensities."""
     started = perf_counter()
@@ -103,12 +115,9 @@ def run_panel(plan):
             indices = xp.asarray(pixel)
             q_lab = xp.asarray(plan.q_xyz[scan].reshape(-1, 3)[pixel], dtype=real)
             outgoing = analyzer[indices]
-            intensity = xp.zeros((len(pixel), 2, n_incident), dtype=real)
-            for pose in available:
-                lab = _panel_scatter(plan, q_lab, scan, rotation[pose], sample)
-                _, grain = project_fields(xp, lab, outgoing, fields_native, density)
-                intensity += plan.texture.weights[pose] * grain
-            measured[scan, indices] = intensity
+            measured[scan, indices] = grain_power(
+                plan, q_lab, scan, outgoing, fields_native, density, sample, rotation, available,
+            )
         measured = measured.reshape((len(plan.energies), *panel_shape, 2, n_incident))
         transmission = xp.asarray(experiment.analyzer_weights, dtype=real)
         total = xp.einsum("...ab,a->...b", measured, transmission)

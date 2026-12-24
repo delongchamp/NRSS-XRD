@@ -1,8 +1,195 @@
-"""Independent scalar finite-object isotropic powder reference."""
+"""Finite-object powder rays, detector sectors, and scalar Debye reference."""
+
+from dataclasses import dataclass
+import json
+from time import perf_counter
 
 import numpy as np
 
-from .conventions import real_array
+from .conventions import frozen, real_array, unit_vector, wavelength_A
+from .panel_solve import grain_power
+from .polarization import outgoing_analyzers, transverse_frame
+from .results import DiffractionResult
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class PowderGrid:
+    """Frozen specification of a beam-centered aperture or an explicit ray list."""
+
+    rays: np.ndarray | None = None
+    radial: np.ndarray | None = None
+    azimuth: np.ndarray | None = None
+    zero: np.ndarray | None = None
+    radial_order: int | None = None
+    azimuth_order: int | None = None
+
+    @classmethod
+    def directions(cls, k_out):
+        rays = np.atleast_2d(real_array(k_out, "k_out"))
+        if rays.ndim != 2 or rays.shape[1] != 3 or not len(rays):
+            raise ValueError("k_out must have shape (ray, 3)")
+        if not np.allclose(np.linalg.norm(rays, axis=-1), 1., rtol=0., atol=1e-12):
+            raise ValueError("k_out must contain outgoing unit directions")
+        return cls(rays=frozen(rays / np.linalg.norm(rays, axis=-1, keepdims=True)))
+
+    @classmethod
+    def bins(cls, radial, azimuth, zero, radial_order, azimuth_order):
+        radial = real_array(radial, "radial_edges_Ainv")
+        azimuth = real_array(azimuth, "azimuth_edges_rad")
+        for edges in (radial, azimuth):
+            if edges.ndim != 1 or len(edges) < 2 or np.any(np.diff(edges) <= 0):
+                raise ValueError("powder edges must be increasing one-dimensional vectors")
+        if radial[0] < 0 or azimuth[-1] - azimuth[0] > 2*np.pi:
+            raise ValueError("powder bins need nonnegative q and an azimuth span of at most 2π")
+        for order in (radial_order, azimuth_order):
+            if isinstance(order, (bool, np.bool_)) or not isinstance(order, (int, np.integer)) or order < 1:
+                raise ValueError("powder quadrature orders must be positive integers")
+        return cls(radial=frozen(radial), azimuth=frozen(azimuth), zero=frozen(unit_vector(zero, "azimuth_zero")),
+                   radial_order=int(radial_order), azimuth_order=int(azimuth_order))
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class PowderPreparation:
+    """Laboratory directions, response-independent quadrature and calibrated bases."""
+
+    q_lab_Ainv: np.ndarray
+    rays: np.ndarray
+    outgoing: np.ndarray
+    analyzer_attrs: dict
+    fields: np.ndarray | None
+    weights: np.ndarray | None = None
+    accepted_omega: np.ndarray | None = None
+    requested_omega: np.ndarray | None = None
+    azimuth_zero: np.ndarray | None = None
+
+
+def prepare_powder(experiment, beam, energies, angles):
+    """Construct vacuum Ewald rays and integrate on x = q²/(2k²), phi."""
+    grid = experiment.powder_grid
+    k = 2*np.pi / wavelength_A(energies)
+    fields = beam.fields(angles)
+    if grid.rays is not None:
+        outgoing, attrs = outgoing_analyzers(beam.k_in, grid.rays, experiment.analyzer_basis, default="scattering_plane")
+        q = k[:, None, None] * (grid.rays - beam.k_in)
+        return PowderPreparation(frozen(q), grid.rays, frozen(outgoing), attrs, fields)
+
+    e1, e2 = transverse_frame(beam.k_in, grid.zero)
+    mu, wmu = np.polynomial.legendre.leggauss(grid.radial_order)
+    phi, wphi = np.polynomial.legendre.leggauss(grid.azimuth_order)
+    phi_width = np.diff(grid.azimuth)
+    u = grid.azimuth[:-1, None] + phi_width[:, None]*(1 + phi)/2
+    plane = np.cos(u)[..., None]*e1 + np.sin(u)[..., None]*e2
+    with np.errstate(over="ignore"):
+        radius = grid.radial[None, :] / k[:, None]
+        nominal = .5 * np.diff(radius, axis=1) * (radius[:, 1:] + radius[:, :-1])
+        wanted = nominal[:, :, None] * phi_width
+    if not np.isfinite(wanted).all() or np.any(wanted <= 0):
+        raise ValueError("powder bins must have positive representable angular measure at every energy")
+    clipped = np.minimum(radius, 2.)
+    lower = .5 * clipped[:, :-1]**2
+    width = .5 * np.diff(clipped, axis=1) * (clipped[:, 1:] + clipped[:, :-1])
+    omega = width[:, :, None] * phi_width
+    x = lower[..., None] + width[..., None]*(1 + mu)/2
+    latitude = np.sqrt(np.maximum(0., x*(2-x)))
+    rays = ((1-x)[:, :, None, :, None, None]*beam.k_in
+            + latitude[:, :, None, :, None, None]*plane[None, None, :, None, :, :])
+    rays = rays.reshape(len(k), -1, 3)
+    q = k[:, None, None] * (rays - beam.k_in)
+    weights = (omega[..., None, None] * wmu[:, None] * wphi / 4).reshape(*omega.shape, -1)
+    outgoing, attrs = outgoing_analyzers(beam.k_in, rays, experiment.analyzer_basis, default="scattering_plane")
+    return PowderPreparation(frozen(q), frozen(rays), frozen(outgoing), attrs, fields,
+                             frozen(weights), frozen(omega), frozen(wanted), frozen(e1))
+
+
+def run_powder(plan):
+    """Run a prepared finite-object powder projection, keeping analyzer powers separate."""
+    started = perf_counter()
+    backend = plan.backend
+    xp = backend.xp
+    config = plan.powder_geometry
+    experiment = plan.experiment
+    grid = experiment.powder_grid
+    real, complex_type = (xp.float64, xp.complex128) if plan.options["precision"] == "double" else (xp.float32, xp.complex64)
+    explicit = grid.rays is not None
+    coverage = plan.texture.coverage
+    fields = config.fields
+    density = plan.beam.coherencies
+    n_fields = len(density) if fields is None else len(fields)
+    dims = ("scan", "ray") if explicit else ("scan", "q_bin", "azimuth_bin")
+    ray_live = np.ones(config.q_lab_Ainv.shape[:2], dtype=bool) if explicit else config.weights.reshape(
+        config.q_lab_Ainv.shape[:2],
+    ) > 0
+    ray_live &= coverage > 0
+    live = ray_live if explicit else (config.accepted_omega > 0) & (coverage > 0)
+    variables = {"valid": (dims, live, {})}
+    coords = {"scan": np.arange(len(plan.energies)), "energy_eV": ("scan", plan.energies, {"units": "eV"}),
+              "incident": np.arange(n_fields), "analyzer": ["s", "p"], "xyz": list("xyz"),
+              "analyzer_transmission": ("analyzer", experiment.analyzer_weights),
+              "texture_coverage": ((), coverage)}
+    with backend.context():
+        incoming = None if fields is None else xp.asarray(fields, dtype=complex_type)
+        coherency = None if density is None else xp.asarray(density, dtype=complex_type)
+        sample = xp.asarray(experiment.specimen_rotation, dtype=real)
+        rotations = sample @ xp.asarray(plan.texture.rotations, dtype=real)
+        available = np.flatnonzero(plan.texture.valid & (plan.texture.weights > 0))
+        channels = xp.zeros((*ray_live.shape, 2, n_fields), dtype=real)
+        for scan, mask in enumerate(ray_live):
+            ids = np.flatnonzero(mask)
+            if not len(ids):
+                continue
+            q = xp.asarray(config.q_lab_Ainv[scan, ids], dtype=real)
+            analyzer = config.outgoing[ids] if explicit else config.outgoing[scan, ids]
+            channels[scan, xp.asarray(ids)] = grain_power(
+                plan, q, scan, xp.asarray(analyzer, dtype=real), incoming, coherency, sample, rotations, available,
+            )
+        support = xp.asarray(live)[..., None, None]
+        if explicit:
+            coords["k_out_unit"] = (("ray", "xyz"), config.rays)
+            coords["q_lab_xyz"] = (dims + ("xyz",), config.q_lab_Ainv, {"units": "A^-1"})
+            variables["analyzer_basis_xyz"] = (("ray", "analyzer", "xyz"), config.outgoing, config.analyzer_attrs)
+            analyzed = xp.where(support, channels, xp.nan)
+        else:
+            omega = xp.asarray(config.accepted_omega, dtype=real)
+            weights = xp.asarray(config.weights, dtype=real)
+            power = channels.reshape((*weights.shape, 2, n_fields))
+            integral = xp.where(support, xp.sum(power*weights[..., None, None], axis=-3), xp.nan)
+            analyzed = integral / xp.where(omega > 0, omega, 1.)[..., None, None]
+            total_integral = xp.einsum("...ab,a->...b", integral, xp.asarray(experiment.analyzer_weights, dtype=real))
+            variables.update(
+                solid_angle_sr=(dims, config.accepted_omega, {"units": "sr"}),
+                requested_solid_angle_sr=(dims, config.requested_omega, {"units": "sr"}),
+                geometric_coverage=(dims, config.accepted_omega/config.requested_omega, {}),
+                I_analyzed_integral=(dims + ("analyzer", "incident"), integral, {"units": "electron^2 sr"}),
+                I_integral=(dims + ("incident",), total_integral, {"units": "electron^2 sr"}),
+            )
+            coords["q_edges_Ainv"] = ("q_edge", grid.radial, {"units": "A^-1"})
+            coords["azimuth_edges_rad"] = ("azimuth_edge", grid.azimuth, {"units": "rad"})
+            coords["azimuth_zero"] = ("xyz", config.azimuth_zero)
+        raw = xp.einsum("...ab,a->...b", analyzed, xp.asarray(experiment.analyzer_weights, dtype=real))
+        variables["I_analyzed"] = (dims + ("analyzer", "incident"), analyzed, {"units": "electron^2"})
+        variables["I_raw"] = (dims + ("incident",), raw, {"units": "electron^2"})
+        if experiment.normalize_at_eV is not None:
+            matches = np.flatnonzero(plan.energies == experiment.normalize_at_eV)
+            if len(matches) != 1:
+                raise ValueError("normalize_at_eV must occur exactly once within Energies")
+            reference = raw[matches[0]]
+            ratio = xp.where(reference > 0, raw / xp.where(reference > 0, reference, 1.), xp.nan)
+            variables["I_norm"] = (dims + ("incident",), ratio, {"units": "1", "reference_eV": experiment.normalize_at_eV})
+        if fields is not None:
+            coords["incident_jones_xyz"] = (("incident", "xyz"), fields)
+        else:
+            coords.update(cartesian_out=list("xyz"), cartesian_in=list("xyz"))
+            variables["incident_coherency_xyz"] = (
+                ("incident", "cartesian_out", "cartesian_in"), coherency, {"frame": "laboratory"},
+            )
+        backend.synchronize()
+    metadata = json.loads(plan.metadata_json)
+    metadata.update(powder_measure="differential ray" if explicit else "outgoing solid angle",
+                    population_convention="absolute texture probability per coherent domain",
+                    powder_orders=[grid.radial_order, grid.azimuth_order],
+                    analyzer_basis=config.analyzer_attrs, friedel="all finite-object phases")
+    metadata["timings_s"]["solve"] = perf_counter() - started
+    return DiffractionResult(variables, coords, json.dumps(metadata, sort_keys=True), backend)
 
 
 def powder_debye(q_magnitude_Ainv, positions_A, factors, *, occupancy=None, u_iso_A2=None):

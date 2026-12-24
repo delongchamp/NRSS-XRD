@@ -20,6 +20,7 @@ from .domains import shape_amplitude
 from .experiments import Beam, Experiment, Texture
 from .optics import OpticalConstants, _it92_coefficients
 from .panel_solve import PanelPreparation, prepare_panel, run_panel
+from .powder import PowderPreparation, prepare_powder, run_powder
 from .qualification import recipe_scope, selected_contraction
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
@@ -183,12 +184,15 @@ class PreparedDiffraction:
     displacement_A2: np.ndarray
     scalar_groups: tuple | None
     panel_geometry: PanelPreparation | None
+    powder_geometry: PowderPreparation | None
     _direct_inputs: DirectInputs
 
     def run(self):
         """Execute the immutable plan and return native arrays."""
         if self.panel_geometry is not None:
             return run_panel(self)
+        if self.powder_geometry is not None:
+            return run_powder(self)
         started = perf_counter()
         backend = self.backend
         xp = backend.xp
@@ -547,9 +551,13 @@ class Diffraction:
         energies = frozen(self.Energies)
         angles = frozen(_angles(self.EAngleRotation))
         panel_geometry = None
+        powder_geometry = None
         if self.experiment.observable == "fixed_panel":
             panel_geometry = prepare_panel(self.experiment, self.beam, energies, angles)
             q_xyz = panel_geometry.coords["q_lab_xyz"][1]
+        elif self.experiment.observable == "powder":
+            powder_geometry = prepare_powder(self.experiment, self.beam, energies, angles)
+            q_xyz = powder_geometry.q_lab_Ainv
         elif self.experiment.hkl is None:
             q_xyz = self.experiment.q_xyz
         else:
@@ -558,7 +566,7 @@ class Diffraction:
             q_xyz = frozen(reciprocal_vectors(self.crystal.cell_A, self.experiment.signed_hkl))
         factors, frame_factors = self._sample_factors(energies)
         factors = frozen(factors)
-        if frame_factors and self.experiment.observable not in ("track_bragg", "fixed_panel"):
+        if frame_factors and self.experiment.observable not in ("track_bragg", "fixed_panel", "powder"):
             raise ValueError("specimen and lab tensor assignments require a laboratory observable")
         frame_factors = MappingProxyType({key: frozen(value) for key, value in frame_factors.items()})
         f0_model = self._f0_model()
@@ -581,9 +589,10 @@ class Diffraction:
         displacement = self.crystal.displacement_A2
         if not self.experiment.apply_displacements:
             displacement = frozen(np.zeros_like(displacement))
+        fixed_lab = panel_geometry is not None or powder_geometry is not None
         direct = DirectInputs.prepare(
             self._backend, self.backend_options["precision"], self.crystal, displacement,
-            q_xyz if panel_geometry is None else None, factors, frame_factors, f0_model, scalar_groups,
+            None if fixed_lab else q_xyz, factors, frame_factors, f0_model, scalar_groups,
         )
         geometry_digest = _checksum(
             self.crystal.positions_A, self.crystal.occupancy, displacement, q_xyz,
@@ -603,8 +612,8 @@ class Diffraction:
             "direct-phase-v1", self.backend, self._backend.device, self.backend_options["precision"],
             self.backend_options["workspace_bytes"], self.backend_options["phase_cache"], geometry_digest,
         )
-        reused_phase = panel_geometry is None and self._cached_geometry is not None and self._cached_geometry[0] == key
-        if panel_geometry is not None:
+        reused_phase = not fixed_lab and self._cached_geometry is not None and self._cached_geometry[0] == key
+        if fixed_lab:
             phases = None
         elif reused_phase:
             phases = self._cached_geometry[1]
@@ -675,7 +684,7 @@ class Diffraction:
         self._prepared = PreparedDiffraction(
             self.crystal, self.experiment, self.beam, self.texture, energies, angles, q_xyz, factors,
             self._backend, execution_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases,
-            frame_factors, displacement, scalar_groups, panel_geometry, direct,
+            frame_factors, displacement, scalar_groups, panel_geometry, powder_geometry, direct,
         )
         return self._prepared
 
