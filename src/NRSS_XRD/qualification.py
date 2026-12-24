@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from hashlib import sha256
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import platform
@@ -128,6 +129,10 @@ def restore_contractions(path):
 LAYERED_REGISTRY_FORMAT = "layered-jones-1"
 
 
+def _finite_measurement(value, *, positive=False):
+    return type(value) in (int, float) and isfinite(value) and (value > 0 if positive else value >= 0)
+
+
 def selected_layered_recipe(path, scope):
     """Read a previously qualified recipe for one exact layered Jones scope."""
     try:
@@ -140,7 +145,14 @@ def selected_layered_recipe(path, scope):
 
 
 def activate_layered_recipe(path, scope, decision, verify):
-    """Stage a policy-approved scope and publish only after public replay succeeds."""
+    """Publish a qualified scope only after the staged public replay succeeds.
+
+    The callback must run and check the staged solver, then return the
+    observed recipe name or a replay record with that name in
+    ``observed_recipe``. The record may also carry ``errors`` and
+    ``wall_ms``. Raise on any physics failure. A negative, missing or
+    ambiguous return leaves the current registry unchanged.
+    """
     if (not isinstance(scope, str) or len(scope) != 64 or any(c not in "0123456789abcdef" for c in scope)
             or decision.get("decision") != "promote" or decision.get("baseline") != "direct"
             or decision.get("winner") != "incident_reuse" or decision.get("runtime_scope") != scope):
@@ -160,6 +172,22 @@ def activate_layered_recipe(path, scope, decision, verify):
             stage = Path(directory) / path.name
             _replace(stage, pending)
             receipt = verify(stage)
+            if isinstance(receipt, dict):
+                if receipt.keys() - {"observed_recipe", "errors", "wall_ms"}:
+                    raise ValueError("ambiguous layered replay receipt")
+                observed = receipt.get("observed_recipe")
+                if "wall_ms" in receipt and not _finite_measurement(receipt["wall_ms"], positive=True):
+                    raise ValueError("invalid layered replay duration")
+                if "errors" in receipt and (
+                    not isinstance(receipt["errors"], dict)
+                    or any(not isinstance(key, str) or not _finite_measurement(value)
+                           for key, value in receipt["errors"].items())
+                ):
+                    raise ValueError("invalid layered replay errors")
+            else:
+                observed = receipt
+            if not isinstance(observed, str) or observed != decision["winner"]:
+                raise ValueError("layered replay did not confirm the selected recipe")
             _replace(path, pending)
             return receipt
 

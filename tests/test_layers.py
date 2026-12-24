@@ -412,3 +412,38 @@ def test_layered_staged_registry_uses_exact_scope(tmp_path):
     calc = lookup(path)
     np.testing.assert_array_equal(calc.jones(regions[0], return_paths=True), truth)
     assert calc.last_recipe == "direct"
+
+
+@pytest.mark.parametrize("value", [
+    False, None, True, "direct", {}, {"observed_recipe": "direct"},
+    {"observed_recipe": "incident_reuse", "passed": False},
+    {"observed_recipe": "incident_reuse", "wall_ms": -1.},
+    {"observed_recipe": "incident_reuse", "wall_ms": True},
+    {"observed_recipe": "incident_reuse", "errors": [0.]},
+    {"observed_recipe": "incident_reuse", "errors": {"residual": float("nan")}},
+    {"observed_recipe": "incident_reuse", "errors": {"residual": -1.}},
+])
+def test_layered_negative_receipt_never_publishes(tmp_path, value):
+    """A rejected first entry creates no registry and a later failure preserves the old one."""
+    from NRSS_XRD.qualification import activate_layered_recipe, selected_layered_recipe
+
+    path = tmp_path / "layered.json"
+
+    def decision(scope):
+        return dict(decision="promote", baseline="direct", winner="incident_reuse", runtime_scope=scope)
+
+    a, b = "a" * 64, "b" * 64
+    with pytest.raises(ValueError, match="layered replay"):
+        activate_layered_recipe(path, a, decision(a), lambda _: value)
+    assert not path.exists()
+
+    def valid(stage):
+        return {"observed_recipe": selected_layered_recipe(stage, a), "errors": {}, "wall_ms": 1.0}
+
+    assert activate_layered_recipe(path, a, decision(a), valid)["observed_recipe"] == "incident_reuse"
+    prior = path.read_bytes()
+    with pytest.raises(ValueError, match="layered replay"):
+        activate_layered_recipe(path, b, decision(b), lambda _: value)
+    assert path.read_bytes() == prior
+    assert selected_layered_recipe(path, a) == "incident_reuse"
+    assert selected_layered_recipe(path, b) == "direct"
