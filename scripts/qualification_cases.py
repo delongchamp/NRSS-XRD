@@ -480,9 +480,17 @@ def _footprint(packet, backend, family, guard):
                          dataset.intercepted_weight.values[:, :, None, None, None]*.02)
             expected = expected.sum(axis=1)+.003
             np.testing.assert_allclose(measured[:, 1:], expected[:, 1:], rtol=1e-11, atol=1e-12)
-            assert np.isfinite(row.observed_area.values).all()
+            left, right = edges[:-1], edges[1:]
+            bounds = row.aperture_bounds_Ainv.values
+            fractional = np.maximum(0., np.minimum(right, bounds[:, 1, None])
+                                    - np.maximum(left, bounds[:, 0, None]))/(right-left)
+            checked_areas = fractional[:, 1:] @ expected[1, 1:, 1, 0]
+            np.testing.assert_allclose(row.observed_area.values, checked_areas, atol=1e-12, rtol=1e-11)
+            np.testing.assert_allclose(row.covered_width_Ainv.values, fractional[:, 1:] @ (right-left)[1:],
+                                       atol=1e-13, rtol=1e-12)
             return _sample(measured, sorted(json.loads(dataset.attrs["provenance_json"])["executed_group_tiles"]),
-                           row.observed_area.values.tolist())
+                           dict(areas=row.observed_area.values.tolist(), independent_areas=checked_areas.tolist(),
+                                fit_status=row.attrs["fit_status"], q_Ainv=edges.tolist()))
 
         return Comparison(("compact", "compact_batch"), run, lambda: run("compact")[0],
                           dict(energies_eV=e, ordered_nodes=light.nodes_eV.tolist(), pitch_mm=panel.pitch_mm.tolist(),

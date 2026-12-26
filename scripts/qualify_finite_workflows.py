@@ -106,6 +106,7 @@ def run_session(args, campaign, plan, comparisons):
         raw, signed, errors, fallbacks = [], {}, {}, []
         pairs = []
         samples = {"expected": expected}
+        workflow_details = {}
         if channels is not None:
             samples["expected_J"] = channels
         for index, order in enumerate(("AB", "BA", "AB", *paired_order(args.seed, name)), start=-3):
@@ -117,6 +118,8 @@ def run_session(args, campaign, plan, comparisons):
                     fallbacks.append([index, case.names[arm], actual])
                 if index == 0:
                     samples[f"observed_arm_{arm}"] = signal
+                    if plan["family"] == "W":
+                        workflow_details[case.names[arm]] = diagnostics
                     if channels is not None:
                         samples[f"observed_J_arm_{arm}"] = diagnostics["J_sp_mean"]
                 metrics, locations = audit(current[0], expected, channels, harmonic=plan["harmonic"])
@@ -134,7 +137,8 @@ def run_session(args, campaign, plan, comparisons):
             errors["amplitude_scaled"], signed["amplitude_scaled"] = case.amplitude_audit()
         np.savez_compressed(output/f"{name}.npz", **samples)
         receipt["cases"][name] = dict(warmups=[3, 3], pairs=pairs, skips=[], failures=[],
-                                       fallbacks=fallbacks, errors=errors, signed_errors=signed)
+                                       fallbacks=fallbacks, errors=errors, signed_errors=signed,
+                                       workflow_details=workflow_details)
         print(name, backend, "public median ms", np.median(raw, axis=0), errors, flush=True)
     put(output/"session.json", receipt)
 
