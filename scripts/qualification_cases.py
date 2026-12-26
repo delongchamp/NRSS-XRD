@@ -471,7 +471,8 @@ def _footprint(packet, backend, family, guard):
             dataset = definition_used.run(backend=backend, recipe=name, max_order=17, recipe_registry=registry)
             row = reduce_scan_peak(dataset, edges, scan=1, analyzer=1, incident=0,
                                    fixed_window_Ainv=edges[[2, 7]], predicted_center_Ainv=edges[5],
-                                   moving_half_width_Ainv=(edges[7]-edges[2])*.5)
+                                   moving_half_width_Ainv=(edges[7]-edges[2])*.5,
+                                   fit_window_Ainv=edges[[1, -1]])
             measured = dataset.I_detector.values[:, 0].copy()
             n = dataset.I_node_analyzed_integral_computed.values[:, :, 0] + .00024
             v = np.nan_to_num(n, nan=0.)
