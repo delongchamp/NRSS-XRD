@@ -107,12 +107,24 @@ def sweep(args):
     frontier = sorted((row for row in viable if not any(
         all(a<=b for a,b in zip(cost(other),cost(row),strict=True)) and cost(other)!=cost(row) for other in viable
     )),key=lambda row: (*cost(row),row["tuning"].get("trial_workspace_bytes", 0)))
-    selected = frontier[0]["tuning"] if frontier else None
-    if selected is not None and args.family in ("I", "W"):
-        for guard in (1, 2):
-            run(selected["ray_block"], selected["trial_workspace_bytes"], guard, 1)
+    fastest = cost(frontier[0])[0] if frontier else None
+    finalists = sorted((row for row in frontier if cost(row)[0] <= 1.03*fastest
+                        and cost(row)[0] < row["screen"]["median_wall_ms"][0]),
+                       key=lambda row: (cost(row)[1], cost(row)[0], row["tuning"].get("trial_workspace_bytes", 0)))
+    selected = None
+    for finalist in finalists:
+        tuning = finalist["tuning"]
+        if args.family in ("I", "W"):
+            start = len(rows)
+            for guard in (1, 2):
+                run(tuning["ray_block"], tuning["trial_workspace_bytes"], guard, 1)
+            if not all(eligible(row) for row in rows[start:]):
+                continue
+        selected = tuning
+        break
     write(args.output/"frontier.json",dict(family=args.family, budget=budget, rows=rows, frontier=frontier,
-                                         selected=selected, candidate_arm=None if not frontier else frontier[0]["arm"]))
+                                         selected=selected, candidate_arm=None if not frontier else frontier[0]["arm"],
+                                         selection_rule="lowest measured total within 3% of fastest and faster than incumbent, all roles within budget"))
 
 
 if __name__ == "__main__":

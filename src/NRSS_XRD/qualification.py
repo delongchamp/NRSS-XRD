@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from functools import lru_cache
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from importlib.metadata import distribution, version
 import json
 from math import isfinite
@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import sys
 import tempfile
+from urllib.parse import unquote, urlsplit
 
 import numpy as np
 
@@ -38,11 +39,27 @@ def numpy_configuration():
 
 
 @lru_cache(maxsize=1)
+def installed_wheel_digest():
+    """Return a digest only for a verifiable local installed wheel origin."""
+    package = distribution("NRSS-XRD")
+    try:
+        source = json.loads(package.read_text("direct_url.json") or "{}")
+        location = urlsplit(source["url"])
+        if location.scheme == "file" and not location.netloc and location.path.endswith(".whl"):
+            with Path(unquote(location.path)).open("rb") as stream:
+                return file_digest(stream, "sha256").hexdigest()
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+@lru_cache(maxsize=1)
 def _installed_identity():
     package = distribution("NRSS-XRD")
     record = package.read_text("RECORD")
     metadata = package.read_text("METADATA")
-    return stable_digest({"version": package.version, "record": record, "metadata": metadata})
+    return stable_digest({"version": package.version, "record": record, "metadata": metadata,
+                          "wheel_sha256": installed_wheel_digest()})
 
 
 def recipe_scope(backend, options, observable, geometry, response):

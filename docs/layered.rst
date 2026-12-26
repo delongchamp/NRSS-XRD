@@ -303,3 +303,9 @@ its actual geometry. ``population_block`` in the Born panel's backend
 options is an explicit pose tile size and defaults to the reference
 single-pose route. Both paths retain the input lab analyzer, signed q
 and the established output units.
+
+The shipped ``examples/physical_apertures.py`` and
+``examples/energy_texture_scan.py`` exercise the configured scan paths
+against explicit physical models on either backend. They use illustrative
+optical constants. See ``examples/powder_polarimetry.py`` for finite
+polarization states and continuous orientation edits.

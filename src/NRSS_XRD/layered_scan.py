@@ -80,10 +80,26 @@ class PreparedLayeredScan:
         """Fingerprint a prepared DWBA pixel scan and its labeled detector outputs."""
         if not self.pixel_integral or self.propagation != "dwba":
             return None
+        return self._scan_scope(backend, device, ray_block, rtol, max_order, trial_workspace_bytes,
+                                "layered_scan_pixel_integrals")
+
+    def spectral_recipe_scope(self, *, backend="numpy", device=None, ray_block=256, rtol=1e-6, max_order=33,
+                              trial_workspace_bytes=256*2**20, energy_block=4, pose_block=4,
+                              broadcast_optics=True, tile_order="energy_major"):
+        """Fingerprint one exact joint energy/population request and native tile settings."""
+        if self.propagation != "dwba" or self.aperture is not None:
+            return None
+        choices = dict(energy_block=energy_block, pose_block=pose_block,
+                       broadcast_optics=broadcast_optics, tile_order=tile_order, pixel_integral=self.pixel_integral)
+        return self._scan_scope(backend, device, ray_block, rtol, max_order, trial_workspace_bytes,
+                                "layered_spectral_batch", choices)
+
+    def _scan_scope(self, backend, device, ray_block, rtol, max_order, trial_workspace_bytes,
+                    observable, settings=None):
         medium = resolve_backend(backend, device)
         light = self.illumination
         beam = light.beam
-        geometry = stable_digest({
+        geometry = {
             "energies_eV": _pixel_digest(light.energies.energy_eV),
             "calibrated_eV": _pixel_digest(light.energies.calibrated_eV), "nodes_eV": _pixel_digest(light.nodes_eV),
             "directions": _pixel_digest(light.directions), "weights": _pixel_digest(light.weights),
@@ -93,7 +109,10 @@ class PreparedLayeredScan:
             "panel": _pixel_panel(self.panel, self.roi), "solve_panel": _pixel_panel(self._solve_panel, self._solve_roi),
             "status": self._status, "rtol": float(rtol), "max_order": max_order, "ray_block": ray_block,
             "aperture": None if self.aperture is None else self.aperture.identity(),
-        })
+        }
+        if settings is not None:
+            geometry["spectral_settings"] = settings
+        geometry = stable_digest(geometry)
 
         def labeled(value):
             if not hasattr(value, "dims"):
@@ -116,7 +135,7 @@ class PreparedLayeredScan:
             },
         })
         return recipe_scope(medium.name, dict(device=medium.device, precision="complex128", phase_cache=False,
-                                             workspace_bytes=trial_workspace_bytes), "layered_scan_pixel_integrals",
+                                             workspace_bytes=trial_workspace_bytes), observable,
                             geometry, response)
 
     def run(self, *, backend="numpy", device=None, recipe="direct", ray_block=None, rtol=1e-6, max_order=33,
@@ -142,14 +161,30 @@ class PreparedLayeredScan:
         integral = np.full_like(power, np.nan)
         if self.propagation != "dwba" and recipe != "direct":
             raise ValueError("Born and straight paths require the direct recipe")
-        if recipe_registry is not None and (recipe != "auto" or not self.pixel_integral):
-            raise ValueError("recipe_registry requires a DWBA pixel scan and recipe='auto'")
+        if recipe_registry is not None and (recipe != "auto" or self.propagation != "dwba"):
+            raise ValueError("recipe_registry requires a DWBA scan and recipe='auto'")
         ceilings = {key: value for key, value in (("ray_block", ray_block),
                                                  ("trial_workspace_bytes", trial_workspace_bytes))
                     if value is not None}
         ray_block = 256 if ray_block is None else ray_block
         trial_workspace_bytes = 256*2**20 if trial_workspace_bytes is None else trial_workspace_bytes
         memory_fallback = False
+        if recipe == "auto" and recipe_registry is not None and self.aperture is None:
+            medium = resolve_backend(backend, device)
+            spectral_options = dict(energy_block=energy_block, pose_block=pose_block,
+                                    broadcast_optics=broadcast_optics, tile_order=tile_order)
+            options = dict(backend=backend, device=device, ray_block=ray_block, rtol=rtol, max_order=max_order,
+                           trial_workspace_bytes=trial_workspace_bytes, **spectral_options)
+            scope = self.spectral_recipe_scope(**options)
+            selection = read_workflow_recipe(recipe_registry, scope, allowed={"spectral_batch"}, default="compact",
+                                             medium=medium, tuning={}, cuda_family="ET")
+            if selection == "spectral_batch":
+                try:
+                    return self.run(recipe=selection, **options)
+                except Exception as error:
+                    if not cuda_allocation_failure(medium, error):
+                        raise
+                recipe, memory_fallback = ("compact" if self.pixel_integral else "direct"), True
         if recipe == "auto" and self.pixel_integral:
             medium = resolve_backend(backend, device)
             scope = None if recipe_registry is None else self.pixel_recipe_scope(
@@ -169,6 +204,8 @@ class PreparedLayeredScan:
                         raise
                 recipe = "compact"
                 memory_fallback = True
+        if recipe == "auto":
+            recipe = "direct"
         if type(ray_block) is not int or ray_block < 1:
             raise ValueError("ray_block must be a positive integer")
         reporting_roi = np.ones(self.panel.shape, bool) if self.roi is None else self.roi

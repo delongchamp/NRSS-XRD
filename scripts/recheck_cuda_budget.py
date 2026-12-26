@@ -134,7 +134,7 @@ def score(plan, record, rules):
     v2 = cuda and policy["format"] == "cuda-initial-free-v2"
     family = plan["family"]
     roles = plan["cases"]
-    families = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3") if v2 or not cuda else ("I", "W")
+    families = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3", "ET") if v2 or not cuda else ("I", "W")
     require(family in families and len(roles) == 3 and set(roles.values()) == {"primary", "held_out", "sentinel"},
             "workflow coverage")
     ordered = plan.get("ordered_cases", list(roles))

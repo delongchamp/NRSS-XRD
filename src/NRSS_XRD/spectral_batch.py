@@ -30,10 +30,12 @@ class SpectralBatch:
         self.names = tuple(layer.name for layer in stack.layers)
         self.energies = np.asarray(energies)
         self.directions = np.asarray(directions)
-        self.members = tuple(tuple(_coherent_regions(group) for group in row) for row in populations)
-        self.mass = probabilities(weights, len(self.members[0]))[0]
-        if any(len(row) != len(self.mass) for row in self.members):
+        groups = tuple(tuple(row) for row in populations)
+        self.mass = probabilities(weights, len(groups[0]))[0]
+        if any(len(row) != len(self.mass) for row in groups):
             raise IncompatibleSpectralPopulation("spectral rows must have the same independent population count")
+        self.members = tuple(tuple(_coherent_regions(group) if mass > 0. else ()
+                                   for group, mass in zip(row, self.mass, strict=True)) for row in groups)
         self.layouts = [[tuple((region.layer, region.motif_size) for region in group) for group in row]
                         for row in self.members]
         if any(layout != self.layouts[0] for layout in self.layouts[1:]):
@@ -271,10 +273,12 @@ def run_spectral_scan(scan, medium, *, ray_block, energy_block, pose_block, work
         raise ValueError("tile_order must be energy_major or ray_major")
     if type(broadcast_optics) is not bool:
         raise ValueError("broadcast_optics must be boolean")
+    if type(workspace_bytes) is not int or workspace_bytes < 4096:
+        raise ValueError("spectral_batch requires a workspace of at least 4096 bytes")
     if scan.aperture is not None:
         raise ValueError("spectral_batch currently requires a common detector ray footprint")
-    if not np.isfinite(relative) or relative <= 0 or type(max_order) is not int or max_order < 1:
-        raise ValueError("spectral_batch requires positive rtol and max_order")
+    if not np.isfinite(relative) or relative < 0 or type(max_order) is not int or max_order < 3:
+        raise ValueError("spectral_batch requires nonnegative rtol and max_order of at least three")
 
     slot_shape = scan.illumination.weights.shape
     shape = (*slot_shape, *scan.panel.shape)

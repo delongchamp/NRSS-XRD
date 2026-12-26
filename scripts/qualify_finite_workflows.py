@@ -18,13 +18,13 @@ from qualification_cases import comparison
 from qualify_cv import host_peak_rss
 
 
-FAMILIES = ("B", "M", "R", "H", "I", "W", "O1", "O2", "O3")
+FAMILIES = ("B", "M", "R", "H", "I", "W", "O1", "O2", "O3", "ET")
 ROLES = ("primary", "held_out", "sentinel")
 
 
-def cases(family, backend, packet, cuda_tuning=None, hardening=None):
+def cases(family, backend, packet, cuda_tuning=None, hardening=None, variant=None):
     return {f"{family}-{role}": comparison(family, backend, packet, index, cuda_tuning=cuda_tuning,
-                                          hardening=hardening)
+                                          hardening=hardening, variant=variant)
             for index, role in enumerate(ROLES)}
 
 
@@ -125,7 +125,7 @@ def run_session(args, campaign, plan, comparisons):
                     fallbacks.append([index, case.names[arm], actual])
                 if index == 0:
                     samples[f"observed_arm_{arm}"] = signal
-                    if plan["family"] in {"I", "W", "O1", "O2", "O3"}:
+                    if plan["family"] in {"I", "W", "O1", "O2", "O3", "ET"}:
                         workflow_details[case.names[arm]] = diagnostics
                     if channels is not None:
                         samples[f"observed_J_arm_{arm}"] = diagnostics["J_sp_mean"]
@@ -227,21 +227,21 @@ def replay(args, plan, case):
     counters = result[2].get("executed_group_tiles") if isinstance(result[2], dict) else None
     fallback = {}
     if "cuda_memory_budget" in plan:
-        fallback = verify_cuda_fallback(case, args.registry, plan["scope"], explicit, args.fallback_pool_limit)
+        fallback = verify_cuda_fallback(case, args.registry, plan, explicit, args.fallback_pool_limit)
     put(args.output/"replay.json", dict(observed_recipe=result[1], reversed_or_shifted_route=different[1],
                                         explicit_route=explicit[1], no_registry=no_proof[1],
                                         executed_group_tiles=counters, scientific_errors=metrics, signed_errors=signed,
                                         **fallback))
 
 
-def verify_cuda_fallback(case, registry, scope, incumbent, pool_limit):
+def verify_cuda_fallback(case, registry, plan, incumbent, pool_limit):
     from unittest.mock import patch
 
     import cupy as cp
-    from NRSS_XRD import pixel_integral
+    from NRSS_XRD import layered_scan, pixel_integral
 
     before = registry.read_bytes()
-    active = json.loads(before)["active"][scope]
+    active = json.loads(before)["active"][plan["scope"]]
     proof = registry.parent/f"proof-{active['proof']}.json"
     threshold = json.loads(proof.read_bytes())["cuda_memory"]["required_free_bytes"]
     pool = cp.get_default_memory_pool()
@@ -251,13 +251,14 @@ def verify_cuda_fallback(case, registry, scope, incumbent, pool_limit):
         low = case.automatic(registry)
     assert available.called
     outputs = [low]
-    if threshold > 1:
-        for free in (threshold, threshold+1):
-            with patch.object(cp.cuda.runtime, "memGetInfo", return_value=(free, capacity)):
-                with patch.object(cp.cuda.runtime, "getDeviceProperties", wraps=cp.cuda.runtime.getDeviceProperties):
-                    eligible = case.automatic(registry)
-            assert eligible[1] == case.names[1]
-            np.testing.assert_allclose(eligible[0], incumbent[0], rtol=1e-9, atol=1e-12)
+    at_and_above = []
+    for free in (threshold, threshold+1):
+        reads = iter([(free, capacity)])
+        with patch.object(cp.cuda.runtime, "memGetInfo", side_effect=lambda: next(reads, None) or original()):
+            eligible = case.automatic(registry)
+        assert eligible[1] == case.names[1]
+        np.testing.assert_allclose(eligible[0], incumbent[0], rtol=1e-9, atol=1e-12)
+        at_and_above.append(eligible[1])
     original_props = cp.cuda.runtime.getDeviceProperties
     wrong_props = original_props(cp.cuda.Device().id) | {"uuid": bytes(16)}
     with patch.object(cp.cuda.runtime, "getDeviceProperties", return_value=wrong_props):
@@ -269,7 +270,8 @@ def verify_cuda_fallback(case, registry, scope, incumbent, pool_limit):
         prior_limit = pool.get_limit()
         pool.set_limit(size=pool_limit)
         try:
-            with patch.object(pixel_integral, "cuda_allocation_failure", wraps=pixel_integral.cuda_allocation_failure) as oom:
+            receiver = layered_scan if plan["family"] == "W" else pixel_integral
+            with patch.object(receiver, "cuda_allocation_failure", wraps=receiver.cuda_allocation_failure) as oom:
                 capped = case.automatic(registry)
             assert oom.call_count == 1 and isinstance(oom.call_args.args[1], cp.cuda.memory.OutOfMemoryError)
         finally:
@@ -281,7 +283,8 @@ def verify_cuda_fallback(case, registry, scope, incumbent, pool_limit):
     assert registry.read_bytes() == before
     return dict(cuda_fallback=dict(required_free_bytes=threshold,below_threshold_bytes=threshold-1,
                 ineligible_route=low[1], wrong_device_route=wrong[1], at_threshold_bytes=threshold,
-                above_threshold_bytes=threshold+1, real_pool_oom_route=outputs[-1][1] if pool_limit is not None else None,
+                above_threshold_bytes=threshold+1, at_and_above_routes=at_and_above,
+                real_pool_oom_route=outputs[-1][1] if pool_limit is not None else None,
                 pool_limit_bytes=pool_limit,
                 matches_compact_exactly=True,registry_bytes_preserved=True))
 
@@ -309,7 +312,7 @@ def main():
     initial = device_memory(uuid) if uuid else None
     hardening = campaign.plan.get("hardening")
     recipe_cases = cases(args.family, plan["backend"], Path(campaign.plan["data"]), cuda_tuning=plan.get("cuda_tuning"),
-                         hardening=None if hardening is None else Path(hardening))
+                         hardening=None if hardening is None else Path(hardening), variant=plan.get("variant"))
     for name, case in recipe_cases.items():
         if plan["point_scopes"][name] != case.scope or (plan["baseline"], plan["candidate"]) != case.names:
             raise ValueError(f"physical input or recipe definitions changed for {name}")

@@ -13,7 +13,7 @@ import numpy as np
 
 from NRSS_XRD import (
     Beam, Crystal, DetectorPanel, DetectorResponse, Diffraction, EnergySchedule, Ensemble, Experiment, FiniteDomain,
-    IlluminationSchedule, LatticeMomentCache, Layer, LayerStack, Material, OpticalConstants, PanelAperture,
+    IlluminationSchedule, LatticeMomentCache, Layer, LayerStack, LayeredScattering, Material, OpticalConstants, PanelAperture,
     ScatteringRegion, Texture,
     layered_panel, layered_pixel_integral, prepare_layered_scan, reduce_scan_peak,
 )
@@ -560,7 +560,73 @@ def _footprint(packet, backend, family, guard, cuda_tuning=None):
                       amplitude_audit=amplitude_audit)
 
 
-def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None):
+def _spectral_comparison(packet, backend, guard, variant):
+    from check_spectral_screen import setup
+    from NRSS_XRD.spectral_batch import SpectralBatch
+
+    configurations = {
+        "joint": ((4,4,5,.172,0.), (7,5,9,.075,.047), (1,1,3,.172,-.051)),
+        "small": ((1,1,5,.172,0.), (4,3,7,.075,-.073), (1,1,3,.075,.061)),
+    }
+    slots, poses, ray_count, pitch, offset = configurations[variant][guard]
+    plan = setup(packet, pitch, ray_count, poses, slots, order=3, shaped_density=poses > 1, offset=offset)
+    options = dict(ray_block=64, energy_block=4, pose_block=4, trial_workspace_bytes=64*2**20)
+
+    def run(name, registry=None, shifted=False):
+        used = plan if not shifted else setup(packet, pitch, ray_count, poses, slots, order=3,
+                                              shaped_density=poses > 1, offset=offset+.019)
+        report = used.run(recipe=name, backend=backend, recipe_registry=registry, **options)
+        details = json.loads(report.attrs["provenance_json"])
+        methods = details["executed_group_tiles"]
+        actual = next(iter(methods)) if len(methods) == 1 else list(methods)
+        if actual == "spectral_batch" and not details["spectral_batch_trace"]:
+            raise ValueError("spectral execution did not evaluate optical nodes")
+        return np.asarray(report.I_node_analyzed_integral), actual, dict(
+            modes=details["spectral_batch_trace"], executed_group_tiles=methods)
+
+    def oracle():
+        report = plan.run(recipe="compact", backend="numpy", **options)
+        return np.asarray(report.I_node_analyzed_integral)
+
+    def parity():
+        medium = resolve_backend(backend)
+        indices = [(slot, row) for slot, row in zip(np.ndindex(plan.illumination.weights.shape), plan.members, strict=True)
+                   if row is not None][:2]
+        slots, populations = zip(*indices, strict=True)
+        indices = np.flatnonzero(np.logical_and.reduce([plan._planned_support[slot] for slot in slots]))[:3]
+        rays = next(g.k_out_unit.values for g in plan._geometry if g is not None).reshape(-1, 3)[indices]
+        beams = [plan.illumination.beam_at(*slot) for slot in slots]
+        energy = [plan.illumination.nodes_eV[slot] for slot in slots]
+        worst, location = 0., {}
+        with medium.context():
+            batch = SpectralBatch(medium, plan.stack, energy, [beam.k_in for beam in beams], populations,
+                                  plan.weights, beams, rays, plan.analyzer_basis, pose_block=4, workspace_bytes=2**24)
+            _, paths = batch.evaluate(return_paths=True)
+            for row, (value, beam, regions) in enumerate(zip(energy, beams, populations, strict=True)):
+                scalar = LayeredScattering(plan.stack, value, beam.k_in, rays, recipe="compact")
+                for column, region in enumerate(regions):
+                    observed = medium.to_host(paths[column][row])
+                    expected = scalar.jones_momentum(region)
+                    residual = observed-expected
+                    index = np.unravel_index(abs(residual).argmax(), residual.shape)
+                    error = float(abs(residual[index])/max(abs(expected).max(), 1e-300))
+                    if error >= worst:
+                        worst = error
+                        location = dict(energy_slot=row, grain=column, index=list(map(int, index)),
+                                        real=float(residual[index].real), imaginary=float(residual[index].imag))
+        return worst, location
+
+    return Comparison(("direct", "spectral_batch"), run, oracle,
+                      dict(energy_eV=plan.illumination.nodes_eV.tolist(), rays=ray_count, poses=poses,
+                           pitch_mm=pitch, variant=variant, settings=options),
+                      scope=plan.spectral_recipe_scope(backend=backend, **options),
+                      automatic=lambda registry, shifted=False: run("auto", registry, shifted),
+                      amplitude_audit=parity)
+
+
+def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None, variant=None):
+    if family == "ET":
+        return _spectral_comparison(packet, backend, guard, variant or "joint")
     if family in ("O1", "O2", "O3"):
         from qualification_oop_cases import make_comparison
 

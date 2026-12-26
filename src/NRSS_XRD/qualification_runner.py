@@ -11,11 +11,11 @@ import subprocess
 import sys
 from zipfile import ZipFile
 
-from .qualification import _locked, package_code_digest, stable_digest
+from .qualification import _locked, installed_wheel_digest, package_code_digest, stable_digest
 from .qualified_recipes import _canonical, _publish, _sync, recover_qualified_recipes, restore_qualified_recipe
 
 
-FAMILIES = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3")
+FAMILIES = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3", "ET")
 SESSION_SEEDS = (672413, 913987)
 ROLES = {"primary", "held_out", "sentinel"}
 
@@ -82,6 +82,10 @@ class FrozenCampaign:
             raise ValueError("manifest uses another interpreter")
         self.verify_inputs()
         self._verify_installed()
+        runtime = self.plan.get("environment_identity")
+        if runtime is not None and (runtime["affinity"] != sorted(os.sched_getaffinity(0))
+                or any(os.environ.get(key) != value for key, value in runtime["environment"].items())):
+            raise ValueError("interpreter affinity or frozen runtime environment changed")
         self.stages = {}
         for stage in self.plan["stages"]:
             name = stage["id"]
@@ -115,9 +119,12 @@ class FrozenCampaign:
     def _verify_installed(self):
         wheel = next(x["path"] for x in self.plan["inputs"]
                      if x["sha256"] == self.plan["wheel_sha256"] and x["path"].endswith(".whl"))
+        if self.plan.get("revision") and installed_wheel_digest() != self.plan["wheel_sha256"]:
+            raise ValueError("installed wheel origin does not match the immutable wheel")
         package = Path(__file__).resolve().parent.parent
         with ZipFile(wheel) as archive:
-            installed = [name for name in archive.namelist() if name.startswith("NRSS_XRD/") and not name.endswith("/")]
+            installed = [name for name in archive.namelist() if not name.endswith("/") and (
+                name.startswith("NRSS_XRD/") or name.endswith((".dist-info/METADATA", ".dist-info/WHEEL")))]
             if not installed or any(_file_digest(package/name) != sha256(archive.read(name)).hexdigest()
                                     for name in installed):
                 raise ValueError("installed files do not match the frozen wheel")

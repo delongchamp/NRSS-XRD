@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 _FORMAT = "layered-convergence-1"
 _LAYERED = frozenset({"incident_reuse", "compact", "compact_fused"})
 _RECIPES = _LAYERED | {"matmul", "harmonic", "angular_gram", "compact_batch", "species_broadcast",
-                       "oop_blocked", "oop_power", "oop_gram"}
+                       "oop_blocked", "oop_power", "oop_gram", "spectral_batch"}
 
 
 def _canonical(record):
@@ -75,7 +75,7 @@ def _verify_raw_proof(path, digest, identity):
     plan = proof["plan"]
     if proof["record"]["plan"] != stable_digest(plan):
         raise ValueError("raw evidence records a different plan")
-    return stable_digest(plan), plan["scope"], plan["candidate"]
+    return stable_digest(plan), plan["scope"], plan["candidate"], plan.get("build")
 
 
 def _check_raw_proof(path, certificate):
@@ -83,7 +83,10 @@ def _check_raw_proof(path, certificate):
     stat = location.stat()
     identity = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
     actual = _verify_raw_proof(location, certificate["evidence_digest"], identity)
-    if actual != (certificate["plan_digest"], certificate["scope"], certificate["recipe"]):
+    from .qualification import installed_wheel_digest
+
+    if (actual[:3] != (certificate["plan_digest"], certificate["scope"], certificate["recipe"])
+            or actual[3] is not None and actual[3] != installed_wheel_digest()):
         raise ValueError("raw qualification evidence does not match its certificate")
 
 

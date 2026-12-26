@@ -104,8 +104,9 @@ def freeze(args):
                 ("bulk", "pgBTTT_GIRXRD", "audit"), ("bulk", "pgBTTT_GIRXRD", "tables")):
             entries.append(e/relative)
     entries.extend(sorted(SCRIPTS.glob("*.py")))
+    entries.append(SCRIPTS/"cuda_allocation_trace.c")
     if hardening is not None:
-        entries.extend((hardening/"SHA256SUMS", hardening/"plans"/"oop.json", *sorted(
+        entries.extend((hardening/"SHA256SUMS", hardening/"plans"/"oop.json", hardening/"plans"/"five.json", *sorted(
             (hardening/"plans"/"oop-inputs").glob("*.json"),
         )))
     if args.trace_library:
@@ -173,7 +174,7 @@ def freeze(args):
         path = path.resolve()
         entries.append(path)
         nominee = get(path)
-        if (not isinstance(nominee, dict) or not nominee.keys() <= {"family", "nominee", "order", "tuning_screen"}
+        if (not isinstance(nominee, dict) or not nominee.keys() <= {"family", "nominee", "order", "tuning_screen", "variant"}
                 or nominee["family"] not in FINITE_WORKFLOWS or type(nominee["nominee"]) is not str
                 or not nominee["nominee"].strip()):
             raise ValueError("invalid contender definition")
@@ -187,7 +188,10 @@ def freeze(args):
             screen_path = screen_path.resolve()
             entries.append(screen_path)
         tuning = _selected_tuning(screen_path, budget, family)
-        sample = finite_cases(family, backend, e, cuda_tuning=tuning, hardening=hardening)
+        variant = nominee.get("variant")
+        if variant is not None and (family != "ET" or variant not in ("joint", "small")):
+            raise ValueError("variant must identify a supported physical ET point")
+        sample = finite_cases(family, backend, e, cuda_tuning=tuning, hardening=hardening, variant=variant)
         names = list(sample)
         if "order" in nominee:
             names = nominee["order"]
@@ -207,7 +211,7 @@ def freeze(args):
             raise ValueError("duplicate contender or overlapping primary scope")
         workflows[point_id] = {
             **plan, "family": family, "scope": primary_scope, "point_scopes": point_scopes,
-            "point_id": point_id, "ordered_cases": names,
+            "point_id": point_id, "ordered_cases": names, "variant": variant,
             "workload": stable_digest(list(point_scopes.items())),
             "boundary": "complete finite request through synchronized host",
             "observable": {"B": "signed tensor amplitudes", "M": "ordered signed species power",
@@ -215,7 +219,8 @@ def freeze(args):
                            "H": "ordered finite-population edit powers", "I": "physical pixel integrals",
                            "W": "scan detector counts and fixed/moving peak areas",
                            "O1": "one weighted OOP power request", "O2": "ordered distributions at fixed polarization",
-                           "O3": "ordered distribution by coherency power array"}[family],
+                           "O3": "ordered distribution by coherency power array",
+                           "ET": "ordered energy and orientation-resolved detector powers"}[family],
             "cases": dict(zip(names, ROLES, strict=True)), "baseline": baseline,
             "candidate": candidate, "harmonic": family in ("R", "O1", "O2", "O3"),
         }

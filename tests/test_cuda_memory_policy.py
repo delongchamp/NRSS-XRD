@@ -69,3 +69,50 @@ def test_budget_changes_only_cuda_memory_gates():
         faulty = deepcopy(record)
         faulty["sessions"][0]["cases"]["test"][gate][evidence] = challenger
         assert score_scope(plan,faulty,rules)["decision"] == independent.evaluate(plan,faulty,rules)["decision"] == "retain"
+
+    # Independently validate raw traces and the larger peak in the second session.
+    v2 = dict(budget, format="cuda-initial-free-v2", pci_bus_id="0000:af:00.0")
+    v2_plan = dict(plan, cuda_memory_budget=v2, cuda_provisional_envelope=dict(
+        budget=v2, family="I", peak_bytes=800, required_free_bytes=800, tuning=tuning))
+    v2_record = deepcopy(record)
+    v2_record["plan"] = stable_digest(v2_plan)
+    raw = v2_record["cuda_peak_traces"] = {}
+    for session_index, session in enumerate(v2_record["sessions"]):
+        for case_index, (name, trial) in enumerate(session["cases"].items()):
+            sources = trial["cuda_peak_source"] = []
+            for arm in range(2):
+                total = 700 if (session_index, case_index, arm) == (1, 0, 1) else trial["peaks"]["cuda_total"][arm]
+                trial["peaks"]["cuda_total"][arm] = total
+                entry = trial["cuda_accounting"][arm] = dict(accounting(total), cold_trace_baseline_bytes=40)
+                path = stable_digest((session_index, case_index, arm))
+                source = dict(mode="shared_dedicated_attempt", receipt=path, peaks_sha256="a"*64, device_sha256="b"*64)
+                sources.append(source)
+                trace = dict(
+                    invalid_or_dropped=[], pool_hook_errors=[], async_event_count=0, async_pool_reserved_high_bytes=0,
+                    measurements=dict(baseline=dict(device_used_bytes=40),
+                                      completed=dict(device_used_bytes=total+20)),
+                    device_usage_after_pool_allocations=[dict(device_used_bytes=total+20)],
+                    device_lifetimes_after_baseline=[[1,0,16384,total-20]],
+                    cupy_live_peak_bytes=trial["peaks"]["cuda_live"][arm],
+                    pool_reserved_driver_peak_bytes=trial["peaks"]["cuda_reserved"][arm],
+                    device_bytes_at_end=total-20, known_device_peak_bytes=total-20,
+                )
+                assert entry["device_peak_bytes"] == total+20
+                raw[path] = dict(trace=trace, evidence=source, process=2)
+    v2_record["cuda_memory_envelope"] = dict(v2_plan["cuda_provisional_envelope"],
+                                            peak_bytes=700, required_free_bytes=680)
+    assert score_scope(v2_plan,v2_record,rules) == independent.evaluate(v2_plan,v2_record,rules)
+    assert score_scope(v2_plan,v2_record,rules)["decision"] == "numeric_pass"
+    for fault in ("second session", "dropped events", "invalid ordering", "case role"):
+        result = deepcopy(v2_record)
+        sample = next(iter(result["cuda_peak_traces"].values()))["trace"]
+        if fault == "second session":
+            result["cuda_memory_envelope"]["peak_bytes"] = 300
+        elif fault == "dropped events":
+            sample["invalid_or_dropped"] = [["dropped", 1]]
+        elif fault == "invalid ordering":
+            sample["device_usage_after_pool_allocations"][0]["device_used_bytes"] = 30
+        else:
+            session = result["sessions"][0]
+            session["cases"] = dict(reversed(list(session["cases"].items())))
+        assert score_scope(v2_plan,result,rules)["decision"] == independent.evaluate(v2_plan,result,rules)["decision"] == "retain"

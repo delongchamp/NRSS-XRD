@@ -111,6 +111,9 @@ class OOPConvergence:
 class OOPConvergenceError(ArithmeticError):
     """At least one independent angular comparison exceeded the allowed error."""
 
+    def __init__(self, message):
+        super().__init__(message)
+
 
 def _check_angular(results, tolerance):
     reference = results[0][1].power

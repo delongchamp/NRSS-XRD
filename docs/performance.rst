@@ -78,3 +78,8 @@ Run and inspect the private campaign with::
 Use ``recipe="auto"`` and the explicit generated ``recipe_registry`` path
 on compatible public calls. Direct calls and auto without a registry
 have safe installed reference routes.
+
+Use ``scripts/launch_hardening.py index`` with the frozen manifest paths to
+bind the shards to one Git tree and wheel. Use its ``resume``, ``audit``
+and ``undo`` commands with that index. ``inspect`` prints the pinned
+interpreter, affinity and private registry paths for user calls.
