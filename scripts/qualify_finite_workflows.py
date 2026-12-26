@@ -195,12 +195,15 @@ def memory(args, campaign, plan, case, initial=None, before_processes=None):
             try:
                 charged = trace_charge(peaks, initial, device_memory(uuid))
                 after_processes = compute_residency(uuid)
+                additions = after_processes.keys()-before_processes.keys()
                 if (any(after_processes.get(pid) != resident for pid, resident in before_processes.items())
-                        or len(after_processes.keys()-before_processes.keys()) != 1):
+                        or len(additions) != 1):
                     raise ValueError("Unstable CUDA process residency during isolated peak measurement")
                 values["cuda_total"] = charged["cuda_total"]
+                # NVML reports the host PID while CUPTI uses the namespace of this worker.
                 accounting = dict(charged["accounting"],device_uuid=uuid,
-                                  initial_compute_residency_mib=before_processes,final_compute_residency_mib=after_processes)
+                                  initial_compute_residency_mib=before_processes,final_compute_residency_mib=after_processes,
+                                  nvml_process_id=next(iter(additions)))
             except ValueError as error:
                 values["cuda_total"] = None
                 measurement_issue = str(error)

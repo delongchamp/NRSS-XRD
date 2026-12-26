@@ -75,7 +75,9 @@ def independently_replay_trace(case, arm, raw, account):
         "dedicated trace provenance")
     evidence = raw[reference["receipt"]]
     observed = evidence["trace"]
-    require(evidence["evidence"] == reference and str(evidence["process"]) in account["final_compute_residency_mib"],
+    require(evidence["evidence"] == reference and type(evidence["process"]) is int and evidence["process"] > 0
+            and account["nvml_process_id"] not in account["initial_compute_residency_mib"]
+            and account["nvml_process_id"] in account["final_compute_residency_mib"],
             "trace process")
     require(not observed["invalid_or_dropped"] and not observed["pool_hook_errors"], "complete CUDA event coverage")
     raw_device_log = evidence["device_csv"]

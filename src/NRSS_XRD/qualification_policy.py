@@ -186,7 +186,9 @@ def _validate_peak_trace(case, arm, accounting, traces):
         raise ValueError("CUDA trace source lacks its dedicated receipt")
     evidence = traces[receipt["receipt"]]
     trace = evidence["trace"]
-    if evidence["evidence"] != receipt or str(evidence["process"]) not in accounting["final_compute_residency_mib"]:
+    resident = accounting["final_compute_residency_mib"].keys()-accounting["initial_compute_residency_mib"].keys()
+    if (evidence["evidence"] != receipt or resident != {accounting["nvml_process_id"]}
+            or type(evidence["process"]) is not int or evidence["process"] <= 0):
         raise ValueError("CUDA trace process identity changed")
     if trace["invalid_or_dropped"] or trace["pool_hook_errors"]:
         raise ValueError("CUDA trace dropped or rejected allocation events")
