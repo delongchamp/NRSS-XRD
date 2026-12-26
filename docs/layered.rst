@@ -228,3 +228,9 @@ when passing variance for bins correlated by detector response or rebinning.
 shifted audit for a direct continuous average. Its ``run`` method repeats
 the accepted angular grid with the original inputs. Prepare a fresh
 quadrature for a new optical response, field, density or domain.
+
+``PreparedAzimuthQuadrature.revalidate_response`` tests a proposed optical
+edit on the accepted grid and additional independently shifted grids.
+Supply the original density for a nonuniform snapshot. An unsafe proposal
+triggers full direct refinement within the original cap. Use a new
+propagation plan when the stack changes.

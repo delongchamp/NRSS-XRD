@@ -217,6 +217,29 @@ def test_reuse_resolved_angular_quadrature(backend):
         snapshot.run()
 
 
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_response_edit_revalidates_independent_angular_grids(backend):
+    solver, grain, contrast = setup(backend)
+    fields = solver.incoming_basis[[1]]
+    texture = lambda angle: 1. + .5*np.cos(angle-.23)
+    plan = solver.prepare_azimuth(grain)
+    snapshot = plan.prepare_quadrature(texture, density_bandwidth=1, fields=fields, max_nodes=2003)
+    update = contrast.copy()
+    update[1, 2, 0] += .67j
+    update[1, 0, 2] += .67j
+    with pytest.raises(ValueError, match="frozen texture"):
+        snapshot.revalidate_response(update)
+    checked = snapshot.revalidate_response(update, texture=texture)
+    expected = plan.with_response(update)
+    try:
+        direct = expected.average(texture, density_bandwidth=1, fields=fields, start_rad=.41, max_nodes=2003)
+        np.testing.assert_allclose(solver.backend.to_host(checked.power), solver.backend.to_host(direct.power),
+                                   rtol=3e-6, equal_nan=True)
+    finally:
+        expected.release()
+    assert len(checked.diagnostics["proposal_checks"]) == 3
+
+
 @pytest.mark.gpu
 def test_continuous_and_cached_cuda(monkeypatch):
     assert resolve_backend("cupy").device is not None

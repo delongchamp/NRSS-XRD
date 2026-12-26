@@ -61,6 +61,79 @@ class PreparedAzimuthQuadrature:
                        "returned_rays": result.diagnostics["executed_rays"]}
         return AzimuthResult(result.power, None, diagnostics)
 
+    def revalidate_response(self, contrast, *, texture=None, probe_counts=None):
+        """Check an edited response with independently shifted direct grids.
+
+        The stack, geometry, field, analyzer and domain remain those of
+        this snapshot. Pass the original deterministic density for a
+        nonuniform snapshot. If the proposed grid fails, use a newly
+        resolved direct integral under the original tolerance and cap.
+        """
+        from .azimuth import AzimuthResult
+
+        if not _same_quadrature_owner(self._plan, self._identity):
+            raise ValueError("the direct azimuth plan changed; prepare and verify a fresh quadrature")
+        if texture is None:
+            texture = 1.
+        previous = self.diagnostics
+        for angles, weights in (
+            (self.azimuth_rad, self.weights), (self.challenge_azimuth_rad, self.challenge_weights),
+        ):
+            same, _, _ = _texture_weights(texture, angles)
+            if same is None or not np.allclose(same, weights, rtol=2e-13, atol=1e-16):
+                raise ValueError("response revalidation requires the frozen texture density")
+        domain, fields, coherency, analyzer = self._inputs
+        common = dict(domain=domain, fields=fields, coherency=coherency, analyzer_basis=analyzer)
+        new_plan = self._plan.with_response(contrast)
+        try:
+            proposal = new_plan.run(self.azimuth_rad, weights=self.weights, **common)
+            proposed = new_plan.backend.to_host(proposal.power)
+            challenge = new_plan.run(self.challenge_azimuth_rad, weights=self.challenge_weights, **common)
+            valid = new_plan.plan.valid
+            tolerance = previous["requested_positional_tolerance"]
+            cap = previous["max_nodes"]
+            origin = previous["start_rad"]
+            if probe_counts is None:
+                count = len(self.azimuth_rad)
+                counts = [min(cap, count+12), min(cap, 2*count+3)]
+            else:
+                counts = [_node_count(n, "probe_counts", 3) for n in probe_counts]
+                if len(counts) < 2 or len(set(counts)) != len(counts) or max(counts) > cap:
+                    raise ValueError("give at least two distinct probe counts within the quadrature cap")
+            alternate = new_plan.backend.to_host(challenge.power)
+            checks = [dict(nodes=len(self.challenge_azimuth_rad), change=_difference(proposed, alternate, valid))]
+            safe = _passes(checks[-1]["change"], tolerance/2)
+            for i, count in enumerate(counts):
+                angle = origin + _TAU*(np.arange(count) + _SHIFTS[(i+4) % len(_SHIFTS)])/count
+                weights, _, _ = _texture_weights(texture, angle)
+                if weights is None:
+                    checks.append(dict(nodes=count, failure="grid sampled zero density"))
+                    safe = False
+                    continue
+                measured = new_plan.backend.to_host(new_plan.run(angle, weights=weights, **common).power)
+                row = dict(nodes=count, change=_difference(proposed, measured, valid),
+                           previous_probe_change=_difference(alternate, measured, valid))
+                checks.append(row)
+                safe &= _passes(row["change"], tolerance/2) and _passes(row["previous_probe_change"], tolerance/2)
+                alternate = measured
+            extent = dict(response_edited=True, proposal_accepted=bool(safe), proposal_nodes=len(self.azimuth_rad),
+                          proposal_checks=checks)
+            if safe:
+                diagnostics = {**previous, **proposal.diagnostics, **extent, "angular_mode": "continuous",
+                               "quadrature_reused": True, "response_positional_evaluations": len(checks)+1}
+                return AzimuthResult(proposal.power, None, diagnostics)
+            try:
+                result = new_plan.average(
+                    texture, density_bandwidth=previous["density_bandwidth"], minimum_width_rad=previous["minimum_width_rad"],
+                    start_rad=origin, positional_tolerance=tolerance, max_nodes=cap, **common,
+                )
+            except AzimuthConvergenceError as exc:
+                raise AzimuthConvergenceError(str(exc), {**exc.diagnostics, **extent}) from exc
+            diagnostics = {**result.diagnostics, **extent, "quadrature_reused": False}
+            return AzimuthResult(result.power, result.paths, diagnostics)
+        finally:
+            new_plan.release()
+
 
 def _quadrature_identity(prepared):
     p = prepared.plan
