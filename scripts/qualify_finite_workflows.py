@@ -17,7 +17,7 @@ from qualification_cases import comparison
 from qualify_cv import host_peak_rss
 
 
-FAMILIES = ("B", "R", "H")
+FAMILIES = ("B", "M", "R", "H", "I", "W")
 ROLES = ("primary", "held_out", "sentinel")
 
 

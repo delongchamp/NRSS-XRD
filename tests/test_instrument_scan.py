@@ -10,6 +10,8 @@ from NRSS_XRD import (
 )
 from NRSS_XRD.conventions import wavelength_A
 from NRSS_XRD.optics import atomic_f0
+from NRSS_XRD.qualification import stable_digest
+from NRSS_XRD.qualified_recipes import stage_qualified_recipes
 from NRSS_XRD.results import write_netcdf
 
 
@@ -149,3 +151,33 @@ def test_elastic_jones_reflecting_film():
 @pytest.mark.gpu
 def test_elastic_jones_reflecting_film_cuda():
     _check_elastic_jones("cupy")
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_batched_pixel_scan_keeps_support_and_response(backend, tmp_path, monkeypatch):
+    illumination, panel, stack, groups, dose, _ = _case(absorbing=True, elastic=True)
+    grid = np.arange(-2, 3, dtype=float)
+    blur = np.exp(-grid**2/2.)
+    blur /= blur.sum()
+    kwargs = dict(dose_options=dose, pixel_integral=True, detector_response=DetectorResponse(
+        psf=[blur], efficiency=.7, throughput=0., fluorescence=.01, readout_background=5.,
+    ))
+    options = dict(backend=backend, max_order=33, ray_block=256)
+    scan = prepare_layered_scan(stack, illumination, panel, groups, **kwargs)
+    expected = scan.run(recipe="compact", **options)
+    digest = stable_digest("isolated compact batch test")
+    key = scan.pixel_recipe_scope(**options)
+    path = stage_qualified_recipes(tmp_path/"staged", {key: "compact_batch"},
+                                   plan_digest=digest, evidence_digest=digest)
+    monkeypatch.setenv("NRSS_XRD_QUALIFICATION_STAGE", str(path.parent))
+    actual = scan.run(recipe="auto", recipe_registry=path, **options)
+    assert "compact_batch" in actual.attrs["provenance_json"]
+    for key in ("I_node_analyzed_integral_computed", "I_node_before_psf", "I_node_after_psf",
+                "I_detector", "node_readout_valid", "node_computed"):
+        xr.testing.assert_allclose(actual[key], expected[key], rtol=3e-11, atol=1e-12)
+    assert (actual.I_detector.where(actual.detector_active).values[:, 0, 1:] == 5.).all()
+    changed = scan.run(recipe="auto", recipe_registry=path, ray_block=255,
+                       backend=backend, max_order=33)
+    assert "compact_batch" not in changed.attrs["provenance_json"]
+    with pytest.raises(ValueError, match="unresolved pixel integral"):
+        scan.run(recipe="compact_batch", backend=backend, max_order=3, rtol=0.)

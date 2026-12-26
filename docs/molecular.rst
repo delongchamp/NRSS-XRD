@@ -43,3 +43,16 @@ Historical pgBTTT
 ``scripts/check_pgbttt.py`` checks the supplied immutable packet and regenerates its original and conjugation-only traces. ``scripts/check_pgbttt_models.py`` uses the same cropped coordinates and energy lookups for finite signed amplitudes and three-dimensional Gaussian correlations. It records seed integrals, signed linecuts and a reproducible seed bootstrap. Both scripts write to an explicit directory outside the input packet. Sodium-only selection is preserved to isolate the model changes. The model tables use the requested energies and store the historical selections independently. Charge-state labels identify simulation snapshots. Experimental potentials and scan positions require the original measurements.
 
 ``scripts/check_pgbttt_mixtures.py`` finds pairs of disjoint state mixtures with the same normalized common-window spectrum and measures their difference in a held-out q interval. The original spectra retain their raw scales. The mixture weights describe each state's share of the signal at the reference energy. To obtain number weights divide by the corresponding raw state intensities at that energy and normalize again. ``forward_sweep`` batches explicit parameter rows, and ``weighted_residuals`` and ``sensitivity_rank`` compare predictions using the stated uncertainty and parameter scaling.
+
+Signed scalar ensemble spectra
+------------------------------
+
+``Ensemble.signed_species_power`` combines independent finite members using one probability mass per member. Pass ordered member positions in Å, one zero-based species index per site, Cartesian q rows in Å⁻¹, and an energy-by-species array of electron factors. The host power axes are sign, q row and energy. The two signs use the same complex spectrum and distinct phases. Average their powers only when the experimental population calls for an equal signed mixture. Ask for the separate member amplitudes with ``return_amplitudes=True`` to audit weak or cancelling terms.
+
+The pgBTTT held-out comparison script reads a CSV with ``energy_eV,q_Ainv,intensity,uncertainty,exposure_s,valid`` columns. It evaluates the chosen ion and state within common q and energy coverage. An explicit calibration scales model power into measured units. The output retains predictions, residuals and validity in a NetCDF dataset. Run the synthetic import and the model-only sensitivity sweep from the same checked model arrays.
+
+.. code-block:: bash
+
+   "$PY" /absolute/source/scripts/check_pgbttt_holdout.py /absolute/models /absolute/holdout
+   "$PY" /absolute/source/scripts/check_pgbttt_holdout.py /absolute/models /absolute/comparison \
+       --linecut /absolute/linecut.csv --ion cl --state end150 --calibrated-scale "$MODEL_SCALE"

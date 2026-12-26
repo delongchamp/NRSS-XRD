@@ -9,10 +9,67 @@ from .backends import resolve_backend
 from .conventions import real_array
 from .detector import DetectorPanel, _directions, _solid_angle
 from .experiments import Beam
-from .layered_scattering import LayeredScattering, _validate_recipe
+from .layered_scattering import LayeredScattering, _array_identity, _coherent_regions, _validate_recipe
 from .layers import LayerStack
-from .polarization import analyzer_weights as validate_analyzer
+from .polarization import analyzer_reference, analyzer_weights as validate_analyzer
 from .propagation import grazing_born_power, straight_attenuation
+from .qualification import recipe_scope, stable_digest
+from .qualified_recipes import read_workflow_recipe
+
+
+def _pixel_digest(value):
+    if value is None:
+        return None
+    array = np.asarray(value)
+    if array.dtype.kind == "O":
+        return array.dtype.str, array.shape, stable_digest(array.tolist())
+    return _array_identity(array)
+
+
+def _pixel_panel(panel, roi):
+    return {
+        "shape": panel.shape, "xyz_mm": _pixel_digest(panel.reference_xyz_mm),
+        "basis": [_pixel_digest(panel.u_hat), _pixel_digest(panel.v_hat)], "pitch_mm": _pixel_digest(panel.pitch_mm),
+        "reference_pixel": _pixel_digest(panel.reference_pixel), "mask": _pixel_digest(panel.mask),
+        "roi": _pixel_digest(roi), "beamstop_deg": panel.beamstop_deg,
+    }
+
+
+def _pixel_regions(groups):
+    return [
+        [{
+            "layer": region.layer, "xyz_A": _pixel_digest(region._positions),
+            "local_offsets_A": _pixel_digest(region._offsets), "contrast": _pixel_digest(region._contrast),
+            "occupancy": _pixel_digest(region._occupancy), "domain": region._domain_identity(),
+            "elastic": [(element, _pixel_digest(weights)) for element, weights in region._elastic_terms],
+            "reference_Ainv": region._elastic_reference,
+        } for region in _coherent_regions(group)]
+        for group in groups
+    ]
+
+
+def pixel_integral_scope(stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
+                         analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=1e-14,
+                         max_order=33, backend="numpy", device=None, ray_block=256, trial_workspace_bytes=256 * 2**20):
+    """Fingerprint one exact DWBA pixel integral including its footprint and tolerances."""
+    if callable(members):
+        return None
+    medium = resolve_backend(backend, device)
+    energies = np.atleast_1d(real_array(energies_eV, "energies_eV"))
+    geometry = stable_digest({
+        "energies_eV": _pixel_digest(energies), "beam": _pixel_digest(beam.k_in),
+        "panel": _pixel_panel(panel, roi), "rtol": float(rtol), "atol": float(atol_electron2_sr),
+        "ray_block": ray_block, "max_order": max_order,
+        "fields": _pixel_digest(beam.fields([0.])), "coherency": _pixel_digest(beam.coherencies),
+        "analyzers": _pixel_digest(analyzer_reference(analyzer_basis)),
+        "analyzer_weights": _pixel_digest(validate_analyzer(analyzer_weights)),
+    })
+    response = stable_digest({
+        "layers": [(layer.name, layer.thickness_nm, _pixel_digest(layer.permittivity(energies))) for layer in stack.layers],
+        "members": _pixel_regions(members), "weights": _pixel_digest(weights),
+    })
+    return recipe_scope(medium.name, dict(device=medium.device, precision="complex128", phase_cache=False,
+                                         workspace_bytes=trial_workspace_bytes), "layered_pixel_integral", geometry, response)
 
 
 def _footprint(center, axes, pitch):
@@ -60,7 +117,7 @@ def layered_pixel_integral(
     analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=1e-14,
     max_order=33, backend="numpy", device=None, ray_block=256, recipe="direct",
     trial_workspace_bytes=256 * 2**20,
-    propagation="dwba",
+    propagation="dwba", recipe_registry=None,
 ):
     """Integrate grazing diffraction power over each selected detector pixel.
 
@@ -74,6 +131,10 @@ def layered_pixel_integral(
     footprint. At the cap unresolved signals are NaN with pixel_resolved=False.
     rtol and atol_electron2_sr apply to each analyzer and incident state.
 
+    The exact compact_batch recipe joins nodes from nearby unresolved pixels
+    into a ray block and retains separate weighted sums and convergence
+    histories for every footprint.
+
     Physical pixel clipping supports the planar sample horizon. A nonzero
     angular beamstop needs a different footprint rule and raises ValueError.
     The center-sampled observable remains available through layered_panel.
@@ -82,13 +143,13 @@ def layered_pixel_integral(
         raise TypeError("stack, beam and panel must use their public types")
     if beam.k_in[2] >= 0 or panel.beamstop_deg != 0:
         raise ValueError("pixel integration requires downward incidence and a zero angular beamstop")
-    _validate_recipe(recipe, trial_workspace_bytes)
+    _validate_recipe("compact" if recipe == "compact_batch" else recipe, trial_workspace_bytes)
     if propagation not in ("dwba", "born", "straight"):
         raise ValueError("propagation must be dwba, born or straight")
     if propagation != "dwba" and recipe != "direct":
         raise ValueError("Born and straight paths require the direct recipe")
-    if recipe == "auto":
-        raise ValueError("pixel integration requires an explicit exact recipe")
+    if recipe_registry is not None and recipe != "auto":
+        raise ValueError("recipe_registry requires recipe='auto'")
     if type(ray_block) is not int or ray_block < 1:
         raise ValueError("ray_block must be a positive integer")
     if type(max_order) is not int or max_order < 3:
@@ -97,10 +158,26 @@ def layered_pixel_integral(
     if relative < 0 or absolute < 0 or (relative == 0 and absolute == 0):
         raise ValueError("pixel tolerances must be nonnegative with at least one positive")
     transmission = validate_analyzer(analyzer_weights)
+    roi = None if roi is None else np.array(roi, copy=True)
+    if weights is not None:
+        weights = np.array(weights, copy=True)
     geometry = panel.geometry(beam, energies_eV, roi=roi)
     fields, coherency = beam.fields([0.]), beam.coherencies
     states = len(fields) if fields is not None else len(coherency)
     energies = geometry.energy_eV.values
+    fixed = None if callable(members) else tuple(_coherent_regions(group) for group in members)
+    if recipe == "auto":
+        scope = None
+        if recipe_registry is not None and fixed is not None and geometry.valid.any():
+            scope = pixel_integral_scope(
+                stack, energies, beam, panel, fixed, weights=weights, roi=roi,
+                analyzer_weights=analyzer_weights, analyzer_basis=analyzer_basis, rtol=relative, atol_electron2_sr=absolute,
+                max_order=max_order, backend=backend, device=device, ray_block=ray_block,
+                trial_workspace_bytes=trial_workspace_bytes,
+            )
+        recipe = read_workflow_recipe(recipe_registry, scope, allowed={"compact_batch"}, default="compact")
+    batched = recipe == "compact_batch"
+    solve_recipe = "compact" if batched else recipe
     shape = (len(energies), *panel.shape)
     power = np.full((*shape, 2, states), np.nan)
     errors = np.full_like(power, np.nan)
@@ -110,15 +187,41 @@ def layered_pixel_integral(
     resolved = np.zeros(shape, bool)
     axes = np.stack([panel.u_hat, panel.v_hat])
     distance = np.cross(*axes) @ panel.reference_xyz_mm
-    groups = tuple(tuple(members(float(energy))) for energy in energies) if callable(members) else (tuple(members),) * len(energies)
+    groups = tuple(tuple(members(float(energy))) for energy in energies) if fixed is None else (fixed,) * len(energies)
     medium = resolve_backend(backend, device)
     incident = [None] * len(energies)
     routes = {}
     attenuation = [straight_attenuation(stack, energy) if propagation == "straight" else None for energy in energies]
     tested_orders = np.unique([o for o in (1, 2, 3, 5, 9, 17, 25, 33, max_order) if o <= max_order])
+    def evaluate(scan, rays):
+        if propagation == "dwba":
+            if incident[scan] is None:
+                calc = incident[scan] = LayeredScattering(
+                    stack, energies[scan], beam.k_in, rays, backend=backend,
+                    device=device, recipe=solve_recipe, trial_workspace_bytes=trial_workspace_bytes,
+                )
+            else:
+                calc = incident[scan]._with_rays(rays)
+            value = calc.population(groups[scan], weights=weights, fields=fields, coherency=coherency,
+                                    analyzer_basis=analyzer_basis)
+            for method, count in calc.population_recipes.items():
+                executed = "compact_batch" if batched and method == "compact" else method
+                routes[executed] = routes.get(executed, 0)+count
+        else:
+            with medium.context():
+                value = grazing_born_power(medium, stack, energies[scan], beam, rays, groups[scan],
+                                          weights, analyzer_basis, attenuation[scan])
+            routes[propagation] = routes.get(propagation, 0)+1
+        with medium.context():
+            return medium.to_host(value)
+
+    footprints = {}
     for v, u in np.argwhere(geometry.roi.values):
         triangles, fraction[v, u], angle[v, u] = _footprint(geometry.position_xyz_mm.values[v, u], axes, panel.pitch_mm)
-        if not angle[v, u] or panel.mask[v, u]:
+        if angle[v, u] == 0 or panel.mask[v, u]:
+            continue
+        if batched:
+            footprints[v, u] = triangles
             continue
         previous = None
         stable = np.zeros(len(energies), int)
@@ -129,25 +232,7 @@ def layered_pixel_integral(
                 orders[scan, v, u] = order
                 for start in range(0, len(omega), ray_block):
                     block = slice(start, start + ray_block)
-                    if propagation == "dwba":
-                        if incident[scan] is None:
-                            calc = incident[scan] = LayeredScattering(
-                                stack, energies[scan], beam.k_in, rays[block], backend=backend,
-                                device=device, recipe=recipe, trial_workspace_bytes=trial_workspace_bytes,
-                            )
-                        else:
-                            calc = incident[scan]._with_rays(rays[block])
-                        value = calc.population(groups[scan], weights=weights, fields=fields, coherency=coherency,
-                                                analyzer_basis=analyzer_basis)
-                        for method, count in calc.population_recipes.items():
-                            routes[method] = routes.get(method, 0)+count
-                    else:
-                        with medium.context():
-                            value = grazing_born_power(medium, stack, energies[scan], beam, rays[block], groups[scan],
-                                                       weights, analyzer_basis, attenuation[scan])
-                        routes[propagation] = routes.get(propagation, 0)+1
-                    with medium.context():
-                        signals[scan] += np.einsum("r,rce->ce", omega[block], medium.to_host(value))
+                    signals[scan] += np.einsum("r,rce->ce", omega[block], evaluate(scan, rays[block]))
                 if previous is None:
                     continue
                 delta = signals[scan] - previous[scan]
@@ -160,6 +245,37 @@ def layered_pixel_integral(
             if resolved[:, v, u].all():
                 break
             previous = signals
+    if batched:
+        for scan in range(len(energies)):
+            pending = list(footprints)
+            previous = np.full(power.shape[1:], np.nan)
+            stable = np.zeros(panel.shape, dtype=int)
+            for order in tested_orders:
+                if not pending:
+                    break
+                size = max(1, ray_block//(3*order**2))
+                live = []
+                for start in range(0, len(pending), size):
+                    pixels = pending[start:start+size]
+                    nodes = [_quadrature(footprints[pixel], int(order), distance) for pixel in pixels]
+                    rays = np.concatenate([pair[0] for pair in nodes])
+                    signal = np.concatenate([evaluate(scan, rays[i:i+ray_block]) for i in range(0, len(rays), ray_block)])
+                    offset = 0
+                    for (v, u), (_, omega) in zip(pixels, nodes, strict=True):
+                        last = offset+len(omega)
+                        value = np.einsum("r,rce->ce", omega, signal[offset:last])
+                        offset = last
+                        orders[scan, v, u] = order
+                        delta = value-previous[v, u]
+                        errors[scan, v, u] = delta
+                        stable[v, u] = stable[v, u] + 1 if np.all(abs(delta) <= absolute+relative*abs(value)) else 0
+                        previous[v, u] = value
+                        if stable[v, u] >= 2:
+                            power[scan, v, u] = value
+                            resolved[scan, v, u] = True
+                        else:
+                            live.append((v, u))
+                pending = live
     illuminated = np.broadcast_to(angle > 0, shape)
     active = illuminated & geometry.detector_active.values & geometry.roi.values
     geometry = geometry.assign_coords(analyzer=["s", "p"], incident=np.arange(states))

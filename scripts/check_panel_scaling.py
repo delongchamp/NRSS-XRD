@@ -51,13 +51,13 @@ def _pin(cores):
 
 
 def _tile(item):
-    lo, hi, backend, block = item
+    lo, hi, backend, block, recipe = item
     stack, energy, beam, region, full = FIXTURE
     start = perf_counter()
     panel = DetectorPanel((hi-lo, full.shape[1]), full.reference_xyz_mm, full.pitch_mm,
                           reference_pixel=full.reference_pixel-[0, lo], u_hat=full.u_hat,
                           v_hat=full.v_hat, mask=full.mask[lo:hi])
-    prepared = layered_panel(stack, [energy], beam, panel, [region], recipe="compact", ray_block=block,
+    prepared = layered_panel(stack, [energy], beam, panel, [region], recipe=recipe, ray_block=block,
                              analyzer_basis=[0, 1, .2], backend=backend, return_xarray=False)
     native_ready = perf_counter()
     result = prepared.to_xarray().assign_coords(v=np.arange(lo, hi))
@@ -85,13 +85,13 @@ def _assemble(outputs):
     return result, times
 
 
-def measure(packet, pitch, backend, mode, workers, block, repetitions, before=None, after=None):
+def measure(packet, pitch, backend, mode, workers, block, repetitions, before=None, after=None, *, recipe="compact"):
     global FIXTURE
     FIXTURE = setup(packet, pitch)
     nv = FIXTURE[-1].shape[0]
     _, _, live = PITCHES[pitch]
     edges = np.linspace(0, nv, workers+1, dtype=int)
-    tasks = [(int(lo), int(hi), backend, block) for lo, hi in zip(edges[:-1], edges[1:], strict=True)]
+    tasks = [(int(lo), int(hi), backend, block, recipe) for lo, hi in zip(edges[:-1], edges[1:], strict=True)]
     timings = []
 
     def execution(dispatch):
@@ -101,7 +101,6 @@ def measure(packet, pitch, backend, mode, workers, block, repetitions, before=No
         result, tile_times = _assemble(pieces)
         duration = perf_counter()-start
         assert int(result.valid.sum()) == live and set(result.q_lab_corners_xyz.sizes.values()) >= {nv+1}
-        assert set(json.loads(result.attrs["provenance_json"])["executed_group_tiles"]) == {"compact"}
         return result, dict(wall_s=duration, receive_s=received-start, assemble_s=duration-(received-start), tiles=tile_times)
 
     if before:
@@ -125,7 +124,7 @@ def measure(packet, pitch, backend, mode, workers, block, repetitions, before=No
     if after:
         after()
     return result, dict(timings=timings, with_worker_shutdown_s=perf_counter()-startup,
-                        backend=backend, mode=mode, workers=workers, pitch_um=pitch, ray_block=block,
+                        backend=backend, mode=mode, workers=workers, pitch_um=pitch, ray_block=block, recipe=recipe,
                         parent_affinity=sorted(os.sched_getaffinity(0)), live=live, physical_repeats=24)
 
 
@@ -140,6 +139,7 @@ def main():
     p.add_argument("--block", type=int, default=2049)
     p.add_argument("--repetitions", type=int, default=2)
     p.add_argument("--trace", type=Path)
+    p.add_argument("--recipe", choices=("compact", "compact_fused", "incident_reuse"), default="compact")
     args = p.parse_args()
     if args.workers < 1 or args.repetitions < 1 or (args.mode == "serial" and args.workers != 1):
         p.error("use positive counts and one worker for serial timing")
@@ -166,9 +166,9 @@ def main():
                 cp.cuda.runtime.deviceSynchronize()
                 trace.mark("completed host result")
 
-            result, receipt = measure(*params, before=lambda: trace.mark("baseline"), after=after)
+        result, receipt = measure(*params, before=lambda: trace.mark("baseline"), after=after, recipe=args.recipe)
     else:
-        result, receipt = measure(*params)
+        result, receipt = measure(*params, recipe=args.recipe)
     valid = result.valid.values[0]
     omega = result.solid_angle_sr.values[valid]
     channels = result.I_analyzed.values[0, valid]

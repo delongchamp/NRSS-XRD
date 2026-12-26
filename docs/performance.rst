@@ -8,3 +8,30 @@ Use ``backend="numpy"`` for the CPU reference and ``backend="cupy"`` for CUDA. W
 From a clean checkout, run ``scripts/check_born_performance.py`` with the build packet and a fresh output directory. Choose the backend explicitly. The script checks signed amplitudes against a separately computed reference, measures prepared, fresh-plan and host-dataset scopes, records paired AB/BA timings over two new processes and separates host allocations from reserved device memory. The packet policy evaluates the prepared-native scope. A passing decision checks a staged registry through the public solver before atomic publication in the output directory. Inspect ``decision.json`` and ``activation.json`` for the result.
 
 To use a published recipe, construct ``Diffraction`` with ``backend_options={"recipe_registry": "/path/to/recipe-registry.json"}``. Eligibility requires the same package implementation, local hardware and software, thread environment, CPU affinity, precision, workspace, cache policy and exact verified tensor inputs in a plain ``at_q`` experiment. Prepare a fresh plan to capture a registry change. Stop passing the registry for a direct default, or use ``NRSS_XRD.qualification.restore_contractions(path)`` to restore the prior registry version under its local lock. Keep the timing notebook for inspecting performance only.
+
+Frozen Glados workflow qualification
+------------------------------------
+
+Use the continuation checkout's ``scripts/run_fc_qualification.py`` with the wheel installed in the interpreter that will execute the campaign. Store the manifest and its output in a new private job directory. Pin physical CPU affinity and a single visible CUDA device for each CUDA campaign. Build the CUDA allocation trace library before submitting a CUDA manifest. The manifest freezes the wheel bytes, the interpreter, case inputs, policy and command graph.
+
+.. code-block:: bash
+
+   "$PY" /absolute/source/scripts/run_fc_qualification.py freeze /absolute/job/manifest.json \
+       --backend cupy --packet /absolute/v11 --fc /absolute/fc \
+       --wheel /absolute/nrss_xrd-version.whl --source /absolute/source \
+       --trace-library /absolute/cup_resident.so --screen-all \
+       --qualify-family B --qualify-family M --qualify-family R --qualify-family H \
+       --qualify-family I --qualify-family W
+   "$PY" -m NRSS_XRD.qualification_runner resume /absolute/job/manifest.json
+   "$PY" -m NRSS_XRD.qualification_runner audit /absolute/job/manifest.json
+   "$PY" -m NRSS_XRD.qualification_runner status /absolute/job/manifest.json
+
+The same commands accept ``--backend numpy`` with the CUDA trace argument omitted. ``resume`` verifies completed attempts and runs outstanding stages in new interpreters. The runner retains samples and resource peaks in each attempt. ``audit`` verifies current stage receipts without writing and returns a nonzero status for incomplete work. ``status`` lists the same states. The stage ledger identifies which families have complete paired qualification and which have public screens.
+
+Pass ``--release-science /absolute/release-science.json`` only for a scientifically accepted wheel. The receipt declares ``wheel_sha256`` and ``scientific_acceptance`` and its bytes are part of the frozen manifest. A passing decision is checked by the independent policy and the exact public entry point before a private generation is published and reopened. Use the resulting build-scoped path as the recipe registry for the qualified point. ``undo`` restores this campaign's prior private generations in reverse order.
+
+.. code-block:: bash
+
+   "$PY" -m NRSS_XRD.qualification_runner undo /absolute/job/manifest.json
+
+Finite optical response sequences fix the propagation stack, laboratory polarization, motif and angular population. ``PreparedAzimuth.run_response_sequence`` takes a base site contrast, a set of tensor edits and one real coefficient row per response. Its power axes are edit, ray, analyzer and incident state. The direct route solves individual edits. The exact angular Gram route forms coherent amplitudes per grain before averaging their powers. A continuous angular density uses independently resolved quadrature.

@@ -208,3 +208,34 @@ def test_signed_pole_conditional_gauge():
     np.testing.assert_allclose(rebased.rotations, original.rotations, atol=5e-15)
     np.testing.assert_array_equal(rebased.weights, original.weights)
     np.testing.assert_allclose(original.weights.reshape(2, -1).sum(axis=1), [.77, .23])
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_signed_powder_joint_rotation_covariance(backend):
+    k = 2*np.pi/wavelength_A(2477.6)
+    incoming = np.array([1., 0., 0.])
+    ray = np.array([1., .11, .32])
+    ray /= np.linalg.norm(ray)
+    g = k*(ray-incoming)
+    cell = 2*np.pi*np.linalg.inv(np.column_stack((g, [-.41, .4, .06], [-.13, -.02, -.42]))).T
+    tensor = np.array([[.7, .3j, 1.1], [.3j, 5., -.15+.2j], [1.1, -.15+.2j, -.44]], dtype=complex)
+    crystal = Crystal([[0., 0., 0.], [.3, 1.1, .4]], cell=cell)
+    materials = {1: Material(1, "anisotropic", OpticalConstants.constant(tensor)),
+                 2: Material(2, "resonant", OpticalConstants.constant(.31+.44j))}
+    grain = Texture.spin(g, [0., 17., 83.], weights=[.8, .15, .05])
+    field = np.array([0., 1., 0.])
+    analyzer = np.array([0., 1., .21])
+    lines = IsolatedLines(PeakProfile([.011, .013, .018]), .082, hkl=[[1, 0, 0], [-1, 0, 0]])
+
+    def solve(pose, joint_field):
+        experiment = Experiment.powder_rays([pose @ ray], lines=lines, analyzer_basis=pose @ analyzer,
+                                           f0_mode="as_tabulated")
+        texture = Texture(pose @ grain.rotations, weights=grain.weights)
+        return Diffraction(crystal, materials, dict(zip(crystal.site_ids, materials, strict=True)),
+                           {"Energies": [2477.6]}, beam=Beam(pose@incoming, joint_field), texture=texture,
+                           experiment=experiment, backend=backend).run().I_line_analyzed.values
+
+    original = solve(np.eye(3), field)
+    turn = rotation(incoming, 57.)
+    np.testing.assert_allclose(solve(turn, turn@field), original, atol=1e-12, rtol=1e-12)
+    assert abs(solve(turn, field)-original).max() > .1*abs(original).max()

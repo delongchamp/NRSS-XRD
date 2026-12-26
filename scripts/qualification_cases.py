@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import runpy
 from statistics import median
@@ -11,16 +12,20 @@ from time import perf_counter
 import numpy as np
 
 from NRSS_XRD import (
-    Beam, Crystal, DetectorPanel, DetectorResponse, Diffraction, EnergySchedule, Ensemble, Experiment,
-    IlluminationSchedule, LatticeMomentCache, Material, OpticalConstants, PanelAperture, Texture,
+    Beam, Crystal, DetectorPanel, DetectorResponse, Diffraction, EnergySchedule, Ensemble, Experiment, FiniteDomain,
+    IlluminationSchedule, LatticeMomentCache, Layer, LayerStack, Material, OpticalConstants, PanelAperture,
+    ScatteringRegion, Texture,
     layered_panel, layered_pixel_integral, prepare_layered_scan, reduce_scan_peak,
 )
 from NRSS_XRD.backends import resolve_backend
+from NRSS_XRD.pixel_integral import pixel_integral_scope
 from NRSS_XRD.qualification_runner import FAMILIES
+from NRSS_XRD.conventions import wavelength_A
+from check_layer_fields import data
 from check_optical_edits import setup as optical_setup, signals, spin_grid, shaped
-from check_p3ht_dwba import fixture, site_response
+from check_p3ht_dwba import fixture, motif, site_response
 from check_pgbttt import checked_audit, rows
-from check_panel_scaling import setup as panel_fixture, PITCHES
+from check_panel_scaling import measure as panel_full, setup as panel_fixture, PITCHES
 from qualify_exact_jones import CASES, _case, _oracle
 
 
@@ -66,6 +71,7 @@ def _tensors(packet, backend, family, guard):
     materials, sites, site = _aligned(crystal, optical, nominal, e)
     hkl = [[1, 0, 0], [-1, 0, 0], [2, 0, 0], [-2, 0, 0]]
     hkl = np.array(hkl)
+    tracked_hkl = hkl.copy()
     q = 2*np.pi*hkl @ np.linalg.inv(crystal.cell_A)
     settings = {"Energies": e}
     fields = Beam((0, 0, 1), fields=[[1., 0., 0.], [0., 1., 0.]])
@@ -75,7 +81,7 @@ def _tensors(packet, backend, family, guard):
     def tracked(roll_method, method=backend, registry=None, shifted=False):
         return Diffraction(crystal, materials, sites, settings, beam=fields, backend=method,
                            backend_options={"recipe_registry": registry},
-                           experiment=Experiment.track_bragg(hkl, roll_zero_uvw=[0, 1, 0], roll_angles_deg=polar + (.13 if shifted else 0.),
+                           experiment=Experiment.track_bragg(tracked_hkl, roll_zero_uvw=[0, 1, 0], roll_angles_deg=polar + (.13 if shifted else 0.),
                                                              roll_weights=rolls, friedel_weight=.72,
                                                              roll_method=roll_method, f0_mode="as_tabulated"))
 
@@ -96,9 +102,9 @@ def _tensors(packet, backend, family, guard):
                           dict(energies=e.tolist(), spin=polar.tolist(), weights=rolls.tolist(), tracked_hkl=hkl.tolist()),
                           scope=scope, automatic=automatic, channels=lambda: reference.J_sp_mean.values)
 
-    extra = np.random.default_rng(9927).integers(-4, 5, (253, 3))
+    extra = np.random.default_rng(9927).integers(-4, 5, (260, 3))
     if guard == 1:
-        hkl = np.r_[hkl, extra]
+        hkl = np.r_[hkl, extra[np.any(extra != 0, axis=1)][:253]]
         q = 2*np.pi*hkl @ np.linalg.inv(crystal.cell_A)
     def born(name, registry=None, reversed_rays=False):
         experiment = Experiment.at_q(q[::-1] if reversed_rays else q, f0_mode="as_tabulated")
@@ -123,7 +129,7 @@ def _tensors(packet, backend, family, guard):
 
     scope = json.loads(born("auto", Path("/dev/null")).metadata_json)["recipe_scope"]
     return Comparison(names, lambda name: observe(born(name)), oracle,
-                      dict(energies=e.tolist(), signed_q=q.tolist(), tracked_hkl=hkl.tolist()), scope=scope,
+                      dict(energies=e.tolist(), signed_q=q.tolist(), tracked_hkl=tracked_hkl.tolist()), scope=scope,
                       automatic=lambda registry, shifted=False: observe(born("auto", registry, shifted)))
 
 
@@ -147,39 +153,45 @@ def _ensemble(packet, backend, guard):
     if guard == 2:
         weights[0] = 0
     weights /= weights.sum()
-    medium = resolve_backend(backend)
-    xp = medium.xp
+    physical = [np.column_stack((np.zeros_like(y), y, np.zeros_like(y))) for y in positions]
+    rays = np.column_stack((np.zeros_like(q), q, np.zeros_like(q)))
+    ensemble = Ensemble(weights)
 
-    def run(name):
-        with medium.context():
-            rays = xp.asarray(q)
-            factors = xp.asarray(response)
-            basis = []
-            for y, ids in zip(positions, types, strict=True):
-                y = xp.asarray(y)
-                phase = xp.exp(-1j*(rays[:, None]*y))
-                if name == "species_scalar":
-                    form = xp.stack([phase[:, ids == i].sum(axis=1) for i in range(response.shape[1])], axis=-1)
-                else:
-                    occupied = xp.asarray(np.equal(np.arange(response.shape[1])[:, None], ids[None, :]).T, dtype=complex)
-                    form = phase @ occupied
-                basis.append(form)
-            forms = xp.stack(basis)
-            values = (abs(forms @ factors.T)**2 + abs(forms.conj() @ factors.T)**2)*.5
-            result, support = Ensemble(weights).intensity(medium.to_host(values))
-            assert np.allclose(support, 1.)
-            return _sample(result, name, "original crops, exact signed species sums")
+    def run(name, registry=None, shifted=False):
+        used = rays[::-1] if shifted else rays
+        result, _, actual = ensemble.signed_species_power(physical, types, used, response, recipe=name,
+                                                          backend=backend, recipe_registry=registry)
+        return _sample(result.transpose(1, 0, 2), actual, "ordered signed powers of the original crops")
 
     def oracle():
-        value = np.zeros((len(q), len(response)))
+        value = np.zeros((len(q), 2, len(response)))
         for y, k, w in zip(positions, types, weights, strict=True):
-            for sign in (1., -1.):
+            for index, sign in enumerate((1., -1.)):
                 amplitude = np.exp(-1j*sign*q[:, None]*y) @ response[:, k].T
-                value += w*.5*abs(amplitude)**2
+                value[:, index] += w*abs(amplitude)**2
         return value
 
+    def amplitude_audit():
+        test = np.unique([0, len(q)//2, len(q)-1])
+        _, candidate, _ = ensemble.signed_species_power(
+            physical, types, rays[test], response, recipe="species_broadcast", backend=backend, return_amplitudes=True,
+        )
+        expected = np.asarray([[np.exp(-1j*sign*q[test, None]*y) @ response[:, k].T for sign in (1., -1.)]
+                               for y,k in zip(positions, types, strict=True)])
+        difference = candidate-expected
+        peak = abs(expected).max(axis=(0, 2), keepdims=True)
+        if np.any((peak == 0.) & (difference != 0.)):
+            raise ValueError("species grouping changed a dark amplitude")
+        scaled = abs(difference)/np.where(peak > 0., peak, 1.)
+        location = np.unravel_index(scaled.argmax(), scaled.shape)
+        return float(scaled[location]), dict(index=list(map(int, location)), real=float(difference[location].real),
+                                             imaginary=float(difference[location].imag))
+
     return Comparison(("species_scalar", "species_broadcast"), run, oracle,
-                      dict(ion=ion, seeds=[row["seed"] for row in structures], q=q.tolist(), weights=weights.tolist()))
+                      dict(ion=ion, seeds=[row["seed"] for row in structures], q=q.tolist(), weights=weights.tolist()),
+                      scope=ensemble.signed_species_scope(physical, types, rays, response, backend=backend),
+                      automatic=lambda registry, shifted=False: run("auto", registry, shifted),
+                      amplitude_audit=amplitude_audit)
 
 
 def _jones(packet, backend, guard):
@@ -331,8 +343,13 @@ def _panel(packet, backend, pitch, guard):
         beam = Beam(beam.k_in, fields=beam_fields[::-1])
 
     def solved(name, method=backend):
+        block = 180 if name == "incident_reuse" else 2049
+        if method == "numpy" and guard == 0:
+            workers = min(24, len(os.sched_getaffinity(0)))
+            dataset, _ = panel_full(packet, pitch, method, "process", workers, block, 1, recipe=name)
+            return dataset
         return layered_panel(stack, [energy], beam, panel, [region], recipe=name, backend=method,
-                             ray_block=2049, analyzer_basis=[0, 1, .2])
+                             ray_block=block, analyzer_basis=[0, 1, .2])
 
     def run(name):
         dataset = solved(name)
@@ -341,12 +358,25 @@ def _panel(packet, backend, pitch, guard):
         actual = json.loads(dataset.attrs["provenance_json"])["executed_group_tiles"]
         return _sample(data, sorted(actual), actual)
 
-    # Incident reuse on the full CPU panel is a stress probe, not a new default.
+    def oracle():
+        from NRSS_XRD import LayeredScattering
+
+        compact = solved("compact")
+        mask = compact.valid.values[0]
+        expected = compact.I_analyzed.values[0, mask]
+        sample = np.linspace(0, len(expected)-1, 17, dtype=int)
+        rays = compact.k_out_unit.values[mask][sample]
+        independent = LayeredScattering(stack, energy, beam.k_in, rays)
+        paths = independent.jones_momentum(region).sum(axis=(-1, -2))
+        physical = independent.intensity(paths, fields=beam.fields([0.]), analyzer_basis=[0, 1, .2])
+        np.testing.assert_allclose(expected[sample], physical, rtol=5e-9, atol=2e-11)
+        return expected
+
     candidate = "compact_fused" if backend == "cupy" else "incident_reuse"
-    return Comparison(("compact", candidate), run,
-                      lambda: solved("compact", "numpy").I_analyzed.values[0, ~panel.mask],
+    return Comparison(("compact", candidate), run, oracle,
                       dict(energy_eV=energy, shape=panel.shape, pitch_um=pitch, live=int(expect), physical_repeats=24,
-                           assembly="complete synchronized labeled panel", full_aperture=guard == 0))
+                           assembly="complete synchronized labeled panel", full_aperture=guard == 0,
+                           cpu_affinity=sorted(os.sched_getaffinity(0))))
 
 
 def _footprint(packet, backend, family, guard):
@@ -357,50 +387,114 @@ def _footprint(packet, backend, family, guard):
     z = (1.21, -.016, -.077)[guard]
     panel = DetectorPanel((1, 7), [145., .13*guard, z], [pitch, pitch], u_hat=[0, 1, 0], v_hat=[0, 0, 1])
     options = dict(analyzer_basis=[0, 1, .2])
+
+    def amplitude_audit():
+        demo = panel.geometry(beam, [energy]).k_out_unit.values.reshape(-1, 3).copy()
+        demo[:, 2] = np.maximum(demo[:, 2], 1e-5)
+        demo /= np.linalg.norm(demo, axis=-1)[:, None]
+        solver = LayeredScattering(stack, energy, beam.k_in, demo, recipe="compact", backend=backend)
+        actual = solver.backend.to_host(solver.jones(region, return_paths=True))
+        reference = solver.backend.to_host(solver.jones_momentum(region))
+        residual = actual-reference
+        peak = abs(reference).max(axis=0)
+        if np.any((peak == 0.) & np.any(residual != 0., axis=0)):
+            raise ValueError("pixel contraction changed a dark Jones path")
+        scaled = abs(residual)/np.where(peak > 0., peak, 1.)
+        where = np.unravel_index(scaled.argmax(), scaled.shape)
+        return float(scaled[where]), dict(index=list(map(int, where)), real=float(residual[where].real),
+                                          imaginary=float(residual[where].imag))
+
     if family == "W":
         from xarray import DataArray
 
         e = [energy-1.6, energy, energy+.6, energy]
-        beam = Beam.grazing(1.6+.06*guard, "p")
-        z = 22.+.09*guard
-        panel = DetectorPanel((1, 11), [145., .13*guard, z], [.64, pitch],
-                              u_hat=[0, 1, 0], v_hat=[0, 0, 1], mask=[[True]+[False]*10])
+        base = Beam.grazing(1.6+.06*guard, "p")
+        beam = Beam(base.k_in, fields=[base.polarization, [0., 1., 0.]])
+        _, crystal, _, _, _, _, _, _ = fixture(packet)
+        q0 = 2*np.pi*np.linalg.norm(np.linalg.inv(crystal.cell_A)[0])
+        angle = 2*np.arcsin(q0*wavelength_A(energy)/(4*np.pi)) - np.deg2rad(1.6)
+        z = 145.*np.tan(angle)+.09*guard
+        panel = DetectorPanel((1, 11), [145., .13*guard, z], [.72, pitch],
+                              u_hat=[0, 0, 1], v_hat=[0, -1, 0], mask=[[True]+[False]*10])
         light = IlluminationSchedule(beam, EnergySchedule(e, offset_eV=.04*guard),
                                      angular_offsets_rad=np.array([[0., 0.], [.0003, -.0002]]),
                                      weights=[.41, .59], joint_energy_offsets_eV=[-.021, .041])
+        bulk = data(packet/"reference/layer/optics.csv")
+        sulfur = data(packet/"reference/gi/S_anomalous.csv")
+        geometry_in = (region.origin_A.copy(), region.rotation.copy())
+        repeat = FiniteDomain((4, 1, 1), crystal.cell_A, origin_A=-1.5*crystal.cell_A[:, 0])
+        plane = bulk["delta_plane"]+1j*bulk["beta_plane"]
+        normal = bulk["delta_normal"]+1j*bulk["beta_normal"]
+        film = np.eye(3)[None]*np.column_stack((plane, plane, normal))[:, None, :]
+        silicon = bulk["delta_Si"]+1j*bulk["beta_Si"]
+        stack = LayerStack(Layer("air"), [
+            Layer("P3HT", OpticalConstants(bulk["E_eV"], film, scope="bulk", quantity="index_decrement"),
+                  thickness_nm=100.),
+        ], Layer("Si", OpticalConstants(bulk["E_eV"], silicon, scope="bulk", quantity="index_decrement")))
+        _, gauss = np.polynomial.legendre.leggauss(8)
+        volume = np.einsum("i,j,k->ijk", gauss/2, gauss/2, gauss/2).ravel()
+        elastic = {}
+        for element in ("C", "H", "S"):
+            sites = (np.asarray(crystal.elements) == element)*crystal.occupancy
+            elastic[element] = np.r_[sites, -sites.sum()*volume]
+
+        def donors(node_energy):
+            axis = sulfur["energy_eV"]
+            if node_energy < axis[0] or node_energy > axis[-1]:
+                raise ValueError("fixed sulfur response coverage")
+            donor = {name: np.interp(node_energy, axis, sulfur[name]) for name in sulfur.dtype.names[1:]}
+            grain, contrast, reference = motif(crystal, node_energy, donor, 8)
+            return [ScatteringRegion.from_crystal(
+                "P3HT", grain, contrast, domain=repeat, origin_A=geometry_in[0], rotation=geometry_in[1],
+                elastic_terms=elastic, elastic_reference_Ainv=reference,
+            )]
+
+        region = donors(energy)[0]
         detector = DetectorResponse(fluorescence=.00024, psf=[[.07, .78, .10]],
                                     efficiency=DataArray([.91, .83], dims="node"), throughput=.90, readout_background=.003,
                                     counts_per_photon_electron2_sr=.02)
         dose = dict(exposure_s=[.65, 1.15, .85, 1.15], beam_height_mm=.11, sample_length_mm=3.2,
                     photon_flux_hz=2.5e6, absorption_fraction=.1)
-        definition = prepare_layered_scan(stack, light, panel, [region], detector_response=detector,
-                                          dose_options=dose, pixel_integral=True, **options)
-        edges = panel.geometry(beam, [energy]).q_lab_corners_xyz.values[0, 0, :, 1]
+        edges = np.linalg.norm(panel.geometry(beam, [energy]).q_lab_corners_xyz.values[0, 0], axis=-1)
 
-        def run(name):
-            dataset = definition.run(backend=backend, recipe=name, max_order=17)
+        def define(shifted):
+            exposure = dict(dose)
+            if shifted:
+                exposure["exposure_s"] = [.61, 1.15, .85, 1.15]
+            return prepare_layered_scan(stack, light, panel, donors, detector_response=detector,
+                                        dose_options=exposure, pixel_integral=True, **options)
+
+        definition = define(False)
+
+        def run(name, registry=None, shifted=False):
+            definition_used = define(True) if shifted else definition
+            dataset = definition_used.run(backend=backend, recipe=name, max_order=17, recipe_registry=registry)
             row = reduce_scan_peak(dataset, edges, scan=1, analyzer=1, incident=0,
                                    fixed_window_Ainv=edges[[2, 7]], predicted_center_Ainv=edges[5],
                                    moving_half_width_Ainv=(edges[7]-edges[2])*.5)
-            measured = dataset.I_detector.values[:, 0, :, :, 0].copy()
+            measured = dataset.I_detector.values[:, 0].copy()
             n = dataset.I_node_analyzed_integral_computed.values[:, :, 0] + .00024
             v = np.nan_to_num(n, nan=0.)
             expected = .78*v+.10*np.pad(v[:, :, :-1], ((0,0),(0,0),(1,0),(0,0),(0,0)))+.07*np.pad(v[:, :, 1:], ((0,0),(0,0),(0,1),(0,0),(0,0)))
             expected *= (np.array([.91, .83])[None, :, None, None, None] * .90 *
                          dataset.intercepted_weight.values[:, :, None, None, None]*.02)
             expected = expected.sum(axis=1)+.003
-            np.testing.assert_allclose(measured[:, 1:], expected[:, 1:, :, 0], rtol=1e-11, atol=1e-12)
+            np.testing.assert_allclose(measured[:, 1:], expected[:, 1:], rtol=1e-11, atol=1e-12)
             assert np.isfinite(row.observed_area.values).all()
             return _sample(measured, sorted(json.loads(dataset.attrs["provenance_json"])["executed_group_tiles"]),
                            row.observed_area.values.tolist())
 
-        return Comparison(("direct", "compact"), run, lambda: run("direct")[0],
+        return Comparison(("compact", "compact_batch"), run, lambda: run("compact")[0],
                           dict(energies_eV=e, ordered_nodes=light.nodes_eV.tolist(), pitch_mm=panel.pitch_mm.tolist(),
-                               fit_boundary="simulated detector response and observed fixed/moving areas"))
+                               fit_boundary="simulated detector response and observed fixed/moving areas"),
+                          scope=definition.pixel_recipe_scope(backend=backend, max_order=17),
+                          automatic=lambda registry, shifted=False: run("auto", registry, shifted),
+                          amplitude_audit=amplitude_audit)
 
-    def run(name):
+    def run(name, registry=None, shifted=False):
+        roi = [[True, False, True, True, True, True, True]] if shifted else None
         ds = layered_pixel_integral(stack, [energy], beam, panel, [region], recipe=name, backend=backend,
-                                    rtol=5e-8, max_order=33, **options)
+                                    rtol=5e-8, max_order=33, roi=roi, recipe_registry=registry, **options)
         assert np.array_equal(ds.pixel_active, ds.valid)
         return _sample(ds.I_pixel_analyzed.values[0], sorted(json.loads(ds.attrs["provenance_json"])["executed_group_tiles"]),
                        ds.pixel_order.values.tolist())
@@ -423,7 +517,11 @@ def _footprint(packet, backend, family, guard):
             answer.append(np.einsum("r,rce->ce", omega.ravel(), signal))
         return np.array([answer])
 
-    return Comparison(("direct", "compact"), run, oracle, dict(energy_eV=energy, horizon_mm=z, pitch_mm=pitch), 2e-7)
+    return Comparison(("compact", "compact_batch"), run, oracle, dict(energy_eV=energy, horizon_mm=z, pitch_mm=pitch),
+                      2e-7, scope=pixel_integral_scope(stack, [energy], beam, panel, [region], backend=backend,
+                                                     rtol=5e-8, max_order=33, **options),
+                      automatic=lambda registry, shifted=False: run("auto", registry, shifted),
+                      amplitude_audit=amplitude_audit)
 
 
 def comparison(family, backend, packet, guard):

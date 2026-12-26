@@ -234,3 +234,10 @@ edit on the accepted grid and additional independently shifted grids.
 Supply the original density for a nonuniform snapshot. An unsafe proposal
 triggers full direct refinement within the original cap. Use a new
 propagation plan when the stack changes.
+
+Elastic contrast and exact pixel batching
+-----------------------------------------
+
+``ScatteringRegion`` and ``ScatteringRegion.from_crystal`` accept optional ``elastic_terms`` and ``elastic_reference_Ainv``. Each element maps to one real weight per site in the motif. The scalar addition is the site weight times the difference between the elastic form factor at the outgoing transfer magnitude and at the reference transfer. The supplied contrast already includes its reference response and subtracts the optical background. Compensating site weights can carry either sign. The solver combines the resulting amplitudes within each coherent group before forming power.
+
+For a pixel request use ``recipe="compact_batch"`` to group the quadrature rays from separate unresolved footprints in one compact DWBA call. Each pixel keeps its own clipped solid angle, integration weights and convergence checks. ``PreparedLayeredScan.run`` applies this exact method before the node-dependent detector response. Pass ``recipe="auto"`` and a private ``recipe_registry`` to select a verified scope. The fallback for an automatic pixel request uses the existing compact integral path.

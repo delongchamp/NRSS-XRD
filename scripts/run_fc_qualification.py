@@ -142,8 +142,10 @@ def freeze(args):
             **plan, "family": family, "scope": primary_scope, "point_scopes": point_scopes,
             "workload": stable_digest(list(point_scopes.items())),
             "boundary": "complete finite request through synchronized host",
-            "observable": {"B": "signed tensor amplitudes", "R": "signed projected powers and mean Jones",
-                           "H": "ordered finite-population edit powers"}[family],
+            "observable": {"B": "signed tensor amplitudes", "M": "ordered signed species power",
+                           "R": "signed projected powers and mean Jones",
+                           "H": "ordered finite-population edit powers", "I": "physical pixel integrals",
+                           "W": "scan detector counts and fixed/moving peak areas"}[family],
             "cases": dict(zip(names, ROLES, strict=True)), "baseline": baseline,
             "candidate": candidate, "harmonic": family == "R",
         }

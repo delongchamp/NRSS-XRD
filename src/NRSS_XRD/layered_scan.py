@@ -1,6 +1,6 @@
 """Ordered bandwidth and divergence integration on a fixed DWBA detector panel."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
 import json
 
 import numpy as np
@@ -13,9 +13,11 @@ from .illumination import IlluminationSchedule
 from .instrument import DetectorResponse, apply_scan_response
 from .layered_scattering import ScatteringRegion, _layered_center_support, layered_panel
 from .layers import LayerStack
-from .pixel_integral import layered_pixel_integral
+from .pixel_integral import _pixel_digest, _pixel_panel, _pixel_regions, layered_pixel_integral
 from .polarization import analyzer_reference, analyzer_weights
 from .propagation import grazing_born_power, straight_attenuation
+from .qualification import recipe_scope, stable_digest
+from .qualified_recipes import read_workflow_recipe
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -68,7 +70,50 @@ class PreparedLayeredScan:
         report["expected_computed_pixels"] = (("scan", "node"), self._compute_count)
         return report
 
-    def run(self, *, backend="numpy", device=None, recipe="direct", ray_block=256, rtol=1e-6, max_order=33):
+    def pixel_recipe_scope(self, *, backend="numpy", device=None, ray_block=256, rtol=1e-6, max_order=33):
+        """Fingerprint a prepared DWBA pixel scan and its labeled detector outputs."""
+        if not self.pixel_integral or self.propagation != "dwba":
+            return None
+        medium = resolve_backend(backend, device)
+        light = self.illumination
+        beam = light.beam
+        geometry = stable_digest({
+            "energies_eV": _pixel_digest(light.energies.energy_eV),
+            "calibrated_eV": _pixel_digest(light.energies.calibrated_eV), "nodes_eV": _pixel_digest(light.nodes_eV),
+            "directions": _pixel_digest(light.directions), "weights": _pixel_digest(light.weights),
+            "beam": _pixel_digest(beam.k_in), "fields": _pixel_digest(beam.fields([0.])),
+            "coherencies": _pixel_digest(beam.coherencies),
+            "analyzer_basis": _pixel_digest(self.analyzer_basis), "analyzer_weights": _pixel_digest(self.analyzer_weights),
+            "panel": _pixel_panel(self.panel, self.roi), "solve_panel": _pixel_panel(self._solve_panel, self._solve_roi),
+            "status": self._status, "rtol": float(rtol), "max_order": max_order, "ray_block": ray_block,
+        })
+
+        def labeled(value):
+            if not hasattr(value, "dims"):
+                return _pixel_digest(value)
+            return dict(dims=value.dims, values=_pixel_digest(value.values),
+                        coords={name: _pixel_digest(value[name].values) for name in value.coords})
+
+        response = stable_digest({
+            "layers": [(layer.name, layer.thickness_nm, [
+                _pixel_digest(layer.permittivity(energy)) if groups is not None else None
+                for energy, groups in zip(light.nodes_eV.ravel(), self.members, strict=True)
+            ]) for layer in self.stack.layers],
+            "groups": [None if item is None else _pixel_regions(item) for item in self.members],
+            "weights": _pixel_digest(self.weights),
+            "dose": None if self._dose is None else {
+                key: (labeled(self._dose[key]), self._dose[key].attrs.get("units")) for key in self._dose.data_vars
+            },
+            "detector": None if self.detector_response is None else {
+                f.name: labeled(getattr(self.detector_response, f.name)) for f in dataclass_fields(self.detector_response)
+            },
+        })
+        return recipe_scope(medium.name, dict(device=medium.device, precision="complex128", phase_cache=False,
+                                             workspace_bytes=256*2**20), "layered_scan_pixel_integrals",
+                            geometry, response)
+
+    def run(self, *, backend="numpy", device=None, recipe="direct", ray_block=256, rtol=1e-6, max_order=33,
+            recipe_registry=None):
         """Evaluate native scattering per node and reduce labeled host powers in float64.
 
         Node-level geometry, analyzer powers and coverage are retained. Fail
@@ -87,6 +132,13 @@ class PreparedLayeredScan:
         integral = np.full_like(power, np.nan)
         if self.propagation != "dwba" and recipe != "direct":
             raise ValueError("Born and straight paths require the direct recipe")
+        if recipe_registry is not None and (recipe != "auto" or not self.pixel_integral):
+            raise ValueError("recipe_registry requires a DWBA pixel scan and recipe='auto'")
+        if recipe == "auto" and self.pixel_integral:
+            scope = None if recipe_registry is None else self.pixel_recipe_scope(
+                backend=backend, device=device, ray_block=ray_block, rtol=rtol, max_order=max_order,
+            )
+            recipe = read_workflow_recipe(recipe_registry, scope, allowed={"compact_batch"}, default="compact")
         if type(ray_block) is not int or ray_block < 1:
             raise ValueError("ray_block must be a positive integer")
         reporting_roi = np.ones(self.panel.shape, bool) if self.roi is None else self.roi

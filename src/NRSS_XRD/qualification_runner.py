@@ -12,7 +12,7 @@ import sys
 from zipfile import ZipFile
 
 from .qualification import _locked, package_code_digest, stable_digest
-from .qualified_recipes import _canonical, _publish, _sync, restore_qualified_recipe
+from .qualified_recipes import _canonical, _publish, _sync, recover_qualified_recipes, restore_qualified_recipe
 
 
 FAMILIES = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W")
@@ -60,9 +60,9 @@ def validate_sessions(sessions, cases, backend):
                 for live, reserved, total in zip(peaks["cuda_live"], peaks["cuda_reserved"], peaks["cuda_total"], strict=True):
                     if not live <= reserved <= total:
                         raise ValueError(f"invalid CUDA peak hierarchy for {name}")
-            for pair in case["pairs"]:
+            for index, pair in enumerate(case["pairs"]):
                 identifier = pair["id"]
-                if type(identifier) is not str or not identifier.strip() or identifier in seen_pairs:
+                if identifier != f"{seed}/{name}/{index}" or identifier in seen_pairs:
                     raise ValueError("duplicate or invalid pair ID")
                 seen_pairs.add(identifier)
 
@@ -212,25 +212,37 @@ class FrozenCampaign:
         """Verify all completed stages and execute the earliest eligible new stage."""
         with _locked(self.root / "campaign") as lock_fd:
             records = {}
-            for name, stage in self.stages.items():
-                self.verify_inputs()
-                dependencies = {needed: records[needed] for needed in stage["needs"]}
-                record = self._record(stage, dependencies)
-                if record is None:
-                    record = self._run_stage(stage, dependencies, lock_fd)
-                records[name] = stable_digest(record)
+            try:
+                for name, stage in self.stages.items():
+                    self.verify_inputs()
+                    dependencies = {needed: records[needed] for needed in stage["needs"]}
+                    record = self._record(stage, dependencies)
+                    if record is None:
+                        record = self._run_stage(stage, dependencies, lock_fd)
+                    records[name] = stable_digest(record)
+            except (OSError, RuntimeError, ValueError):
+                if self.plan.get("release_science"):
+                    self._undo_locked()
+                raise
         return self.status()
+
+    def _undo_locked(self):
+        checked = set()
+        for item in reversed(self.plan["activations"]):
+            path = (self.root / item["registry"]).resolve()
+            private = self.root / "qualified" / self.plan["wheel_sha256"]
+            if not path.is_relative_to(private):
+                raise ValueError("activation registry is outside this build namespace")
+            if path not in checked and path.parent.exists():
+                recover_qualified_recipes(path)
+                checked.add(path)
+            if path.exists() and item["scope"] in json.loads(path.read_bytes())["active"]:
+                restore_qualified_recipe(path, item["scope"])
 
     def undo(self):
         """Restore the latest privately activated scopes in declared reverse order."""
         with _locked(self.root / "campaign"):
-            for item in reversed(self.plan["activations"]):
-                path = (self.root / item["registry"]).resolve()
-                private = self.root / "qualified" / self.plan["wheel_sha256"]
-                if not path.is_relative_to(private):
-                    raise ValueError("activation registry is outside this build namespace")
-                if path.exists():
-                    restore_qualified_recipe(path, item["scope"])
+            self._undo_locked()
 
 
 def main(argv=None):

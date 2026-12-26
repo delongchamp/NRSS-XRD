@@ -14,7 +14,7 @@ from .tracking import project_fields
 class IsolatedLines:
     """Intensity-only reciprocal lines for an independent domain population.
 
-    The integrated scalar line strength is N * Vrecip * |F(G)|², where N
+    The integrated scalar line strength is ``N * Vrecip * |F(G)|²``, where N
     is the number of cells in one domain or the total number of independent
     cells in the specimen. Vrecip is the reciprocal unit-cell volume.
     The 3D reciprocal profile converts that strength to differential power
