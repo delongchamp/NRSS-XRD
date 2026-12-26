@@ -212,7 +212,8 @@ def main():
             raise ValueError(f"physical input or recipe definitions changed for {name}")
     args.output.mkdir()
     if args.seed:
-        run_session(args, campaign, plan, recipe_cases)
+        ordered_cases = {name: recipe_cases[name] for name in plan["cases"]}
+        run_session(args, campaign, plan, ordered_cases)
     elif args.registry:
         replay(args, plan, recipe_cases[args.case])
     else:
