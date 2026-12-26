@@ -14,6 +14,7 @@ from NRSS_XRD.qualification_runner import SESSION_SEEDS, paired_order
 from NRSS_XRD.qualified_recipes import stage_qualified_recipes
 from check_p3ht_dwba import fixture, layer_optics, motif, site_response
 from check_layer_fields import data
+from cuda_allocation_trace import DeviceTrace
 from qualify_cv import Campaign, errors, host_peak_rss
 
 
@@ -168,6 +169,75 @@ def measure(packet, backend, output, rules, seed):
     (output/"session.json").write_text(json.dumps(receipt, indent=2, allow_nan=False)+"\n")
 
 
+def replay(packet, backend, output, rules, name, registry):
+    output.mkdir()
+    make = _case(packet, name, backend)
+    reference, expected = _oracle(make, name)
+    calc, region = make("auto", registry=registry)
+    answer, timing, stable = Campaign.observe(calc, region, "compact")
+    guard, alternate = make("auto", registry=registry, reverse=True)
+    Campaign.observe(guard, alternate, "direct")
+    explicit, needle = make("direct", registry=None)
+    Campaign.observe(explicit, needle, "direct")
+    ordinary, untouched = make("auto")
+    Campaign.observe(ordinary, untouched, "direct")
+    different = calc.jones(region, return_paths=False)
+    assert calc.last_recipe == "direct" and different.shape[-2:] == (2, 2)
+    checks, locations, failures = _record([answer], reference, expected, rules["ceilings"]["exact"])
+    if failures:
+        raise ValueError(f"scientific replay failures {failures}")
+    receipt = dict(observed_recipe="compact", case=name,
+                   route_reversed="direct", route_no_registry="direct", route_summed="direct",
+                   route_explicit="direct", scientific_errors=checks, signed_errors=locations,
+                   elapsed=timing, stabilized_regions=stable, registry_sha256=_digest(registry))
+    (output/"replay.json").write_text(json.dumps(receipt, indent=2, allow_nan=False)+"\n")
+
+
+def memory(packet, backend, output, rules, name, arm, library):
+    output.mkdir()
+    make = _case(packet, name, backend)
+    label = ARMS[arm]
+
+    def observe():
+        if arm:
+            original, region = make(label)
+            scope = original.jones_recipe_scope(region, return_paths=True)
+            path = stage_qualified_recipes(output/"staged", {scope: label},
+                                           plan_digest=stable_digest((name, arm)), evidence_digest=stable_digest(rules))
+            os.environ["NRSS_XRD_QUALIFICATION_STAGE"] = str(path.parent)
+            solver, region = make("auto", registry=path)
+        else:
+            solver, region = make(label)
+        for _ in range(3):
+            Campaign.observe(solver, region, label)
+
+    if backend == "cupy":
+        import cupy as cp
+
+        warm, region = make(label)
+        Campaign.observe(warm, region, label)
+        warm.backend.synchronize()
+        del warm, region
+        cp.get_default_memory_pool().free_all_blocks()
+        with DeviceTrace(library, output/"trace") as trace:
+            trace.mark("baseline")
+            observe()
+            cp.cuda.runtime.deviceSynchronize()
+            trace.mark("finished")
+        traced = json.loads((output/"trace/peaks.json").read_text())
+        total = traced.get("measured_absolute_cuda_total_bytes")
+        if total is None and traced["trace_complete_at_markers"]:
+            total = traced.get("absolute_cuda_total_bytes")
+        found = dict(cuda_live=traced["cupy_live_peak_bytes"],
+                     cuda_reserved=traced["pool_reserved_driver_peak_bytes"], cuda_total=total)
+    else:
+        observe()
+        found = {}
+    found["host_rss"] = host_peak_rss()
+    (output/"memory.json").write_text(json.dumps(dict(case=name, arm=label, backend=backend, peaks=found),
+                                                 indent=2, allow_nan=False)+"\n")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("packet", type=Path)
@@ -175,9 +245,18 @@ def main():
     p.add_argument("rules", type=Path)
     p.add_argument("--backend", required=True, choices=("numpy", "cupy"))
     p.add_argument("--seed", type=int, choices=SESSION_SEEDS)
+    p.add_argument("--memory-case", choices=CASES)
+    p.add_argument("--memory-arm", type=int, choices=(0, 1))
+    p.add_argument("--trace-library", type=Path)
+    p.add_argument("--replay-case", choices=CASES)
+    p.add_argument("--registry", type=Path)
     args = p.parse_args()
     rules = json.loads(args.rules.read_text())
-    if args.seed is None:
+    if args.replay_case:
+        replay(args.packet, args.backend, args.output, rules, args.replay_case, args.registry)
+    elif args.memory_case:
+        memory(args.packet, args.backend, args.output, rules, args.memory_case, args.memory_arm, args.trace_library)
+    elif args.seed is None:
         if not science(args.packet, args.backend, args.output, rules):
             raise SystemExit(2)
     else:

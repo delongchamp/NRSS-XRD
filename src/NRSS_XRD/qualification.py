@@ -3,11 +3,13 @@
 from contextlib import contextmanager
 from functools import lru_cache
 from hashlib import sha256
+from importlib.metadata import distribution, version
 import json
 from math import isfinite
 import os
 from pathlib import Path
 import platform
+import sys
 import tempfile
 
 import numpy as np
@@ -35,6 +37,14 @@ def numpy_configuration():
     return stable_digest(np.show_config(mode="dicts"))
 
 
+@lru_cache(maxsize=1)
+def _installed_identity():
+    package = distribution("NRSS-XRD")
+    record = package.read_text("RECORD")
+    metadata = package.read_text("METADATA")
+    return stable_digest({"version": package.version, "record": record, "metadata": metadata})
+
+
 def recipe_scope(backend, options, observable, geometry, response):
     """Identify one predeclared NumPy or CUDA workload in the current process."""
     device = options["device"]
@@ -49,6 +59,7 @@ def recipe_scope(backend, options, observable, geometry, response):
     )}
     return stable_digest({
         "format": REGISTRY_FORMAT, "implementation": package_code_digest(), "python": platform.python_version(),
+        "interpreter": sys.executable, "installation": _installed_identity(), "scipy": version("scipy"),
         "hardware": hardware, "numpy_configuration": numpy_configuration(), "threads": threads,
         "precision": options["precision"], "workspace_bytes": options["workspace_bytes"],
         "phase_cache": options["phase_cache"], "observable": observable, "geometry": geometry, "response": response,
@@ -62,6 +73,10 @@ def selected_contraction(path, scope):
         active = record["active"]
         if record["format"] == REGISTRY_FORMAT and active.get(scope) == "matmul":
             return "matmul"
+        if record["format"] != REGISTRY_FORMAT:
+            from .qualified_recipes import qualified_recipe
+
+            return qualified_recipe(path, scope, record, allowed={"matmul"}, default="einsum")
     except (OSError, UnicodeError, AttributeError, TypeError, KeyError, ValueError):
         pass
     return "einsum"

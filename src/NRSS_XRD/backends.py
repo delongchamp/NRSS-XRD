@@ -88,7 +88,11 @@ def get_backend_info(name="numpy", *, device=None):
     info = {"backend": backend.name, "version": backend.xp.__version__, "device": backend.device}
     if backend.device is not None:
         runtime = backend.xp.cuda.runtime
-        info["device_name"] = runtime.getDeviceProperties(backend.device)["name"].decode()
+        props = runtime.getDeviceProperties(backend.device)
+        info["device_name"] = props["name"].decode()
+        uuid = props.get("uuid")
+        if isinstance(uuid, bytes):
+            info["device_uuid"] = uuid.hex()
         info["runtime"] = runtime.runtimeGetVersion()
         info["driver"] = runtime.driverGetVersion()
     return info

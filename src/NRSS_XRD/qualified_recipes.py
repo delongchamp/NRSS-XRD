@@ -9,7 +9,8 @@ from secrets import token_hex
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 _FORMAT = "layered-convergence-1"
-_RECIPES = {"incident_reuse", "compact", "compact_fused"}
+_LAYERED = frozenset({"incident_reuse", "compact", "compact_fused"})
+_RECIPES = _LAYERED | {"matmul"}
 
 
 def _canonical(record):
@@ -73,34 +74,34 @@ def _readable_generation(path):
             and _hash(path.read_bytes()) == transaction["after"])
 
 
-def qualified_recipe(path, scope, record):
+def qualified_recipe(path, scope, record, *, allowed=_LAYERED, default="direct"):
     """Accept one verified build-bound exact route and its local certificate."""
     from .qualification import package_code_digest
 
     path = Path(path)
     if not _readable_generation(path) or record["format"] != _FORMAT or record["implementation"] != package_code_digest():
-        return "direct"
+        return default
     entry = record["active"][scope]
-    if entry["recipe"] not in _RECIPES:
-        return "direct"
+    if entry["recipe"] not in allowed:
+        return default
     certificate = _evidence(path, entry["proof"])
     status = certificate["verified_gates"]
     if status == "provisional":
         location = os.getenv("NRSS_XRD_QUALIFICATION_STAGE")
         if (location is None or path.parent.resolve() != Path(location).resolve()
                 or certificate.get("provisional_directory") != str(path.parent.resolve())):
-            return "direct"
+            return default
     elif status != "passed":
-        return "direct"
+        return default
     if (certificate["format"] != _FORMAT or certificate["scope"] != scope
             or certificate["implementation"] != record["implementation"]
             or certificate["recipe"] != entry["recipe"]
             or not all(_valid_digest(certificate[k]) for k in ("plan_digest", "evidence_digest"))):
-        return "direct"
+        return default
     # A reader may open a pending generation just before crash recovery.
     # Confirm the entry still names the current on-disk generation.
     if json.loads(path.read_bytes()) != record or not _readable_generation(path):
-        return "direct"
+        return default
     return entry["recipe"]
 
 
