@@ -9,6 +9,7 @@ import numpy as np
 
 from .conventions import frozen, real_array, unit_vector, wavelength_A
 from .crystal import Crystal
+from .cuda_memory import working_space
 from .domains import FiniteDomain, shape_amplitude
 from .ensemble import probabilities
 from .layers import LayerStack
@@ -386,9 +387,8 @@ class LayeredScattering:
         sites = max(region.site_count for region in regions)
         # One live ray-by-site phase block, its construction temporaries, and small field arrays.
         estimate = 64 * rays * sites + 4096 * (rays + sites)
-        budget = self.trial_workspace_bytes
-        if self.backend.name == "cupy":
-            budget = min(budget, int(0.65 * self.backend.xp.cuda.runtime.memGetInfo()[0]))
+        budget, self.last_workspace_limit = working_space(self.backend, self.trial_workspace_bytes)
+        self.last_workspace_bytes = budget
         return indices if estimate <= budget else None
 
     def _reuse_paths(self, layer, sites, index, lateral, *, fused=False):

@@ -31,15 +31,25 @@ def device_memory(uuid):
         check(nvml.nvmlShutdown())
 
 
-def make_budget(uuid, budget_bytes=None):
+def make_budget(uuid, budget_bytes=None, *, version=1):
     counters = device_memory(uuid)
     free = counters["free"]
     budget = 4*free//5 if budget_bytes is None else budget_bytes
     if type(budget) is not int or not 0 < budget <= free:
         raise ValueError("CUDA memory budget must be positive and at most initially free device memory")
-    return dict(format="cuda-initial-free-v1", device_uuid=uuid, initially_free_bytes=free,
-                initially_allocated_bytes=counters["used"], driver_reserved_bytes=counters["reserved"],
-                device_total_bytes=counters["total"], budget_bytes=budget, default_budget=budget_bytes is None)
+    result = dict(format=f"cuda-initial-free-v{version}", device_uuid=uuid, initially_free_bytes=free,
+                  initially_allocated_bytes=counters["used"], driver_reserved_bytes=counters["reserved"],
+                  device_total_bytes=counters["total"], budget_bytes=budget, default_budget=budget_bytes is None)
+    if version == 2:
+        addresses = subprocess.check_output(
+            ["nvidia-smi", "--id", uuid, "--query-gpu=pci.bus_id", "--format=csv,noheader"], text=True,
+        ).splitlines()
+        address, = addresses
+        domain, bus, device = address.split(":")
+        result["pci_bus_id"] = f"{int(domain, 16):04x}:{bus.lower()}:{device.lower()}"
+    elif version != 1:
+        raise ValueError("unknown CUDA budget version")
+    return result
 
 
 def compute_residency(uuid):
@@ -60,6 +70,7 @@ def trace_charge(trace, initial, final):
         method = "reconciled-lifetimes"
     baseline = trace["measurements"]["baseline"]["device_used_bytes"]
     completed = trace["measurements"]["completed"]["device_used_bytes"]
+    dispatch = trace["measurements"].get("dispatch", {"device_used_bytes": baseline})["device_used_bytes"]
     events = trace["device_lifetimes_after_baseline"]
     snapshots = [baseline, *(row["device_used_bytes"] for row in trace["device_usage_after_pool_allocations"]), completed]
     if (total is None and events and all(event[0] == 1 for event in events)
@@ -84,8 +95,8 @@ def trace_charge(trace, initial, final):
         raise ValueError("CUDA and NVML do not agree at completion")
     charged = total - initial["used"]
     return dict(cuda_total=charged, accounting=dict(initial=initial, final=final,
-                execution_baseline_bytes=baseline, completed_device_used_bytes=completed,
+                execution_baseline_bytes=dispatch, cold_trace_baseline_bytes=baseline, completed_device_used_bytes=completed,
                 device_peak_bytes=total, preexisting_subtracted_bytes=initial["used"],
-                measured_peak_increment_bytes=total-baseline,measurement_method=method,
+                measured_peak_increment_bytes=max(0,total-dispatch),measurement_method=method,
                 lifetime_allocations=sum(event[0] == 1 for event in events),
                 lifetime_releases=sum(event[0] == 2 for event in events),physical_samples=len(snapshots)))

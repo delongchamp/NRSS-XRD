@@ -1,6 +1,7 @@
 """Recoverable per-build exact recipe publication and fail-closed readback."""
 
 from base64 import b64decode, b64encode
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
@@ -10,7 +11,8 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 _FORMAT = "layered-convergence-1"
 _LAYERED = frozenset({"incident_reuse", "compact", "compact_fused"})
-_RECIPES = _LAYERED | {"matmul", "harmonic", "angular_gram", "compact_batch", "species_broadcast"}
+_RECIPES = _LAYERED | {"matmul", "harmonic", "angular_gram", "compact_batch", "species_broadcast",
+                       "oop_blocked", "oop_power", "oop_gram"}
 
 
 def _canonical(record):
@@ -62,6 +64,29 @@ def _evidence(path, digest):
     return json.loads(content)
 
 
+@lru_cache(maxsize=256)
+def _verify_raw_proof(path, digest, identity):
+    from .qualification import stable_digest
+
+    payload = path.read_bytes()
+    if _hash(payload) != digest:
+        raise ValueError("raw qualification evidence digest mismatch")
+    proof = json.loads(payload)
+    plan = proof["plan"]
+    if proof["record"]["plan"] != stable_digest(plan):
+        raise ValueError("raw evidence records a different plan")
+    return stable_digest(plan), plan["scope"], plan["candidate"]
+
+
+def _check_raw_proof(path, certificate):
+    location = path.parent/f"evidence-{certificate['evidence_digest']}.json"
+    stat = location.stat()
+    identity = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    actual = _verify_raw_proof(location, certificate["evidence_digest"], identity)
+    if actual != (certificate["plan_digest"], certificate["scope"], certificate["recipe"]):
+        raise ValueError("raw qualification evidence does not match its certificate")
+
+
 def _readable_generation(path):
     journal = _journal(path)
     if not journal.exists():
@@ -74,7 +99,8 @@ def _readable_generation(path):
             and _hash(path.read_bytes()) == transaction["after"])
 
 
-def qualified_recipe(path, scope, record, *, allowed=_LAYERED, default="direct", medium=None, tuning=None):
+def qualified_recipe(path, scope, record, *, allowed=_LAYERED, default="direct", medium=None, tuning=None,
+                     cuda_family=None, cuda_ceilings=None, cuda_admission=None):
     """Accept one verified build-bound exact route and its local certificate."""
     from .qualification import package_code_digest
 
@@ -98,6 +124,8 @@ def qualified_recipe(path, scope, record, *, allowed=_LAYERED, default="direct",
             or certificate["recipe"] != entry["recipe"]
             or not all(_valid_digest(certificate[k]) for k in ("plan_digest", "evidence_digest"))):
         return default
+    if certificate.get("raw_evidence") is True:
+        _check_raw_proof(path, certificate)
     # A reader may open a pending generation just before crash recovery.
     # Confirm the entry still names the current on-disk generation.
     if json.loads(path.read_bytes()) != record or not _readable_generation(path):
@@ -106,18 +134,22 @@ def qualified_recipe(path, scope, record, *, allowed=_LAYERED, default="direct",
     if envelope is not None:
         from .cuda_memory import cuda_budget_eligible
 
-        if tuning is None or not cuda_budget_eligible(envelope, medium):
+        if tuning is None or not cuda_budget_eligible(envelope, medium, family=cuda_family, ceilings=cuda_ceilings):
             return default
         tuning.update(envelope["tuning"])
+        if cuda_admission is not None:
+            cuda_admission.update(envelope)
     return entry["recipe"]
 
 
-def read_workflow_recipe(path, scope, *, allowed, default, medium=None, tuning=None):
+def read_workflow_recipe(path, scope, *, allowed, default, medium=None, tuning=None, cuda_family=None,
+                         cuda_ceilings=None, cuda_admission=None):
     """Read an exact certificate for a specific public observable."""
     if path is not None:
         try:
             record = json.loads(Path(path).read_bytes())
-            return qualified_recipe(path, scope, record, allowed=allowed, default=default, medium=medium, tuning=tuning)
+            return qualified_recipe(path, scope, record, allowed=allowed, default=default, medium=medium, tuning=tuning,
+                                    cuda_family=cuda_family, cuda_ceilings=cuda_ceilings, cuda_admission=cuda_admission)
         except (OSError, UnicodeError, AttributeError, TypeError, KeyError, ValueError):
             pass
     return default
@@ -188,7 +220,7 @@ def recover_qualified_recipes(path):
         return _recover(path)
 
 
-def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify_published=None):
+def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify_published=None, evidence=None):
     """Publish a replayed exact scope using verified local harness evidence.
 
     verify must check the supplied staged registry in a fresh interpreter
@@ -207,6 +239,10 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify
     if (recipe not in _RECIPES or not _valid_digest(scope) or certificate.get("verified_gates") != "passed"
             or not all(_valid_digest(certificate.get(k)) for k in ("plan_digest", "evidence_digest"))):
         raise ValueError("qualification proof and an exact scope are required")
+    if evidence is not None:
+        if _hash(evidence) != certificate["evidence_digest"]:
+            raise ValueError("publication evidence digest mismatch")
+        certificate = {**certificate, "raw_evidence": True}
     implementation = package_code_digest()
     proof = _canonical({**certificate, "format": _FORMAT, "scope": scope,
                         "recipe": recipe, "implementation": implementation})
@@ -220,23 +256,32 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify
         record = base if prior is None else json.loads(prior)
         if record["format"] != _FORMAT or record["implementation"] != implementation or scope in record["active"]:
             raise ValueError("active registry generation or scope differs")
-        record["history"].append({"scope": scope, "previous": None if prior is None else b64encode(prior).decode()})
+        record["history"].append({"scope": scope, "proof": digest, "created_registry": prior is None})
         record["active"][scope] = {"recipe": recipe, "proof": digest}
         generation = _canonical(record)
         with TemporaryDirectory(dir=path.parent) as tmp:
             stage = Path(tmp) / path.name
             _publish(stage.parent / receipt_name, proof)
+            if evidence is not None:
+                name = f"evidence-{certificate['evidence_digest']}.json"
+                _publish(stage.parent / name, evidence)
+                _check_raw_proof(stage, json.loads(proof))
             for other in record["active"].values():
                 other_digest = other["proof"]
                 if other_digest != digest:
-                    _evidence(path, other_digest)
+                    other_certificate = _evidence(path, other_digest)
                     name = f"proof-{other_digest}.json"
                     _publish(stage.parent / name, (path.parent / name).read_bytes())
+                    if other_certificate.get("raw_evidence") is True:
+                        name = f"evidence-{other_certificate['evidence_digest']}.json"
+                        _publish(stage.parent / name, (path.parent / name).read_bytes())
             _publish(stage, generation)
             staged = verify(stage)
             if staged.get("observed_recipe") != recipe:
                 raise ValueError("fresh staged replay selected the wrong recipe")
             _publish(path.parent / receipt_name, proof)
+            if evidence is not None:
+                _publish(path.parent / f"evidence-{certificate['evidence_digest']}.json", evidence)
             journal = _journal(path)
             token = token_hex(32)
             _publish(journal, _canonical({"before": None if prior is None else b64encode(prior).decode(),
@@ -260,16 +305,37 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify
     return {"staged": staged, "readback": confirmed, "active_sha256": _hash(generation), "proof_sha256": digest}
 
 
-def restore_qualified_recipe(path, scope):
-    """Restore the exact bytes or absence preceding the latest activation."""
+def restore_qualified_recipe(path, scope, *, expected_proof=None):
+    """Remove the owned activation and leave other live scopes in place."""
     from .qualification import _locked
 
     path = Path(path)
     with _locked(path):
         _recover(path)
         record = json.loads(path.read_bytes())
-        last = record["history"][-1]
-        if record["format"] != _FORMAT or last["scope"] != scope:
-            raise ValueError("identify the most recent convergence activation")
-        previous = last["previous"]
-        _publish(path, None if previous is None else b64decode(previous, validate=True))
+        if record["format"] != _FORMAT:
+            raise ValueError("cannot restore a different registry format")
+        history = record["history"]
+        if expected_proof is None:
+            if not history or history[-1]["scope"] != scope:
+                raise ValueError("identify the most recent convergence activation")
+            index = len(history)-1
+        else:
+            found = [i for i, entry in enumerate(history) if entry["scope"] == scope
+                     and entry.get("proof") == expected_proof]
+            if len(found) != 1 or record["active"].get(scope, {}).get("proof") != expected_proof:
+                raise ValueError("registry activation is no longer owned by this proof")
+            index, = found
+        entry = history[index]
+        if "previous" in entry:
+            previous = entry["previous"]
+            _publish(path, None if previous is None else b64decode(previous, validate=True))
+            return
+        if record["active"][scope]["proof"] != entry["proof"]:
+            raise ValueError("registry activation changed since publication")
+        del record["active"][scope]
+        del history[index]
+        if entry["created_registry"] and history:
+            history[0]["created_registry"] = True
+        remove_file = entry["created_registry"] and not history and not record["active"]
+        _publish(path, None if remove_file else _canonical(record))

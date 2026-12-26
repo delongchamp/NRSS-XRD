@@ -13,6 +13,7 @@ from .lattice_moments import LatticeMomentCache, _contract_short_grid, _short_gr
 from .optics import atomic_f0
 from .polarization import analyzer_reference, coherency_matrices, outgoing_analyzers, polarization_vectors
 from .qualification import recipe_scope, stable_digest
+from .cuda_memory import cuda_allocation_failure, working_space
 from .qualified_recipes import read_workflow_recipe
 
 
@@ -212,10 +213,7 @@ class PreparedAzimuth:
         return out
 
     def _workspace(self):
-        memory = self.plan.trial_workspace_bytes
-        if self.backend.name == "cupy":
-            memory = min(memory, int(.65*self.backend.xp.cuda.runtime.memGetInfo()[0]))
-        return memory
+        return working_space(self.backend, self.plan.trial_workspace_bytes)[0]
 
     def _form_bytes(self):
         return 64*(self.region.motif_size + 16*(9+len(self._terms)))
@@ -350,7 +348,10 @@ class PreparedAzimuth:
     def _dense(self, paths, w, inc, rev):
         xp = self.backend.xp
         signal = xp.einsum("rcb,rmba,eka->rmcek",rev,paths.sum(axis=(-2,-1)),inc,optimize=True)
-        return xp.einsum("rm,rmcek->rce",w,abs(signal)**2)
+        power = abs(signal)**2
+        if w.ndim == 3:
+            return xp.einsum("drm,rmcek->drce", w, power)
+        return xp.einsum("rm,rmcek->rce", w, power)
 
     def _exact(self,p,angles,w,domain,channels,return_paths):
         xp = self.backend.xp
@@ -362,12 +363,14 @@ class PreparedAzimuth:
         # The output requested by the caller is separate from trial workspace.
         # Tile both axes when the direct audit or a fallback outgrows the trial.
         rays = max(1,available//(per_spin*len(angles)))
+        multi = w.ndim == 3
+        prefix = (len(w),) if multi else ()
         powers, path_tiles = [], []
         for start in range(0,len(p.valid),rays):
             ids = slice(start,start+rays)
             part = p if len(p.valid) <= rays else self._plan(p.k_out[ids])
             block = max(1,available//(per_spin*len(part.valid)))
-            total = xp.zeros((len(part.valid),2,len(inc)),dtype=xp.float64)
+            total = xp.zeros((*prefix,len(part.valid),2,len(inc)),dtype=xp.float64)
             pieces = []
             for m in range(0,len(angles),block):
                 spins = angles[m:m+block]
@@ -376,13 +379,13 @@ class PreparedAzimuth:
                     paths = self._optics(part,current,spins)*self._lattice(part,spins,domain)
                 else:
                     paths = self._explicit_paths(part,spins,domain)
-                total += self._dense(paths,w[ids,m:m+block],inc,rev[ids])
+                total += self._dense(paths,w[...,ids,m:m+block],inc,rev[ids])
                 if return_paths:
                     pieces.append(paths)
             powers.append(total)
             if return_paths:
                 path_tiles.append(xp.concatenate(pieces,axis=1))
-        return xp.concatenate(powers), xp.concatenate(path_tiles) if return_paths else None, 0., "direct"
+        return xp.concatenate(powers, axis=int(multi)), xp.concatenate(path_tiles) if return_paths else None, 0., "direct"
 
     def _cached_power(self, p, angles, w, domain, optics, inc, rev):
         xp = self.backend.xp
@@ -534,6 +537,45 @@ class PreparedAzimuth:
                          analyzer_basis=analyzer_basis, recipe=recipe, tolerance=tolerance, check_rays=check_rays,
                          return_paths=return_paths)
 
+    def run_populations(self, azimuth_rad, weight_rows, *, domain=None, fields=None, coherency=None,
+                        analyzer_basis=None, reduction="stream"):
+        """Evaluate shared finite spin nodes once for independently weighted populations.
+
+        Supply weights in (distribution, spin) or (distribution, ray, spin)
+        order. Power uses (distribution, ray, analyzer, incident state).
+        Each row has its own normalization and angular convergence contract.
+        Stream controls workspace. Dense retains the complete node paths before
+        combining independent populations with a final weight contraction.
+        """
+        angles = real_array(azimuth_rad, "azimuth_rad")
+        weights = real_array(weight_rows, "weight_rows")
+        if angles.ndim != 1 or not len(angles) or weights.ndim not in (2, 3) or not len(weights):
+            raise ValueError("supply increasing population axes and one or more weight rows")
+        if reduction not in ("stream", "dense"):
+            raise ValueError("population reduction must be stream or dense")
+        domain = self.region.domain if domain is None else domain
+        xp = self.backend.xp
+        valid = np.flatnonzero(self.plan.valid)
+        with self.backend.context():
+            channels = self._channels(self.plan, fields, coherency, analyzer_basis)
+            shape = (len(self.plan.valid), len(angles))
+            w = xp.stack([xp.broadcast_to(_normalize_weights(xp, row, *shape), shape)
+                          for row in weights])
+            power = xp.full((len(w), len(self.plan.valid), 2, len(channels[0])), xp.nan)
+            if len(valid):
+                p = self.plan if len(valid) == len(self.plan.valid) else self._plan(self.plan.k_out[valid])
+                inc, rev = channels
+                native_ids = xp.asarray(valid)
+                live = w[:, native_ids]
+                project = inc, rev[native_ids]
+                if reduction == "dense":
+                    _, paths, _, _ = self._exact(p, angles, live[:1], domain, project, True)
+                    power[:, native_ids] = self._dense(paths, live, *project)
+                else:
+                    power[:, native_ids], _, _, _ = self._exact(p, angles, live, domain, project, False)
+        return AzimuthResult(power, None, dict(requested=reduction, executed="direct",
+            angular_measure="finite", distributions=len(w), rays=len(self.plan.valid), spin_nodes=len(angles)))
+
     def response_sequence_scope(self, azimuth_rad, base, edits, coefficients, *,
                                 weights=None, fields=None, coherency=None, analyzer_basis=None):
         """Fingerprint ordered inputs for an exact finite-population power sequence."""
@@ -598,12 +640,14 @@ class PreparedAzimuth:
         with self.backend.context():
             xp = self.backend.xp
             weights = None if weights is None else xp.array(weights, copy=True)
+            admission = {}
             if recipe == "auto":
                 scope = self.response_sequence_scope(
                     angles, base, edits, coefficients, weights=weights, fields=fields,
                     coherency=coherency, analyzer_basis=analyzer_basis,
                 )
-                recipe = read_workflow_recipe(recipe_registry, scope, allowed={"angular_gram"}, default="direct_edits")
+                recipe = read_workflow_recipe(recipe_registry, scope, allowed={"angular_gram"}, default="direct_edits",
+                                              medium=self.backend, tuning={}, cuda_family="H", cuda_admission=admission)
             if recipe not in ("direct_edits", "angular_gram"):
                 raise ValueError("unknown response sequence recipe")
             analyzer_basis = analyzer_reference(analyzer_basis)
@@ -615,8 +659,8 @@ class PreparedAzimuth:
             # Paths, projected basis, and the contraction have separate live arrays.
             trial_bytes = 16*len(self.plan.valid)*(len(angles)*(48+8*len(inc)*inc.shape[1]*n)
                                                     + 4*len(inc)*n*n)
-            if recipe == "angular_gram" and self.plan.valid.any() and trial_bytes <= self._workspace():
-                resource = (MemoryError, xp.cuda.memory.OutOfMemoryError) if self.backend.name == "cupy" else MemoryError
+            usable, reason = working_space(self.backend, self.plan.trial_workspace_bytes, budget=admission.get("budget"))
+            if recipe == "angular_gram" and self.plan.valid.any() and trial_bytes <= usable:
                 try:
                     basis = self._response_amplitude_basis(prep, base, edits, angles, options, inc, rev)
                     gram = xp.einsum("rmceki,rmcekj,rm->rceij", basis.conj(), basis,
@@ -628,14 +672,17 @@ class PreparedAzimuth:
                     if (float(xp.max(abs(power[:, valid].imag))) <= 1e-11*peak
                             and float(xp.min(power[:, valid].real)) >= -1e-11*peak):
                         return AzimuthResult(xp.maximum(power.real, 0.), None,
-                                             {"requested": requested, "executed": recipe, "trial_bytes": trial_bytes})
-                except resource:
-                    pass
+                                             {"requested": requested, "executed": recipe, "trial_bytes": trial_bytes,
+                                              "effective_workspace_bytes": usable, "workspace_limit": reason})
+                except Exception as error:
+                    if not isinstance(error, MemoryError) and not cuda_allocation_failure(self.backend, error):
+                        raise
             power = xp.stack([self.with_response(base + np.tensordot(row, edits, axes=1)).run(
                 angles, **options,
             ).power for row in coefficients])
             return AzimuthResult(power, None, {"requested": requested, "executed": "direct_edits",
-                                                "trial_bytes": trial_bytes})
+                                                "trial_bytes": trial_bytes, "effective_workspace_bytes": usable,
+                                                "workspace_limit": reason})
 
     def _run(self, azimuth_rad, *, weights=None, domain=None, fields=None, coherency=None, analyzer_basis=None,
              recipe="direct", tolerance=None, check_rays=None, return_paths=False, audit_reference=None):

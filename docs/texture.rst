@@ -68,3 +68,39 @@ orders with intersection boundaries split analytically. Refine both
 orders and the planar quadrature order for narrow peaks. Compare each
 signed contribution and the total covered solid angle at matched physical
 acceptance. Panel integrals retain per-order totals across the live mask.
+
+Continuous out-of-plane powder
+-----------------------------
+
+:class:`NRSS_XRD.LayeredPowder` uses a fixed laboratory beam and detector
+rays with one ordered coherent region group per photon energy. An
+:class:`NRSS_XRD.OOPRule` defines signed crystal poles and an independent
+left rotation about the specimen surface normal. The continuous rule
+uses solid-angle measure in ``cos(beta)`` and azimuth. The crystal datum
+fixes the parent rotation gauge. Pole tilts rotate motif positions,
+contrast tensors and finite repeats about the laboratory region origin.
+The inner spin preserves depth only after choosing a parent pole.
+
+Use :class:`NRSS_XRD.OOPConvergence` to request a Gaussian tilt distribution
+with independently shaped conditional azimuth. Each row gives tilt width
+in degrees and cosine and sine coefficients for the second azimuth
+harmonic. The solver checks beta, azimuth, spin and a combined challenge
+against the requested tolerance. It raises
+:class:`NRSS_XRD.OOPConvergenceError` when the supplied grid cannot resolve
+the requested output. Finite rule weights give a discrete population.
+
+Pass laboratory Jones fields or coherency matrices. The result power axes
+are distribution, ordered energy, ray, analyzer and incident state,
+in electron². The cold request evaluates the full angular rule.
+:meth:`NRSS_XRD.LayeredPowder.prepare_continuous` retains a basis for
+texture edits at fixed polarization, or for varying both texture and
+polarization if fields are omitted. Edits pass through the angular
+checks on each call. A changed stack, energy, geometry or motif needs a
+new request. Release prepared objects when finished. Independent grains
+add in power. Circular and mixed states retain the polarized cross terms
+of the complex Jones response.
+
+:meth:`NRSS_XRD.PreparedAzimuth.run_populations` evaluates several finite
+weight rows on shared substrate-normal spin nodes. Streaming and dense
+reductions preserve the normalized measure of each row independently.
+Check continuum accuracy for each density on independent angular grids.

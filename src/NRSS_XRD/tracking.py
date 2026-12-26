@@ -75,7 +75,7 @@ def project_fields(xp, lab, outgoing, fields, coherencies):
     return None, xp.maximum(intensity, 0)
 
 
-def _roll_average(xp, amplitude, pose, basis, fixed, outgoing, fields, density, angles, weights):
+def _roll_average(xp, amplitude, pose, basis, fixed, outgoing, fields, density, angles, weights, *, signed=False):
     lab = intensity = None
     for roll_deg, weight in zip(angles, weights, strict=True):
         if weight == 0:
@@ -87,7 +87,15 @@ def _roll_average(xp, amplitude, pose, basis, fixed, outgoing, fields, density, 
         oriented = grain_pose @ amplitude @ grain_pose.swapaxes(-1, -2)
         if fixed is not None:
             oriented += fixed
-        _, grain_intensity = project_fields(xp, oriented, outgoing, fields, density)
+        if signed:
+            if fields is not None:
+                channels = jones_channels(xp, oriented, fields, outgoing)
+                grain_intensity = channels * channels.conj()
+            else:
+                channels = outgoing @ oriented
+                grain_intensity = xp.einsum("...ai,bij,...aj->...ab", channels, density, channels.conj())
+        else:
+            _, grain_intensity = project_fields(xp, oriented, outgoing, fields, density)
         lab = weight * oriented if lab is None else lab + weight * oriented
         intensity = weight * grain_intensity if intensity is None else intensity + weight * grain_intensity
     return lab, intensity
@@ -115,10 +123,14 @@ def project_tracked(
     averaged = len(experiment.roll_angles_deg) > 1
     args = (xp, amplitude, pose, target, fixed, outgoing, fields, density)
     use_harmonic = (experiment.roll_method if roll_method is None else roll_method) == "harmonic" and np.count_nonzero(experiment.roll_weights) > 9
+    leakage = xp.zeros((), dtype=precision)
     if use_harmonic:
-        lab, intensity = _roll_average(*args, geometry["harmonic_angles_deg"], geometry["harmonic_kernel"])
+        lab, raw = _roll_average(*args, geometry["harmonic_angles_deg"], geometry["harmonic_kernel"], signed=True)
+        intensity = raw.real
+        peak = xp.max(abs(intensity))
+        leakage = xp.max(abs(raw.imag)) / xp.where(peak > 0., peak, 1.)
         # The signed quadrature can lose a weak signal to floating-point cancellation.
-        use_harmonic = not bool(xp.any((intensity < 0) | ~xp.isfinite(intensity)))
+        use_harmonic = not bool(xp.any((intensity < 0) | ~xp.isfinite(raw)) | (leakage > 1e-11))
     if not use_harmonic:
         lab, intensity = _roll_average(*args, experiment.roll_angles_deg, experiment.roll_weights)
     base = jones_channels(xp, lab, canonical, outgoing)
@@ -129,6 +141,7 @@ def project_tracked(
         basis_name: (pairs + ("analyzer", "incoming_basis"), xp.where(live[..., None, None], base, xp.nan), {"units": "electron"}),
         "valid": (pairs, live, {}),
         "support": (pairs, live, {}),
+        "roll_prereal_imaginary_peak": ((), leakage, {"units": "1", "scale": "peak analyzed power"}),
         "analyzer_basis_xyz": (
             pairs + ("analyzer", "xyz"), xp.where(live[..., None, None], outgoing, xp.nan), dict(geometry["analyzer_attrs"]),
         ),

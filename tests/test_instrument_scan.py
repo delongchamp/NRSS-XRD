@@ -119,6 +119,44 @@ def test_scan_detector_halo_cuda(tmp_path):
 
 
 @pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_reduced_spectral_and_intercepted_coverage_for_masked_halo(backend, tmp_path):
+    illumination, panel, stack, groups, dose, _ = _case()
+
+    def donor(energy):
+        if energy > 2476.2:
+            raise KeyError("masked high-energy donor")
+        return groups
+
+    response = DetectorResponse(psf=[[0., 0., .8]], throughput=0., readout_background=3.)
+    options = dict(detector_response=response, dose_options=dose, pixel_integral=True,
+                   roi=np.array([[False, True, False]]))
+    for propagation in ("born", "straight", "dwba"):
+        with pytest.raises(ValueError, match="missing optical donor"):
+            prepare_layered_scan(stack, illumination, panel, donor, propagation=propagation, **options)
+        plan = prepare_layered_scan(stack, illumination, panel, donor, propagation=propagation,
+                                    missing="mask", **options)
+        data = plan.run(backend=backend)
+        result = reduce_scan_peak(data, [.3, .32, .34, .37], scan=0, analyzer=0, incident=0, v_slice=0)
+        intercept = np.minimum(1., np.sin(np.deg2rad([.8, 1.6]))/.03)
+        photon_mass = 120*intercept*np.array([.25, .75])
+        np.testing.assert_allclose(result.spectral_planned_weight, [0., .8, 0.], rtol=1e-13)
+        np.testing.assert_allclose(result.spectral_coverage, [np.nan, .25, np.nan], rtol=1e-13)
+        np.testing.assert_allclose(result.exposure_coverage, [np.nan, photon_mass[0]/sum(photon_mass), np.nan])
+        np.testing.assert_allclose(result.aperture_spectral_coverage, [.25, .25])
+        assert result.spectral_support_status.values.tolist() == ["no planned support", "incomplete", "no planned support"]
+        assert result.scan_incomplete_spectrum.item() and result.scan_incomplete_exposure.item()
+        np.testing.assert_array_equal(result.node_incomplete_spectrum, [False, True])
+        assert result.integrated[1].item() == 3.
+        assert data.I_detector_signal.isel(scan=0, v=0, u=1, analyzer=0, incident=0).item() == 0.
+        pure = reduce_scan_peak(data, [.3, .32, .34, .37], scan=0, analyzer=0, incident=0,
+                                complete_exposure_only=True)
+        assert not pure.valid.any() and pure.spectral_coverage[1].item() == .25
+        path = tmp_path/f"masked-halo-{propagation}.nc"
+        write_netcdf(result, path)
+        xr.testing.assert_identical(read_netcdf(path), result)
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
 def test_scan_matches_incident_photons_and_absorbed_dose_for_s_and_p(backend):
     illumination, panel, stack, groups, dose, _ = _case(absorbing=True, elastic=True)
     panel = DetectorPanel((1, 2), (145., 0., 1.5), (.172, .172), u_hat=(0, 1, 0), v_hat=(0, 0, 1))

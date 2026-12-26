@@ -15,7 +15,7 @@ from .qualification import _locked, package_code_digest, stable_digest
 from .qualified_recipes import _canonical, _publish, _sync, recover_qualified_recipes, restore_qualified_recipe
 
 
-FAMILIES = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W")
+FAMILIES = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3")
 SESSION_SEEDS = (672413, 913987)
 ROLES = {"primary", "held_out", "sentinel"}
 
@@ -34,7 +34,7 @@ def paired_order(seed, case_id):
     return order
 
 
-def validate_sessions(sessions, cases, backend):
+def validate_sessions(sessions, cases, backend, namespace=""):
     """Require clean sessions, exact case order and all recorded resource peaks."""
     if len(sessions) != len(SESSION_SEEDS) or {case["role"] for case in cases} != ROLES:
         raise ValueError("qualification requires two sessions with all roles")
@@ -62,7 +62,7 @@ def validate_sessions(sessions, cases, backend):
                         raise ValueError(f"invalid CUDA peak hierarchy for {name}")
             for index, pair in enumerate(case["pairs"]):
                 identifier = pair["id"]
-                if identifier != f"{seed}/{name}/{index}" or identifier in seen_pairs:
+                if identifier != f"{namespace}{seed}/{name}/{index}" or identifier in seen_pairs:
                     raise ValueError("duplicate or invalid pair ID")
                 seen_pairs.add(identifier)
 
@@ -212,22 +212,23 @@ class FrozenCampaign:
         """Verify all completed stages and execute the earliest eligible new stage."""
         with _locked(self.root / "campaign") as lock_fd:
             records = {}
-            try:
-                if self.plan.get("release_science"):
-                    for path in {self._registry(item) for item in self.plan["activations"]}:
-                        if path.parent.exists():
-                            recover_qualified_recipes(path)
-                for name, stage in self.stages.items():
-                    self.verify_inputs()
-                    dependencies = {needed: records[needed] for needed in stage["needs"]}
-                    record = self._record(stage, dependencies)
-                    if record is None:
+            if self.plan.get("release_science"):
+                for path in {self._registry(item) for item in self.plan["activations"]}:
+                    if path.parent.exists():
+                        recover_qualified_recipes(path)
+            for name, stage in self.stages.items():
+                self.verify_inputs()
+                if any(needed not in records for needed in stage["needs"]):
+                    continue
+                dependencies = {needed: records[needed] for needed in stage["needs"]}
+                record = self._record(stage, dependencies)
+                if record is None:
+                    try:
                         record = self._run_stage(stage, dependencies, lock_fd)
-                    records[name] = stable_digest(record)
-            except (OSError, RuntimeError, ValueError):
-                if self.plan.get("release_science"):
-                    self._undo_locked()
-                raise
+                    except RuntimeError as error:
+                        print(str(error), file=sys.stderr, flush=True)
+                        continue
+                records[name] = stable_digest(record)
         return self.status()
 
     def _registry(self, item):
@@ -239,19 +240,44 @@ class FrozenCampaign:
 
     def _undo_locked(self):
         checked = set()
-        for item in reversed(self.plan["activations"]):
+        owned = {}
+        for item in self.plan["activations"]:
             path = self._registry(item)
             if path not in checked and path.parent.exists():
                 recover_qualified_recipes(path)
                 checked.add(path)
-            if path.exists() and item["scope"] in json.loads(path.read_bytes())["active"]:
-                directory = self.journal / f"score-replay-{item['family']}"
+            owned.setdefault(path, {})[item["scope"]] = item
+        for path, scopes in owned.items():
+            if not path.exists():
+                continue
+            record = json.loads(path.read_bytes())
+            for event in reversed(record["history"]):
+                item = scopes.get(event["scope"])
+                if item is None:
+                    continue
+                directory = self.journal / item.get("score", f"score-replay-{item['family']}")
                 current = directory / "current.json"
+                candidates = ([directory/f"attempt-{json.loads(current.read_bytes())['attempt']:04d}"]
+                              if current.exists() else sorted(directory.glob("attempt-*"), reverse=True))
+                if item["scope"] not in record["active"]:
+                    continue
+                proof = record["active"][item["scope"]]["proof"]
+                certificate = path.parent/f"proof-{proof}.json"
+                if _file_digest(certificate) != proof:
+                    raise ValueError("cannot restore a changed activation certificate")
+                evidence = json.loads(certificate.read_bytes())["evidence_digest"]
+                matches = [attempt for attempt in candidates if (attempt/"result"/"proof.json").is_file()
+                           and _file_digest(attempt/"result"/"proof.json") == evidence]
+                if not matches:
+                    continue
+                restore_qualified_recipe(path, item["scope"], expected_proof=event.get("proof"))
+                if "activation" in item:
+                    directory = self.journal/item["activation"]
+                    current = directory/"current.json"
                 if current.exists():
                     attempt = json.loads(current.read_bytes())["attempt"]
-                    os.replace(current, directory / f"rolled-back-{attempt:04d}.json")
+                    os.replace(current, directory/f"rolled-back-{attempt:04d}.json")
                     _sync(directory)
-                restore_qualified_recipe(path, item["scope"])
 
     def undo(self):
         """Restore the latest privately activated scopes in declared reverse order."""
@@ -269,7 +295,7 @@ def main(argv=None):
         campaign.undo()
     status = campaign.resume() if args.mode == "resume" else campaign.status()
     print(json.dumps(status, indent=2))
-    if args.mode == "audit" and any(item["state"] != "verified" for item in status.values()):
+    if args.mode in ("audit", "resume") and any(item["state"] != "verified" for item in status.values()):
         return 1
     return 0
 

@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 from statistics import median
 from uuid import UUID
 
@@ -28,7 +29,10 @@ def number(value, minimum=0, strict=False):
 def check_budget(policy, caps):
     free, remaining, reserved, capacity, cap = [policy[key] for key in (
         "initially_free_bytes","initially_allocated_bytes","driver_reserved_bytes","device_total_bytes","budget_bytes")]
-    require(policy["format"]=="cuda-initial-free-v1", "memory policy version")
+    require(policy["format"] in ("cuda-initial-free-v1", "cuda-initial-free-v2"), "memory policy version")
+    if policy["format"] == "cuda-initial-free-v2":
+        require(re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", policy["pci_bus_id"]),
+                "physical PCI address")
     device = policy["device_uuid"]
     require(device=="GPU-"+str(UUID(device.removeprefix("GPU-"))),"device UUID")
     require(all(type(value) is int and value>=0 for value in (free,remaining,reserved,capacity,cap)), "initial counters")
@@ -64,41 +68,107 @@ def charge(outside, checked, device, size):
     require(size+outside==peak and checked["measured_peak_increment_bytes"]+before==peak,"device usage charged exactly once")
 
 
+def independently_replay_trace(case, arm, raw, account):
+    reference = case["cuda_peak_source"][arm]
+    require(reference["mode"] == "shared_dedicated_attempt" and all(
+        re.fullmatch("[a-f0-9]{64}", reference[k]) for k in ("receipt", "device_sha256", "peaks_sha256")),
+        "dedicated trace provenance")
+    evidence = raw[reference["receipt"]]
+    observed = evidence["trace"]
+    require(evidence["evidence"] == reference and str(evidence["process"]) in account["final_compute_residency_mib"],
+            "trace process")
+    require(not observed["invalid_or_dropped"] and not observed["pool_hook_errors"], "complete CUDA event coverage")
+    start = observed["measurements"]["baseline"]["device_used_bytes"]
+    stop = observed["measurements"]["completed"]["device_used_bytes"]
+    samples = observed["device_usage_after_pool_allocations"]
+    counters = [start]+[item["device_used_bytes"] for item in samples]+[stop]
+    events = observed["device_lifetimes_after_baseline"]
+    for command, _, _, size in events:
+        require(command in (1, 2) and type(size) is int and size > 0, "valid allocation event")
+    require(account["lifetime_allocations"] == sum(row[0] == 1 for row in events)
+            and account["lifetime_releases"] == sum(row[0] == 2 for row in events)
+            and account["physical_samples"] == len(counters), "actual event counts")
+    for category, field in (("cuda_live", "cupy_live_peak_bytes"), ("cuda_reserved", "pool_reserved_driver_peak_bytes")):
+        require(case["peaks"][category][arm] == observed[field], "allocator " + category)
+    dispatch = observed["measurements"].get("dispatch", observed["measurements"]["baseline"])["device_used_bytes"]
+    require(start == account["cold_trace_baseline_bytes"] and stop == account["completed_device_used_bytes"]
+            and dispatch == account["execution_baseline_bytes"],
+            "baseline and completion matched")
+    method = account["measurement_method"]
+    require(observed["async_event_count"] == 0 and observed["async_pool_reserved_high_bytes"] == 0,
+            "no unreconciled async allocation")
+    if method == "reconciled-lifetimes":
+        require(set(observed["snapshot_residual_bytes"].values()) == {0}, "reconciled physical markers")
+        bound = observed["known_device_peak_bytes"]+start-observed["markers"]["baseline"]["known_device_bytes"]
+    elif method == "retained-device-growth":
+        require(counters == sorted(counters) and observed["device_bytes_at_end"] == observed["known_device_peak_bytes"],
+                "complete retained lifetime trace")
+        bound = stop
+    else:
+        sampled = {(item["device"], item["address"], item["bytes"]) for item in samples}
+        require(all(tuple(row[1:]) in sampled for row in events), "all pool events were independently sampled")
+        bound = max(counters)
+    require(bound >= max(counters) and bound == account["device_peak_bytes"], "raw trace reproduces device peak")
+
+
 def score(plan, record, rules):
-    require(plan["backend"]=="cupy" and record["executed_backend"]=="cupy" and plan["precision"]==rules["precision"],
-            "actual CUDA and precision")
+    backend = plan["backend"]
+    cuda = backend == "cupy"
+    require(backend in ("numpy", "cupy") and record["executed_backend"] == backend
+            and plan["precision"] == rules["precision"], "actual backend and precision")
     require(plan["policy"]==fingerprint(rules) and record["plan"]==fingerprint(plan),"immutable policy and plan")
     for key in ("scope","runtime","build","workload","boundary","baseline","candidate"):
         require(isinstance(plan[key],str) and plan[key] and plan[key]==record[key],"identity "+key)
+    if "physical_inputs_sha256" in plan:
+        require(re.fullmatch("[a-f0-9]{64}", plan["physical_inputs_sha256"])
+                and record["physical_inputs_sha256"] == plan["physical_inputs_sha256"], "OOP physical input fingerprint")
     contract=plan["contract"]
     require(contract in ("exact","sampled") and plan["explicit_sampling"] is (contract=="sampled"),"sampling consent")
     require(type(plan["harmonic"]) is bool and plan["candidate"]!=plan["baseline"],"distinct comparison")
-    roles=plan["cases"]
-    require(plan["family"] in ("I","W") and len(roles)==3 and set(roles.values())=={"primary","held_out","sentinel"},
-            "workflow coverage")
     caps=plan["memory_cap"]
-    policy=plan["cuda_memory_budget"]
-    check_budget(policy,caps)
-    cap=policy["budget_bytes"]
-    staging=plan["cuda_provisional_envelope"]
-    tuning=plan["cuda_tuning"]
-    require(staging==dict(budget=policy,peak_bytes=cap,required_free_bytes=cap,tuning=tuning),
-            "frozen provisional envelope")
-    require(set(tuning)=={"ray_block","trial_workspace_bytes"}
-            and all(type(value) is int and value>=1 for value in tuning.values())
-            and tuning["trial_workspace_bytes"]<=cap,"bounded batch tuning")
+    policy = plan.get("cuda_memory_budget")
+    if cuda:
+        check_budget(policy, caps)
+    else:
+        require(policy is None and caps == {"host_rss": 2*2**30}, "CPU host limits")
+    v2 = cuda and policy["format"] == "cuda-initial-free-v2"
+    family = plan["family"]
+    roles = plan["cases"]
+    families = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3") if v2 or not cuda else ("I", "W")
+    require(family in families and len(roles) == 3 and set(roles.values()) == {"primary", "held_out", "sentinel"},
+            "workflow coverage")
+    ordered = plan.get("ordered_cases", list(roles))
+    require(len(ordered) == len(roles) and set(ordered) == set(roles), "distinct ordered roles")
+    namespace = f"{backend}/{family}/{plan['scope']}/{plan['point_id']}/" if "point_id" in plan else ""
+    if cuda:
+        cap = policy["budget_bytes"]
+        tuning = plan["cuda_tuning"]
+        expected = dict(budget=policy, peak_bytes=cap, required_free_bytes=cap, tuning=tuning)
+        if v2:
+            expected["family"] = family
+            bounds = dict(ray_block=min(2**31-1, cap//24), trial_workspace_bytes=cap) if family in ("I", "W") else {}
+            require(isinstance(tuning, dict) and tuning.keys() <= bounds.keys()
+                    and all(type(value) is int and 1 <= value <= bounds[key] for key, value in tuning.items()),
+                    "bounded family tuning")
+        else:
+            require(set(tuning) == {"ray_block", "trial_workspace_bytes"}
+                    and all(type(value) is int and value >= 1 for value in tuning.values())
+                    and tuning["trial_workspace_bytes"] <= cap, "bounded batch tuning")
+        require(plan["cuda_provisional_envelope"] == expected, "frozen provisional envelope")
     require(plan["order_seeds"]==[672413,913987] and len(record["sessions"])==rules["min_sessions"],"two fresh seeded sessions")
     ceilings=dict(rules["ceilings"][contract])
     if plan["harmonic"]:
         ceilings.update(rules["harmonic_identity"])
     seen=set()
     results=[]
+    cold, incremental = 0, 1
     for seed, session in zip(plan["order_seeds"],record["sessions"],strict=True):
         name=session["id"]
         require(type(name) is str and name and name not in seen and session["seed"]==seed,"unique fresh session")
         seen.add(name)
-        require(list(session["cases"])==list(roles),"frozen role order")
-        for label, role in roles.items():
+        require(list(session["cases"]) == ordered, "frozen role order")
+        for label in ordered:
+            role = roles[label]
             case=session["cases"][label]
             require(not any(case[name]!=[] for name in ("skips","failures","fallbacks")),"both public recipes")
             require(len(case["warmups"])==2 and all(type(n) is int and n>=rules["warmups_each"] for n in case["warmups"]),
@@ -110,10 +180,16 @@ def score(plan, record, rules):
                         "absolute peak "+field)
                 if field=="host_rss":
                     require(values[1]<=rules["peak_byte_ratio_max"]*values[0],"host relative peak")
-            for live,reserved,total,account in zip(peaks["cuda_live"],peaks["cuda_reserved"],peaks["cuda_total"],
-                                                    case["cuda_accounting"],strict=True):
-                require(live<=reserved<=total,"device high-water hierarchy")
-                charge(account["preexisting_subtracted_bytes"],account,policy,total)
+            if cuda:
+                for arm, (live,reserved,total,account) in enumerate(zip(peaks["cuda_live"],peaks["cuda_reserved"],
+                        peaks["cuda_total"],case["cuda_accounting"],strict=True)):
+                    require(live<=reserved<=total,"device high-water hierarchy")
+                    charge(account["preexisting_subtracted_bytes"],account,policy,total)
+                    if v2:
+                        independently_replay_trace(case, arm, record["cuda_peak_traces"], account)
+                if role == "primary":
+                    cold = max(cold, peaks["cuda_total"][1])
+                    incremental = max(incremental, case["cuda_accounting"][1]["measured_peak_increment_bytes"])
             require(set(case["errors"])==set(ceilings),"all scientific channels")
             for key, value in case["errors"].items():
                 require(number(value)<=ceilings[key],"scientific discrepancy "+key)
@@ -123,11 +199,12 @@ def score(plan, record, rules):
             require(len(pairs)==rules["pairs"] and [p["order"] for p in pairs]==order,"balanced seeded pairs")
             ratios=[]
             for index, pair in enumerate(pairs):
-                require(pair["id"]==f"{seed}/{label}/{index}" and pair["observed"]==[plan["baseline"],plan["candidate"]],
+                require(pair["id"]==f"{namespace}{seed}/{label}/{index}" and pair["observed"]==[plan["baseline"],plan["candidate"]],
                         "unique pair and executed method")
-                require(pair["synchronized"] is True and len(pair["event_ms"])==2,"CUDA timing synchronization")
-                for elapsed in pair["event_ms"]:
-                    number(elapsed,strict=True)
+                if cuda:
+                    require(pair["synchronized"] is True and len(pair["event_ms"])==2,"CUDA timing synchronization")
+                    for elapsed in pair["event_ms"]:
+                        number(elapsed,strict=True)
                 incumbent, candidate=pair["wall_ms"]
                 ratios.append(number(incumbent,strict=True)/number(candidate,strict=True))
             bs=rules["bootstrap"]
@@ -140,6 +217,9 @@ def score(plan, record, rules):
             elif role=="held_out":
                 require(middle>=rules["held_out_median_min"],"held-out speed "+label)
             results.append(dict(session=name,case=label,median=middle,lower=lower))
+    if v2:
+        require(record["cuda_memory_envelope"] == expected | dict(peak_bytes=cold, required_free_bytes=incremental),
+                "envelope from all primary peaks")
     return results
 
 

@@ -25,9 +25,14 @@ API reference
    NRSS_XRD.LayerModes
    NRSS_XRD.LayerStack
    NRSS_XRD.LayeredScattering
+   NRSS_XRD.LayeredPowder
    NRSS_XRD.Material
    NRSS_XRD.MolecularFrame
    NRSS_XRD.OpticalConstants
+   NRSS_XRD.OOPConvergence
+   NRSS_XRD.OOPConvergenceError
+   NRSS_XRD.OOPResult
+   NRSS_XRD.OOPRule
    NRSS_XRD.PanelAperture
    NRSS_XRD.PathPower
    NRSS_XRD.PeakProfile
@@ -35,6 +40,10 @@ API reference
    NRSS_XRD.PreparedAzimuthQuadrature
    NRSS_XRD.PreparedDiffraction
    NRSS_XRD.PreparedLayeredScan
+   NRSS_XRD.PixelApertureGeometry
+   NRSS_XRD.PreparedContinuousOOP
+   NRSS_XRD.PreparedOOPSweep
+   NRSS_XRD.RadialAperture
    NRSS_XRD.ReflectionTable
    NRSS_XRD.ScatteringRegion
    NRSS_XRD.SiteMap

@@ -16,6 +16,7 @@ from .polarization import analyzer_reference, analyzer_weights as validate_analy
 from .propagation import grazing_born_power, straight_attenuation
 from .qualification import recipe_scope, stable_digest
 from .qualified_recipes import read_workflow_recipe
+from .radial_aperture import RadialAperture
 
 
 def _pixel_digest(value):
@@ -51,7 +52,8 @@ def _pixel_regions(groups):
 
 def pixel_integral_scope(stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
                          analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=1e-14,
-                         max_order=33, backend="numpy", device=None, ray_block=256, trial_workspace_bytes=256 * 2**20):
+                         max_order=33, backend="numpy", device=None, ray_block=256, trial_workspace_bytes=256 * 2**20,
+                         aperture=None):
     """Fingerprint one exact DWBA pixel integral including its footprint and tolerances."""
     if callable(members):
         return None
@@ -61,6 +63,7 @@ def pixel_integral_scope(stack, energies_eV, beam, panel, members, *, weights=No
         "energies_eV": _pixel_digest(energies), "beam": _pixel_digest(beam.k_in),
         "panel": _pixel_panel(panel, roi), "rtol": float(rtol), "atol": float(atol_electron2_sr),
         "ray_block": ray_block, "max_order": max_order,
+        "aperture": None if aperture is None else aperture.identity(),
         "fields": _pixel_digest(beam.fields([0.])), "coherency": _pixel_digest(beam.coherencies),
         "analyzers": _pixel_digest(analyzer_reference(analyzer_basis)),
         "analyzer_weights": _pixel_digest(validate_analyzer(analyzer_weights)),
@@ -116,9 +119,9 @@ def _quadrature(triangles, order, distance):
 def layered_pixel_integral(
     stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
     analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=1e-14,
-    max_order=33, backend="numpy", device=None, ray_block=256, recipe="direct",
-    trial_workspace_bytes=256 * 2**20,
-    propagation="dwba", recipe_registry=None,
+    max_order=33, backend="numpy", device=None, ray_block=None, recipe="direct",
+    trial_workspace_bytes=None,
+    propagation="dwba", recipe_registry=None, aperture=None,
 ):
     """Integrate grazing diffraction power over each selected detector pixel.
 
@@ -135,6 +138,7 @@ def layered_pixel_integral(
     The exact compact_batch recipe joins nodes from nearby unresolved pixels
     into a ray block and retains separate weighted sums and convergence
     histories for every footprint.
+    A resolved RadialAperture restricts the physical pixel before integration.
 
     Physical pixel clipping supports the planar sample horizon. A nonzero
     angular beamstop needs a different footprint rule and raises ValueError.
@@ -144,6 +148,12 @@ def layered_pixel_integral(
         raise TypeError("stack, beam and panel must use their public types")
     if beam.k_in[2] >= 0 or panel.beamstop_deg != 0:
         raise ValueError("pixel integration requires downward incidence and a zero angular beamstop")
+    if aperture is not None and (not isinstance(aperture, RadialAperture) or aperture.method != "resolved"):
+        raise ValueError("pixel integration requires a resolved RadialAperture")
+    ceilings = {key: value for key, value in (("ray_block", ray_block), ("trial_workspace_bytes", trial_workspace_bytes))
+                if value is not None}
+    ray_block = 256 if ray_block is None else ray_block
+    trial_workspace_bytes = 256*2**20 if trial_workspace_bytes is None else trial_workspace_bytes
     _validate_recipe("compact" if recipe == "compact_batch" else recipe, trial_workspace_bytes)
     if propagation not in ("dwba", "born", "straight"):
         raise ValueError("propagation must be dwba, born or straight")
@@ -175,17 +185,19 @@ def layered_pixel_integral(
                 stack, energies, beam, panel, fixed, weights=weights, roi=roi,
                 analyzer_weights=analyzer_weights, analyzer_basis=analyzer_basis, rtol=relative, atol_electron2_sr=absolute,
                 max_order=max_order, backend=backend, device=device, ray_block=ray_block,
-                trial_workspace_bytes=trial_workspace_bytes,
+                trial_workspace_bytes=trial_workspace_bytes, aperture=aperture,
             )
         tuning = {}
         recipe = read_workflow_recipe(recipe_registry, scope, allowed={"compact_batch"}, default="compact",
-                                      medium=medium, tuning=tuning)
-        if tuning:
+                                      medium=medium, tuning=tuning, cuda_family="I", cuda_ceilings=ceilings)
+        if recipe == "compact_batch" and medium.name == "cupy":
+            effective = dict(ray_block=ray_block, trial_workspace_bytes=trial_workspace_bytes) | tuning
             try:
                 return layered_pixel_integral(
                     stack, energies, beam, panel, fixed, weights=weights, roi=roi, analyzer_weights=transmission,
                     analyzer_basis=analyzer_basis, rtol=relative, atol_electron2_sr=absolute, max_order=max_order,
-                    backend=backend, device=device, recipe=recipe, propagation=propagation, **tuning,
+                    backend=backend, device=device, recipe=recipe, propagation=propagation, aperture=aperture,
+                    **effective,
                 )
             except Exception as error:
                 if not cuda_allocation_failure(medium, error):
@@ -193,6 +205,24 @@ def layered_pixel_integral(
             with medium.context():
                 medium.xp.get_default_memory_pool().free_all_blocks()
             recipe = "compact"
+    if aperture is not None and len(energies) > 1:
+        import xarray as xr
+
+        products = [layered_pixel_integral(
+            stack, [energy], beam, panel, fixed if fixed is not None else members, weights=weights, roi=roi,
+            analyzer_weights=transmission, analyzer_basis=analyzer_basis, rtol=relative, atol_electron2_sr=absolute,
+            max_order=max_order, backend=backend, device=device, recipe=recipe, propagation=propagation,
+            trial_workspace_bytes=trial_workspace_bytes, ray_block=ray_block, aperture=aperture,
+        ) for energy in energies]
+        combined = xr.concat(products, dim="scan", coords="minimal", data_vars="all", compat="override")
+        provenance = json.loads(combined.attrs["provenance_json"])
+        counts = {}
+        for product in products:
+            for route, count in json.loads(product.attrs["provenance_json"])["executed_group_tiles"].items():
+                counts[route] = counts.get(route, 0)+count
+        provenance["executed_group_tiles"] = counts
+        return combined.assign_coords(scan=np.arange(len(energies))).assign_attrs(provenance_json=json.dumps(provenance))
+    window = None if aperture is None else aperture.prepare(panel, beam, energies[0], roi=roi)
     batched = recipe == "compact_batch"
     solve_recipe = "compact" if batched else recipe
     shape = (len(energies), *panel.shape)
@@ -233,9 +263,15 @@ def layered_pixel_integral(
         with medium.context():
             return medium.to_host(value)
 
+    def rule(pixel, triangles, order):
+        crossing = None if window is None else window._boundary.get(pixel)
+        return _quadrature(triangles, int(order), distance) if crossing is None else crossing.quadrature(int(order))
+
     footprints = {}
     for v, u in np.argwhere(geometry.roi.values):
         triangles, fraction[v, u], angle[v, u] = _footprint(geometry.position_xyz_mm.values[v, u], axes, panel.pitch_mm)
+        if window is not None:
+            angle[v, u] = window.accepted_solid_angle_sr[v, u]
         if angle[v, u] == 0 or panel.mask[v, u]:
             continue
         if batched:
@@ -244,7 +280,7 @@ def layered_pixel_integral(
         previous = None
         stable = np.zeros(len(energies), int)
         for order in tested_orders:
-            rays, omega = _quadrature(triangles, int(order), distance)
+            rays, omega = rule((v, u), triangles, order)
             signals = np.zeros((len(energies), 2, states))
             for scan in np.flatnonzero(~resolved[:, v, u]):
                 orders[scan, v, u] = order
@@ -275,7 +311,7 @@ def layered_pixel_integral(
                 live = []
                 for start in range(0, len(pending), size):
                     pixels = pending[start:start+size]
-                    nodes = [_quadrature(footprints[pixel], int(order), distance) for pixel in pixels]
+                    nodes = [rule(pixel, footprints[pixel], order) for pixel in pixels]
                     rays = np.concatenate([pair[0] for pair in nodes])
                     signal = np.concatenate([evaluate(scan, rays[i:i+ray_block]) for i in range(0, len(rays), ray_block)])
                     offset = 0
@@ -320,8 +356,17 @@ def layered_pixel_integral(
         I_pixel_solid_angle=(dims + ("incident",), total, {"units": "electron^2 sr"}),
         I_raw=(dims + ("incident",), mean, {"units": "electron^2", "statistic": "solid-angle weighted mean"}),
     )
+    if window is not None:
+        result = result.assign(
+            aperture_accepted_fraction=(("v", "u"), window.accepted_fraction, {"units": "1"}),
+            aperture_lost_solid_angle_sr=(("v", "u"), window.lost_solid_angle_sr, {"units": "sr"}),
+            aperture_center_selected=(("v", "u"), window.center_selected),
+            aperture_geometry_residual=(("v", "u"), window.relative_area_residual, {"units": "1"}),
+        )
     result.attrs["provenance_json"] = json.dumps(dict(solver=propagation, schema_version=1, observable="pixel_integral",
                                                      recipe=recipe, backend=backend, executed_group_tiles=routes,
                                                      rtol=relative,
-                                                     atol_electron2_sr=absolute, max_order=max_order))
+                                                     atol_electron2_sr=absolute, max_order=max_order,
+                                                     aperture=None if aperture is None else aperture.identity(),
+                                                     ray_block=ray_block, trial_workspace_bytes=trial_workspace_bytes))
     return result

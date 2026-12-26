@@ -46,3 +46,35 @@ A budget-qualified pixel recipe matches one verified physical request and GPU. T
 Cold peak measurements include allocator activity from the first public call. If CUPTI shows only retained device growth, with no asynchronous allocation, releases, dropped records or decrease between physical samples, the synchronized completion counter gives the total peak including driver page residency. A trace with releases must have independently reconciled lifetime and physical counters.
 
 Finite optical response sequences fix the propagation stack, laboratory polarization, motif and angular population. ``PreparedAzimuth.run_response_sequence`` takes a base site contrast, a set of tensor edits and one real coefficient row per response. Its power axes are edit, ray, analyzer and incident state. The direct route solves individual edits. The exact angular Gram route forms coherent amplitudes per grain before averaging their powers. A continuous angular density uses independently resolved quadrature.
+
+Hardening campaign
+------------------
+
+The hardening manifests identify each contender by installed backend,
+workflow family, physical scope, contract and nominee. Supply the hardening
+packet root with ``--hardening`` for O1, O2 and O3. The same wheel can be
+installed under separate isolated CPU and CUDA interpreters. Keep each
+physical CUDA device visible independently. Use ``--contender`` with a
+JSON object containing ``family``, ``nominee`` and optional ``order`` and
+``tuning_screen`` for distinct predeclared workload points. The scorer
+writes raw proof and two decisions before the optional activation stage
+runs. The activation stage checks the exact proof again and executes the
+public lookup from a new interpreter.
+
+A CUDA screen accepts explicit workflow and UUID flags. The v2 policy
+records the initial NVML snapshot and defaults to 80% of initially free
+VRAM. Cold total charge includes the context and nonpool use. Runtime
+admission also checks enough free bytes for the measured incremental
+demand. Live, reserved and total peaks are independently bounded. Host
+RSS limits follow the same absolute and relative gates as NumPy.
+
+Run and inspect the private campaign with::
+
+    /absolute/environment/bin/python -m NRSS_XRD.qualification_runner resume /absolute/job/manifest.json
+    /absolute/environment/bin/python -m NRSS_XRD.qualification_runner status /absolute/job/manifest.json
+    /absolute/environment/bin/python -m NRSS_XRD.qualification_runner audit /absolute/job/manifest.json
+    /absolute/environment/bin/python -m NRSS_XRD.qualification_runner undo /absolute/job/manifest.json
+
+Use ``recipe="auto"`` and the explicit generated ``recipe_registry`` path
+on compatible public calls. Direct calls and auto without a registry
+have safe installed reference routes.

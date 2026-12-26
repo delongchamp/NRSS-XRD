@@ -208,6 +208,48 @@ def test_isolated_panel_explicit_refinement_and_cap():
         solve(Experiment.fixed_panel(panel, lines=exhausted, f0_mode="as_tabulated")).run()
 
 
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_narrow_ewald_cap_recovered_across_pixel_boundaries_and_sectors(backend):
+    from scipy.integrate import quad
+
+    energy = 2477.6
+    k = 2*np.pi/wavelength_A(energy)
+    point = np.array([145., .023, 20.])
+    ray = point / np.linalg.norm(point)
+    beam = Beam((1., 0., 0.), fields=[[0., -ray[2], ray[1]]])
+    q = k*(ray-beam.k_in)
+    reciprocal = np.column_stack((q, [-.6, .25, .31], [-.22, -.35, .44]))
+    crystal = Crystal([[0., 0., 0.]], site_ids=["s"], cell=2*np.pi*np.linalg.inv(reciprocal).T)
+    material = Material(1, "constant", OpticalConstants.constant(1.))
+    width, support = 3e-5, 7.2e-5
+    lines = IsolatedLines(PeakProfile([width]*3), support, hkl=[[1, 0, 0]])
+    sigma = width/np.sqrt(8*np.log(2))
+    step = (sigma/k)**2
+    value = quad(lambda x: np.exp(-x)*(1-step*x+.5*(step*x)**2), 0., .5*(support/sigma)**2)[0]
+    expected = abs(np.linalg.det(reciprocal))*value/(np.sqrt(2*np.pi)*sigma*k*k)
+
+    def solve(experiment):
+        return Diffraction(crystal, {1: material}, {"s": 1}, {"Energies": [energy]},
+                           experiment=experiment, beam=beam, backend=backend).run()
+
+    for pitch in (.172, .075):
+        panel = DetectorPanel((2, 2), point+[0., .001, -.003], (pitch, pitch),
+                              reference_pixel=(.5, .5), u_hat=(0, 1, 0), v_hat=(0, 0, 1))
+        experiment = Experiment.fixed_panel(panel, lines=lines, f0_mode="as_tabulated")
+        result = solve(experiment)
+        assert np.count_nonzero(result.I_pixel_solid_angle.values > 0) >= 3
+        np.testing.assert_allclose(result.I_pixel_solid_angle.sum(), expected, rtol=2e-7)
+    theta = np.arctan2(ray[2], ray[1])
+    radius = np.linalg.norm(q)
+    sector = Experiment.powder([radius-.002, radius, radius+.002], [theta-.01, theta, theta+.01],
+                               azimuth_zero=[0., 1., 0.], lines=lines, f0_mode="as_tabulated")
+    result = solve(sector)
+    np.testing.assert_allclose(result.I_integral.sum(), expected, rtol=2e-7)
+    exhausted = replace(lines, panel_quadrature_order=1, panel_max_order=2, panel_rtol=1e-12)
+    with pytest.raises(ArithmeticError, match=r"scan 0.*signed order \[1, 0, 0\].*exhausted order 2"):
+        solve(Experiment.fixed_panel(panel, lines=exhausted, f0_mode="as_tabulated"))
+
+
 def test_signed_pole_conditional_gauge():
     poles = [[0, 0, 1], [0, 0, -1]]
     angles = np.arange(37)*360/37+.27

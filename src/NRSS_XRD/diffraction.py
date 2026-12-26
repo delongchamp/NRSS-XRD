@@ -24,6 +24,7 @@ from .isolated_lines import prepare_lines
 from .powder import PowderPreparation, prepare_powder, run_powder
 from .reflections import ReflectionTable
 from .qualification import recipe_scope, selected_contraction, stable_digest
+from .cuda_memory import cuda_allocation_failure
 from .qualified_recipes import read_workflow_recipe
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
@@ -130,7 +131,7 @@ def _angles(schedule):
 def _options(options):
     if not isinstance(options, Mapping):
         raise TypeError("backend_options must be a mapping")
-    unexpected = options.keys() - {"precision", "workspace_bytes", "device", "phase_cache", "contraction", "recipe_registry"}
+    unexpected = options.keys() - {"precision", "workspace_bytes", "device", "phase_cache", "contraction", "recipe_registry", "population_block"}
     if unexpected:
         raise ValueError(f"unknown backend_options field {next(iter(unexpected))!r}")
     precision = options.get("precision", "double")
@@ -148,11 +149,15 @@ def _options(options):
     contraction = options.get("contraction", "auto")
     if contraction not in ("auto", "einsum", "matmul"):
         raise ValueError("backend_options.contraction must be 'auto', 'einsum' or 'matmul'")
+    population_block = options.get("population_block", 1)
+    if type(population_block) is not int or population_block < 1:
+        raise ValueError("backend_options.population_block must be a positive integer")
     registry = options.get("recipe_registry")
     if registry is not None:
         registry = str(Path(registry).resolve())
     return MappingProxyType({"precision": precision, "workspace_bytes": workspace, "device": device,
-                             "phase_cache": cache, "contraction": contraction, "recipe_registry": registry})
+                             "phase_cache": cache, "contraction": contraction, "recipe_registry": registry,
+                             "population_block": population_block})
 
 
 def _checksum(*arrays):
@@ -243,12 +248,30 @@ class PreparedDiffraction:
                     variables[f"F_{frame}"] = (
                         dims + ("cartesian_out", "cartesian_in"), fixed[frame], {"units": "electron"},
                     )
-                projected, tracked_coordinates = project_tracked(
-                    backend, variables["F_crystal"][1], self.tracking_geometry,
-                    self.experiment, self.angles_deg,
-                    specimen=fixed.get("specimen"), laboratory=fixed.get("lab"),
-                    roll_method=self.options["roll_method"],
-                )
+                requested = self.options["roll_method"]
+                method = requested
+                if method == "auto":
+                    method = read_workflow_recipe(
+                        self.options["recipe_registry"], self.options["roll_scope"], allowed={"harmonic"},
+                        default="explicit", medium=backend, tuning={}, cuda_family="R",
+                    )
+                projection_inputs = (backend, variables["F_crystal"][1], self.tracking_geometry,
+                                     self.experiment, self.angles_deg)
+                projection_options = dict(specimen=fixed.get("specimen"), laboratory=fixed.get("lab"))
+                retry = False
+                try:
+                    projected, tracked_coordinates = project_tracked(
+                        *projection_inputs, **projection_options, roll_method=method,
+                    )
+                except Exception as error:
+                    if (requested != "auto" or method != "harmonic"
+                            or not cuda_allocation_failure(backend, error)):
+                        raise
+                    retry = True
+                if retry:
+                    projected, tracked_coordinates = project_tracked(
+                        *projection_inputs, **projection_options, roll_method="explicit",
+                    )
                 variables.update(projected)
                 finish_tracking(xp, variables, tracked_coordinates, self.energies, self.experiment)
             backend.synchronize()
@@ -640,9 +663,10 @@ class Diffraction:
                 "contraction": contraction,
             }
             roll_scope = recipe_scope(self.backend, workspace, "tracked_roll", stable_digest(fixed_geometry), response_digest)
-        if roll_method == "auto":
-            roll_method = read_workflow_recipe(registry, roll_scope, allowed={"harmonic"}, default="explicit")
-        execution_options = MappingProxyType(dict(workspace) | {"contraction": contraction, "roll_method": roll_method})
+        execution_options = MappingProxyType(dict(workspace) | {
+            "contraction": contraction, "roll_method": roll_method, "roll_scope": roll_scope,
+            "population_block": self.backend_options["population_block"],
+        })
         key = (
             "direct-phase-v1", self.backend, self._backend.device, self.backend_options["precision"],
             self.backend_options["workspace_bytes"], self.backend_options["phase_cache"], geometry_digest,

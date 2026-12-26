@@ -20,6 +20,10 @@ class IsolatedLines:
     The 3D reciprocal profile converts that strength to differential power
     on the elastic Ewald surface. The radius truncates the profile without
     renormalization and conservatively determines the required signed orders.
+
+    By default the panel integral resolves the clipped support for each
+    signed order to a relative tolerance of 1e-7. Supply an explicit
+    panel_quadrature_order with panel_rtol=None for unchecked fixed quadrature.
     """
 
     profile: PeakProfile
@@ -27,7 +31,7 @@ class IsolatedLines:
     cells_per_domain: int = 1
     total_cells: int | None = None
     hkl: np.ndarray | None = None
-    panel_quadrature_order: int = 6
+    panel_quadrature_order: int | None = None
     panel_rtol: float | None = None
     panel_max_order: int = 33
 
@@ -38,6 +42,10 @@ class IsolatedLines:
         if radius.ndim or radius <= 0:
             raise ValueError("support_Ainv must be positive")
         object.__setattr__(self, "support_Ainv", float(radius))
+        if self.panel_quadrature_order is None:
+            object.__setattr__(self, "panel_quadrature_order", 6)
+            if self.panel_rtol is None:
+                object.__setattr__(self, "panel_rtol", 1e-7)
         for name in ("cells_per_domain", "total_cells", "panel_quadrature_order", "panel_max_order"):
             number = getattr(self, name)
             if number is None and name == "total_cells":

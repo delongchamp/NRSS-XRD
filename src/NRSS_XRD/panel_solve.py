@@ -11,6 +11,7 @@ from .aperture import PanelAperture
 from .conventions import frozen, wavelength_A
 from .domains import shape_amplitude
 from .isolated_lines import line_coordinates, line_metadata, signed_line_power
+from .line_aperture import integrate_signed_apertures, panel_line_piece
 from .polarization import outgoing_analyzers
 from .results import DiffractionResult
 from .solvers import direct_amplitudes
@@ -66,21 +67,24 @@ def _panel_scatter(plan, q, scan, crystal_to_lab, sample_to_lab):
     xp = plan.backend.xp
     q_crystal = q @ crystal_to_lab
     direct = plan._direct_inputs
-    parameters = (plan.backend, direct.positions, direct.occupancy, direct.displacement, q_crystal)
+    row_shape = q_crystal.shape[:-1]
+    parameters = (plan.backend, direct.positions, direct.occupancy, direct.displacement, q_crystal.reshape(-1, 3))
     config = (plan.options["precision"], plan.options["workspace_bytes"])
     factors = direct.factors[scan:scan + 1]
     contraction = plan.options["contraction"]
     amplitude = direct_amplitudes(*parameters, factors, *config, direct.f0_model,
                                   scalar_groups=direct.scalar_groups, contraction=contraction)[0]
     if amplitude.ndim == 1:
-        result = amplitude[:, None, None] * xp.eye(3, dtype=amplitude.dtype)
+        result = amplitude.reshape(row_shape)[..., None, None] * xp.eye(3, dtype=amplitude.dtype)
     else:
-        result = crystal_to_lab @ amplitude @ crystal_to_lab.T
+        rotation = crystal_to_lab if crystal_to_lab.ndim == 2 else crystal_to_lab[:, None]
+        result = rotation @ amplitude.reshape((*row_shape, 3, 3)) @ rotation.swapaxes(-1, -2)
     for name, responses in direct.frame_factors.items():
         fixed = direct_amplitudes(*parameters, responses[scan:scan + 1], *config, contraction=contraction)[0]
+        fixed = fixed.reshape((*row_shape, 3, 3))
         result += fixed if name == "lab" else sample_to_lab @ fixed @ sample_to_lab.T
     if plan.experiment.domain is not None:
-        result *= shape_amplitude(xp, q_crystal, plan.experiment.domain)[:, None, None]
+        result *= shape_amplitude(xp, q_crystal.reshape(-1, 3), plan.experiment.domain).reshape(row_shape)[..., None, None]
     return result
 
 
@@ -89,10 +93,22 @@ def grain_power(plan, q, scan, outgoing, fields, density, sample, rotations, ava
     xp = plan.backend.xp
     n_incident = len(density) if fields is None else len(fields)
     result = xp.zeros((len(q), 2, n_incident), dtype=q.dtype)
-    for pose in available:
-        lab = _panel_scatter(plan, q, scan, rotations[pose], sample)
-        _, grain = project_fields(xp, lab, outgoing, fields, density)
-        result += plan.texture.weights[pose] * grain
+    block = plan.options.get("population_block", 1)
+    if block == 1 or len(available) == 1:
+        for pose in available:
+            lab = _panel_scatter(plan, q, scan, rotations[pose], sample)
+            _, grain = project_fields(xp, lab, outgoing, fields, density)
+            result += plan.texture.weights[pose] * grain
+        return result
+    workspace = plan.options["workspace_bytes"]
+    capacity = max(1, workspace//(block*16*(28+2*n_incident)))
+    for start in range(0, len(q), capacity):
+        part = slice(start, start+capacity)
+        for position in range(0, len(available), block):
+            ids = available[position:position+block]
+            lab = _panel_scatter(plan, q[part], scan, rotations[xp.asarray(ids)], sample)
+            _, grains = project_fields(xp, lab, outgoing[part], fields, density)
+            result[part] += xp.einsum("p,prab->rab", xp.asarray(plan.texture.weights[ids]), grains)
     return result
 
 
@@ -125,7 +141,7 @@ def run_panel(plan):
         rotation = sample @ xp.asarray(plan.texture.rotations, dtype=real)
         available = np.flatnonzero(plan.texture.valid & (plan.texture.weights > 0))
         if lines is not None:
-            line_integrals, by_order = _integrate_panel_lines(
+            line_integrals, by_order, refinement = _integrate_panel_lines(
                 plan, support, live_mask, solid_angle, fields_native, density, sample, rotation, available,
             )
             means = line_integrals / xp.where(solid_angle > 0, solid_angle, 1.)[..., None, None]
@@ -195,36 +211,41 @@ def run_panel(plan):
         coords.update(line_coordinates(plan))
         metadata["isolated_lines"] = line_metadata(plan)
         metadata["panel_quadrature_order"] = lines.panel_quadrature_order
-        if lines.panel_rtol is not None:
-            metadata["panel_refinement"] = dict(relative_tolerance=lines.panel_rtol, max_order=lines.panel_max_order)
+        metadata["panel_refinement"] = refinement
     metadata["timings_s"]["solve"] = perf_counter() - started
     return DiffractionResult(variables, coords, json.dumps(metadata, sort_keys=True), backend)
 
 
 def _integrate_panel_lines(plan, support, live, solid_angle, fields, density, sample, rotations, available):
-    """Integrate outgoing solid angle in planar coordinates inside each pixel."""
+    """Integrate each signed line over its support clipped to the panel."""
     lines = plan.experiment.lines
     xp = plan.backend.xp
-    arguments = (plan, support, live, solid_angle, fields, density, sample, rotations, available)
-    order = lines.panel_quadrature_order
-    result = _panel_line_order(order, *arguments)
-    if lines.panel_rtol is None or not np.any(support):
-        return result
-    axes = tuple(range(support.ndim))
-    while order < lines.panel_max_order:
-        order = min(lines.panel_max_order, order + max(1, order//2))
-        finer = _panel_line_order(order, *arguments)
-        left, per_order = result
-        right, finer_per_order = finer
-        peak = xp.max(xp.where(xp.isfinite(right), abs(right), 0.), axis=axes)
-        enough = xp.where(xp.isfinite(right), abs(left-right) <= lines.panel_rtol*peak, True)
-        line_ok = xp.all(abs(per_order-finer_per_order) <= lines.panel_rtol*abs(finer_per_order))
-        if bool(xp.all(enough) & line_ok):
-            return finer
-        result = finer
-    first = np.argwhere(~plan.backend.to_host(enough))
-    location = first[0].tolist() if len(first) else "signed line integral"
-    raise ArithmeticError(f"isolated-line panel integration exhausted order {order} at {location}")
+    if lines.panel_rtol is None:
+        values, by_order = _panel_line_order(
+            lines.panel_quadrature_order, plan, support, live, solid_angle, fields, density, sample, rotations, available,
+        )
+        return values, by_order, dict(method="planar_gauss", status="unchecked", order=lines.panel_quadrature_order)
+    aperture = plan.panel_geometry.aperture
+    n_fields = len(density) if fields is None else len(fields)
+    channels = (2, n_fields)
+    values = xp.zeros((*support.shape, *channels), dtype=solid_angle.dtype)
+    by_order = xp.zeros((len(plan.energies), len(plan.reflections.hkl), *channels), dtype=solid_angle.dtype)
+    planes = {
+        (v, u): panel_line_piece(aperture.corner_points(aperture.u_intervals_mm[u], aperture.v_intervals_mm[v]), (v, u))
+        for v, u in zip(*np.nonzero(support.any(axis=0)), strict=True)
+    }
+    pieces = [
+        [piece for pixel, piece in planes.items() if scan_support[pixel]]
+        for scan_support in support
+    ]
+    info = dict(relative_tolerance=lines.panel_rtol, max_order=lines.panel_max_order)
+    for scan, pixel, row, value in integrate_signed_apertures(
+            plan, pieces, fields, density, sample, rotations, available, info):
+        values[(scan, *pixel)] += value
+        if live[(scan, *pixel)]:
+            by_order[scan, row] += value
+    values = xp.where(xp.asarray(support)[..., None, None], values, xp.nan)
+    return values, by_order, info
 
 
 def _panel_line_order(order, plan, support, live, solid_angle, fields, density, sample, rotations, available):

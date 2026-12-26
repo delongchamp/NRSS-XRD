@@ -7,6 +7,7 @@ import numpy as np
 
 from .backends import resolve_backend
 from .conventions import frozen
+from .cuda_memory import cuda_allocation_failure
 from .detector import DetectorPanel
 from .ensemble import probabilities
 from .illumination import IlluminationSchedule
@@ -18,6 +19,7 @@ from .polarization import analyzer_reference, analyzer_weights
 from .propagation import grazing_born_power, straight_attenuation
 from .qualification import recipe_scope, stable_digest
 from .qualified_recipes import read_workflow_recipe
+from .radial_aperture import RadialAperture
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -43,8 +45,11 @@ class PreparedLayeredScan:
     _solve_panel: DetectorPanel
     _solve_roi: np.ndarray | None
     _compute_count: np.ndarray
+    _planned_support: np.ndarray
     detector_response: DetectorResponse | None
     _dose: object | None
+    aperture: RadialAperture | None
+    _aperture_nodes: tuple
 
     @property
     def preflight(self):
@@ -70,7 +75,8 @@ class PreparedLayeredScan:
         report["expected_computed_pixels"] = (("scan", "node"), self._compute_count)
         return report
 
-    def pixel_recipe_scope(self, *, backend="numpy", device=None, ray_block=256, rtol=1e-6, max_order=33):
+    def pixel_recipe_scope(self, *, backend="numpy", device=None, ray_block=256, rtol=1e-6, max_order=33,
+                           trial_workspace_bytes=256*2**20):
         """Fingerprint a prepared DWBA pixel scan and its labeled detector outputs."""
         if not self.pixel_integral or self.propagation != "dwba":
             return None
@@ -86,6 +92,7 @@ class PreparedLayeredScan:
             "analyzer_basis": _pixel_digest(self.analyzer_basis), "analyzer_weights": _pixel_digest(self.analyzer_weights),
             "panel": _pixel_panel(self.panel, self.roi), "solve_panel": _pixel_panel(self._solve_panel, self._solve_roi),
             "status": self._status, "rtol": float(rtol), "max_order": max_order, "ray_block": ray_block,
+            "aperture": None if self.aperture is None else self.aperture.identity(),
         })
 
         def labeled(value):
@@ -109,16 +116,19 @@ class PreparedLayeredScan:
             },
         })
         return recipe_scope(medium.name, dict(device=medium.device, precision="complex128", phase_cache=False,
-                                             workspace_bytes=256*2**20), "layered_scan_pixel_integrals",
+                                             workspace_bytes=trial_workspace_bytes), "layered_scan_pixel_integrals",
                             geometry, response)
 
-    def run(self, *, backend="numpy", device=None, recipe="direct", ray_block=256, rtol=1e-6, max_order=33,
-            recipe_registry=None):
+    def run(self, *, backend="numpy", device=None, recipe="direct", ray_block=None, rtol=1e-6, max_order=33,
+            recipe_registry=None, trial_workspace_bytes=None, energy_block=4, pose_block=4,
+            broadcast_optics=True, tile_order="energy_major"):
         """Evaluate native scattering per node and reduce labeled host powers in float64.
 
         Node-level geometry, analyzer powers and coverage are retained. Fail
         if a contributing physical footprint exceeds a requested quadrature
-        cap. A masked optical donor keeps its missing weight.
+        cap. A masked optical donor keeps its missing weight. Use the explicit
+        spectral_batch recipe to cross energy and independent population blocks
+        on a common set of detector rays.
         """
         schedule = self.illumination
         shape = schedule.weights.shape
@@ -134,29 +144,66 @@ class PreparedLayeredScan:
             raise ValueError("Born and straight paths require the direct recipe")
         if recipe_registry is not None and (recipe != "auto" or not self.pixel_integral):
             raise ValueError("recipe_registry requires a DWBA pixel scan and recipe='auto'")
+        ceilings = {key: value for key, value in (("ray_block", ray_block),
+                                                 ("trial_workspace_bytes", trial_workspace_bytes))
+                    if value is not None}
+        ray_block = 256 if ray_block is None else ray_block
+        trial_workspace_bytes = 256*2**20 if trial_workspace_bytes is None else trial_workspace_bytes
+        memory_fallback = False
         if recipe == "auto" and self.pixel_integral:
+            medium = resolve_backend(backend, device)
             scope = None if recipe_registry is None else self.pixel_recipe_scope(
                 backend=backend, device=device, ray_block=ray_block, rtol=rtol, max_order=max_order,
+                trial_workspace_bytes=trial_workspace_bytes,
             )
-            recipe = read_workflow_recipe(recipe_registry, scope, allowed={"compact_batch"}, default="compact")
+            tuning = {}
+            recipe = read_workflow_recipe(recipe_registry, scope, allowed={"compact_batch"}, default="compact",
+                                          medium=medium, tuning=tuning, cuda_family="W", cuda_ceilings=ceilings)
+            if recipe == "compact_batch" and medium.name == "cupy":
+                effective = dict(ray_block=ray_block, trial_workspace_bytes=trial_workspace_bytes) | tuning
+                try:
+                    return self.run(backend=backend, device=device, recipe=recipe, rtol=rtol, max_order=max_order,
+                                    **effective)
+                except Exception as error:
+                    if not cuda_allocation_failure(medium, error):
+                        raise
+                recipe = "compact"
+                memory_fallback = True
         if type(ray_block) is not int or ray_block < 1:
             raise ValueError("ray_block must be a positive integer")
         reporting_roi = np.ones(self.panel.shape, bool) if self.roi is None else self.roi
         readout = ~self.panel.mask & reporting_roi
         routes = {}
+        spectral_trace = None
+        if recipe == "spectral_batch":
+            from .spectral_batch import run_spectral_scan
+
+            power, integral, angle, q, valid, spectral_trace = run_spectral_scan(
+                self, resolve_backend(backend, device), ray_block=ray_block, energy_block=energy_block,
+                pose_block=pose_block, workspace_bytes=trial_workspace_bytes, relative=rtol, max_order=max_order,
+                broadcast_optics=broadcast_optics, tile_order=tile_order,
+            )
+            routes["spectral_batch"] = len(spectral_trace)
         for flat, ((scan, node), groups) in enumerate(zip(np.ndindex(shape), self.members, strict=True)):
+            if spectral_trace is not None:
+                break
             if self._geometry[flat] is not None:
                 q[scan, node] = self._geometry[flat].q_lab_xyz.values[0]
             if groups is None:
                 continue
             energy = schedule.nodes_eV[scan, node]
             beam = schedule.beam_at(scan, node)
-            kwargs = dict(weights=self.weights, roi=self._solve_roi, analyzer_weights=self.analyzer_weights,
+            window = self._aperture_nodes[flat]
+            node_roi = self._solve_roi
+            if window is not None and not self.pixel_integral:
+                node_roi = window.computable_center & (window.accepted_solid_angle_sr > 0)
+            kwargs = dict(weights=self.weights, roi=node_roi, analyzer_weights=self.analyzer_weights,
                           analyzer_basis=self.analyzer_basis, backend=backend, device=device, recipe=recipe,
-                          ray_block=ray_block)
+                          ray_block=ray_block, trial_workspace_bytes=trial_workspace_bytes)
             if self.pixel_integral:
                 product = layered_pixel_integral(self.stack, [energy], beam, self._solve_panel, groups,
-                                                 propagation=self.propagation, rtol=rtol, max_order=max_order, **kwargs)
+                                                 propagation=self.propagation, rtol=rtol, max_order=max_order,
+                                                 aperture=self.aperture, **kwargs)
                 if np.any(product.pixel_active & ~product.pixel_resolved):
                     loc = np.argwhere((product.pixel_active & ~product.pixel_resolved).values)[0, 1:]
                     raise ValueError(f"unresolved pixel integral at scan {scan}, node {node}, v/u {loc.tolist()}")
@@ -165,13 +212,15 @@ class PreparedLayeredScan:
                 power[scan, node] = integral[scan, node]/np.where(omega > 0, omega, 1.)[..., None, None]
             elif self.propagation == "dwba":
                 product = layered_panel(self.stack, [energy], beam, self._solve_panel, groups, **kwargs)
-                omega = product.solid_angle_sr.values
+                omega = product.solid_angle_sr.values if window is None else window.accepted_solid_angle_sr
                 power[scan, node] = product.I_analyzed.values[0]
                 integral[scan, node] = power[scan, node]*omega[..., None, None]
             else:
                 product = self._geometry[flat]
-                omega = product.solid_angle_sr.values
+                omega = product.solid_angle_sr.values if window is None else window.accepted_solid_angle_sr
                 _, _, allowed = _layered_center_support(product)
+                if node_roi is not None:
+                    allowed = allowed & node_roi
                 output = power[scan, node].reshape(-1, 2, n_fields)
                 rays = product.k_out_unit.values.reshape(-1, 3)
                 ids = np.flatnonzero(allowed)
@@ -204,6 +253,15 @@ class PreparedLayeredScan:
         dataset["node_solid_angle_sr"] = (dims, angle, {"units": "sr"})
         dataset["node_valid"] = (dims, reported)
         dataset["node_computed"] = (dims, valid)
+        dataset["node_planned_support"] = (dims, self._planned_support)
+        if self.aperture is not None:
+            for name, unit in (
+                ("accepted_solid_angle_sr", "sr"), ("lost_solid_angle_sr", "sr"), ("accepted_fraction", "1"),
+                ("relative_area_residual", "1"), ("center_selected", "1"), ("computable_center", "1"),
+            ):
+                values = [np.zeros(self.panel.shape) if node is None else getattr(node, name)
+                          for node in self._aperture_nodes]
+                dataset[f"node_aperture_{name}"] = (dims, np.asarray(values).reshape(valid.shape), {"units": unit})
         dataset["detector_active"] = (("v", "u"), ~self.panel.mask)
         dataset["reporting_roi"] = (("v", "u"), reporting_roi)
         dataset["I_node_analyzed"] = (labels, np.where(live, power, np.nan), {"units": "electron^2"})
@@ -224,8 +282,10 @@ class PreparedLayeredScan:
             requested_recipe=recipe, missing_policy=self.missing_policy,
             analyzer_basis=self.analyzer_basis.tolist() if isinstance(self.analyzer_basis, np.ndarray) else self.analyzer_basis,
             analyzer_transmission=self.analyzer_weights.tolist(),
-            executed_group_tiles=routes, pixel_measure="footprint integral" if self.pixel_integral else "center times solid angle",
+            executed_group_tiles=routes, spectral_batch_trace=spectral_trace, pixel_measure="footprint integral" if self.pixel_integral else "center times solid angle",
             population="node-weighted probabilities, absolute valid mass",
+            ray_block=ray_block, trial_workspace_bytes=trial_workspace_bytes, cuda_memory_fallback=memory_fallback,
+            aperture=None if self.aperture is None else self.aperture.identity(),
         ), sort_keys=True)
         if self._dose is not None:
             for name in self._dose.data_vars:
@@ -244,7 +304,7 @@ class PreparedLayeredScan:
 
 def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, roi=None,
                          analyzer_basis=None, analyzer_transmission=(1., 1.), pixel_integral=False,
-                         missing="raise", propagation="dwba", detector_response=None, dose_options=None):
+                         missing="raise", propagation="dwba", detector_response=None, dose_options=None, aperture=None):
     """Preflight and freeze a fixed-panel scan across ordered energy and angle nodes.
 
     Members may be a fixed independent population of ScatteringRegion objects
@@ -256,12 +316,21 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
     footprint, which may contribute even if its center is below the horizon.
     Select vacuum Born or straight-path coherent attenuation with propagation.
     An optional detector response expands the solve to the needed PSF halo.
+    A RadialAperture configures physical selection before detector response.
+    Its resolved method requests footprint integration, while its other
+    methods weight model center densities.
     Supply keyword arguments for IlluminationSchedule.dose as dose_options.
     """
     if not isinstance(stack, LayerStack) or not isinstance(illumination, IlluminationSchedule) or not isinstance(panel, DetectorPanel):
         raise TypeError("use a LayerStack, IlluminationSchedule and DetectorPanel")
     if missing not in ("raise", "mask") or not isinstance(pixel_integral, (bool, np.bool_)):
         raise ValueError("missing must be raise or mask and pixel_integral must be boolean")
+    if aperture is not None:
+        if not isinstance(aperture, RadialAperture):
+            raise TypeError("aperture must be a RadialAperture")
+        if pixel_integral and aperture.method != "resolved":
+            raise ValueError("center aperture methods require center density")
+        pixel_integral = aperture.method == "resolved"
     if pixel_integral and panel.beamstop_deg != 0:
         raise ValueError("pixel integration requires a zero angular beamstop")
     if roi is not None:
@@ -291,13 +360,16 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
         weights = frozen(weights)
     fixed = None if callable(members) else tuple(members)
     geometry, status, populations, attenuation = [], [], [], []
+    aperture_nodes = []
     center_counts = np.zeros(illumination.weights.shape, dtype=int)
     footprint_counts = np.zeros_like(center_counts)
     compute_counts = np.zeros_like(center_counts)
+    planned_support = np.zeros((*illumination.weights.shape, *panel.shape), dtype=bool)
     reporting = ~panel.mask if roi is None else ~panel.mask & roi
     names = tuple(layer.name for layer in stack.layers)
     for scan, node in np.ndindex(illumination.weights.shape):
         attenuation.append(None)
+        aperture_nodes.append(None)
         if illumination.weights[scan, node] == 0:
             geometry.append(None)
             status.append("zero weight")
@@ -318,6 +390,12 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
             footprint_counts[scan, node] = np.count_nonzero(footprint & reporting)
         else:
             support = centers
+        if aperture is not None:
+            window = aperture.prepare(solve_panel, beam, energy, roi=solve_roi)
+            aperture_nodes[-1] = window
+            selected = window.accepted_solid_angle_sr > 0
+            support = support & selected
+        planned_support[scan, node] = support[0]
         compute_counts[scan, node] = np.count_nonzero(support)
         if not compute_counts[scan, node]:
             status.append("geometric support absent")
@@ -362,4 +440,5 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
     return PreparedLayeredScan(stack, illumination, panel, tuple(populations), weights, roi, basis, transmission,
                                pixel_integral, missing, tuple(geometry), tuple(status),
                                frozen(center_counts), frozen(footprint_counts), propagation, tuple(attenuation),
-                               solve_panel, solve_roi, frozen(compute_counts), detector_response, dose)
+                               solve_panel, solve_roi, frozen(compute_counts), frozen(planned_support),
+                               detector_response, dose, aperture, tuple(aperture_nodes))

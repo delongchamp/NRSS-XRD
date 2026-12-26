@@ -298,19 +298,23 @@ class Experiment:
         )
 
     @classmethod
-    def powder(cls, radial_edges_Ainv, azimuth_edges_rad, *, azimuth_zero, radial_order=6, azimuth_order=8,
+    def powder(cls, radial_edges_Ainv, azimuth_edges_rad, *, azimuth_zero, radial_order=None, azimuth_order=None,
                specimen_rotation=None, analyzer_weights=None, analyzer_basis=None, domain=None,
                f0_mode="finite_q", apply_displacements=True, lines=None, aperture=None):
         """Integrate finite-object Born power in beam-centered polar detector bins.
 
         Supply an explicit Texture to Diffraction for the grain population.
         The two quadrature orders apply within each bin in q²/(2k²) and
-        azimuth respectively. Refine each independently for narrow peaks.
+        azimuth respectively. With isolated lines, giving both orders selects
+        unchecked fixed quadrature. By default the line support is resolved.
         The integral uses outgoing solid angle, and finite domains are per
         coherent domain. Azimuth is right-handed about the beam from the
         transverse projection of azimuth_zero.
         """
-        grid = PowderGrid.bins(radial_edges_Ainv, azimuth_edges_rad, azimuth_zero, radial_order, azimuth_order)
+        fixed = radial_order is not None and azimuth_order is not None
+        grid = PowderGrid.bins(radial_edges_Ainv, azimuth_edges_rad, azimuth_zero,
+                              6 if radial_order is None else radial_order, 8 if azimuth_order is None else azimuth_order,
+                              fixed_quadrature=fixed)
         return cls("powder", powder_grid=grid, specimen_rotation=specimen_rotation,
                    analyzer_weights=analyzer_weights, analyzer_basis=analyzer_basis,
                    domain=domain, f0_mode=f0_mode, apply_displacements=apply_displacements, lines=lines,

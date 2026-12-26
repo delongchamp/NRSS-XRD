@@ -241,3 +241,65 @@ Elastic contrast and exact pixel batching
 ``ScatteringRegion`` and ``ScatteringRegion.from_crystal`` accept optional ``elastic_terms`` and ``elastic_reference_Ainv``. Each element maps to one real weight per site in the motif. The scalar addition is the site weight times the difference between the elastic form factor at the outgoing transfer magnitude and at the reference transfer. The supplied contrast already includes its reference response and subtracts the optical background. Compensating site weights can carry either sign. The solver combines the resulting amplitudes within each coherent group before forming power.
 
 For a pixel request use ``recipe="compact_batch"`` to group the quadrature rays from separate unresolved footprints in one compact DWBA call. Each pixel keeps its own clipped solid angle, integration weights and convergence checks. ``PreparedLayeredScan.run`` applies this exact method before the node-dependent detector response. Pass ``recipe="auto"`` and a private ``recipe_registry`` to select a verified scope. The fallback for an automatic pixel request uses the existing compact integral path.
+
+Physical momentum apertures
+---------------------------
+
+Pass a :class:`NRSS_XRD.RadialAperture` to
+:func:`NRSS_XRD.prepare_layered_scan` to select an interval in the magnitude
+of angular momentum transfer in Å⁻¹ before detector response. The default
+``resolved`` method integrates outgoing intensity over the horizon-clipped
+pixel/window intersection in electron² sr. It resolves curved boundaries and
+retains the angular measure of pixels with a center below the horizon.
+``fractional`` explicitly weights the center density by the intersection
+solid angle. ``whole_pixel`` selects by accessible center and uses the
+pixel's above-horizon solid angle. These methods converge to different
+observables at finite pitch.
+
+A moving window follows each illumination node. Supply both
+``reference_energy_eV`` and ``reference_k_in`` to fix detector acceptance.
+The window uses the detector coordinate convention with vacuum wavelength
+and Cartesian unit rays. The scan separately reports the layer solver's
+momentum in its ambient medium. A geometry snapshot contains full,
+accepted and lost solid angles in sr, center availability, area residuals
+and fractional weights. The aperture owns up to eight immutable cached
+snapshots. Call ``release()`` when finished. A new detector, ROI, energy
+or incident direction selects a new snapshot according to the aperture
+frame.
+
+Physical selection happens before the point-spread function. For an
+already integrated readout, :func:`NRSS_XRD.reduce_scan_peak` accepts
+``pixel_fraction`` with the explicit
+``assume_uniform_within_pixel=True`` option. The reduction reports spectral
+and, when calibrated, exposure coverage per bin and aperture. Planned
+support follows the detector response from all required donors, including
+the blur halo. The exposure fraction uses intercepted calibrated weights;
+the spectral fraction uses illumination probability. Both retain missing
+mass. Use ``complete_exposure_only=True`` to exclude incomplete bins.
+Fit quality and exposure completeness are separate quantities.
+
+Ordered energy and population blocks
+------------------------------------
+
+The explicit ``recipe="spectral_batch"`` in
+:meth:`NRSS_XRD.PreparedLayeredScan.run` packs common detector rays across
+ordered illumination nodes and coherent groups. ``energy_block`` defaults
+to four nodes, ``pose_block`` to four groups, and ``ray_block`` to 256 rays.
+The block uses complex128 modal solutions and amplitudes, float64 power
+and the usual labeled host result. Site tensors, bulk permittivity, exact
+depths and momentum are evaluated at the physical energy and incidence
+of each slot. Nodes with repeated energies retain their order and weights.
+The implementation accepts isotropic and surface-normal uniaxial
+propagation layers. Jones paths add coherently within each region group
+before projecting a pure or incoherent incident state. Each independent
+grain contributes power with its stated probability.
+
+Center and pixel-integrated scans use the native route on compatible ray
+footprints. The solver records actual mode shapes, distinct energies, phase
+shapes and upload sizes in its provenance. ``broadcast_optics=False``
+repeats permittivity staging, and ``tile_order="ray_major"`` changes traversal
+through center samples. Changing a layout may split the batch, retaining
+its actual geometry. ``population_block`` in the Born panel's backend
+options is an explicit pose tile size and defaults to the reference
+single-pose route. Both paths retain the input lab analyzer, signed q
+and the established output units.

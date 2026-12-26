@@ -6,6 +6,7 @@ from statistics import median
 
 from .cuda_memory import validate_cuda_budget, validate_cuda_envelope
 from .qualification import stable_digest
+from .qualified_recipes import _valid_digest
 from .qualification_runner import FAMILIES, SESSION_SEEDS, validate_sessions
 
 
@@ -33,6 +34,21 @@ def score_scope(plan, record, rules):
         return {"decision": "retain", "reason": str(exc)}
 
 
+def measured_cuda_envelope(plan, record):
+    """Bound cold and incremental demand across all scored primary sessions."""
+    primary, = (name for name, role in plan["cases"].items() if role == "primary")
+    cases = [session["cases"][primary] for session in record["sessions"]]
+    budget = plan["cuda_memory_budget"]
+    envelope = dict(budget=budget, tuning=plan["cuda_tuning"],
+                    peak_bytes=max(case["peaks"]["cuda_total"][1] for case in cases),
+                    required_free_bytes=max(1, *(case["cuda_accounting"][1]["measured_peak_increment_bytes"]
+                                                for case in cases)))
+    if budget["format"] == "cuda-initial-free-v2":
+        envelope["family"] = plan["family"]
+    validate_cuda_envelope(envelope)
+    return envelope
+
+
 def _score(plan, record, rules):
     if (plan["family"] not in FAMILIES or plan["order_seeds"] != list(SESSION_SEEDS)
             or not plan["scope"] or record["scope"] != plan["scope"]):
@@ -53,7 +69,11 @@ def _score(plan, record, rules):
     if plan["baseline"] == plan["candidate"]:
         raise ValueError("identify two distinct competitors")
     roles = plan["cases"]
-    validate_sessions(record["sessions"], [dict(id=k, role=v) for k, v in roles.items()], backend)
+    ordered = plan.get("ordered_cases", list(roles))
+    if len(ordered) != len(roles) or set(ordered) != set(roles):
+        raise ValueError("the frozen role order changed")
+    namespace = f"{backend}/{plan['family']}/{plan['scope']}/{plan['point_id']}/" if "point_id" in plan else ""
+    validate_sessions(record["sessions"], [dict(id=k, role=roles[k]) for k in ordered], backend, namespace)
     session_ids = [session["id"] for session in record["sessions"]]
     if len(set(session_ids)) != len(session_ids) or not all(isinstance(x, str) and x.strip() for x in session_ids):
         raise ValueError("two distinct session process identities are required")
@@ -74,6 +94,11 @@ def _score(plan, record, rules):
         if (provisional["budget"] != budget or provisional["tuning"] != plan["cuda_tuning"]
                 or provisional["peak_bytes"] != limit or provisional["required_free_bytes"] != limit):
             raise ValueError("provisional tuning differs from the frozen CUDA memory contract")
+        if budget["format"] == "cuda-initial-free-v2" and provisional["family"] != plan["family"]:
+            raise ValueError("CUDA admission is bound to the exact workflow family")
+    if "physical_inputs_sha256" in plan and (not _valid_digest(plan["physical_inputs_sha256"])
+            or plan["physical_inputs_sha256"] != record["physical_inputs_sha256"]):
+        raise ValueError("physical input digest changed")
     summary = []
     for session in record["sessions"]:
         for name, case in session["cases"].items():
@@ -87,8 +112,10 @@ def _score(plan, record, rules):
                         or (relative and candidate > rules["peak_byte_ratio_max"]*base)):
                     raise ValueError(f"{name} exceeded {category} ceiling")
             if budget is not None:
-                for total, entry in zip(case["peaks"]["cuda_total"], case["cuda_accounting"], strict=True):
+                for arm, (total, entry) in enumerate(zip(case["peaks"]["cuda_total"], case["cuda_accounting"], strict=True)):
                     _cuda_accounting(total, entry, budget)
+                    if budget["format"] == "cuda-initial-free-v2":
+                        _validate_peak_trace(case, arm, entry, record["cuda_peak_traces"])
             errors = case["errors"]
             if errors.keys() != limits.keys():
                 raise ValueError(f"{name} lacks a mandatory error channel")
@@ -111,6 +138,10 @@ def _score(plan, record, rules):
             if role == "held_out" and ratio < rules["held_out_median_min"]:
                 raise ValueError(f"{name} held-out speed regressed")
             summary.append({"session": session["id"], "case": name, "median": ratio, "lower": lower})
+    if budget is not None and budget["format"] == "cuda-initial-free-v2":
+        envelope = measured_cuda_envelope(plan, record)
+        if record["cuda_memory_envelope"] != envelope:
+            raise ValueError("the certified envelope differs from measured primary peaks")
     return summary
 
 
@@ -143,3 +174,54 @@ def _cuda_accounting(total, entry, budget):
             or final["used"] < exclusive or abs(final["used"]-after) > 2**20
             or total != peak-exclusive or entry["measured_peak_increment_bytes"] != peak-before):
         raise ValueError("CUDA peak does not reconcile with the pre-existing residency and execution baseline")
+
+
+def _validate_peak_trace(case, arm, accounting, traces):
+    receipt = case["cuda_peak_source"][arm]
+    if (receipt["mode"] != "shared_dedicated_attempt"
+            or not all(_valid_digest(receipt[k]) for k in ("receipt", "peaks_sha256", "device_sha256"))):
+        raise ValueError("CUDA trace source lacks its dedicated receipt")
+    evidence = traces[receipt["receipt"]]
+    trace = evidence["trace"]
+    if evidence["evidence"] != receipt or str(evidence["process"]) not in accounting["final_compute_residency_mib"]:
+        raise ValueError("CUDA trace process identity changed")
+    if trace["invalid_or_dropped"] or trace["pool_hook_errors"]:
+        raise ValueError("CUDA trace dropped or rejected allocation events")
+    measurements = trace["measurements"]
+    snapshots = [measurements["baseline"]["device_used_bytes"],
+                 *[r["device_used_bytes"] for r in trace["device_usage_after_pool_allocations"]],
+                 measurements["completed"]["device_used_bytes"]]
+    events = trace["device_lifetimes_after_baseline"]
+    allocate = sum(r[0] == 1 for r in events)
+    release = sum(r[0] == 2 for r in events)
+    if (any(r[0] not in (1, 2) or r[3] <= 0 for r in events)
+            or (allocate, release, len(snapshots)) != tuple(accounting[key] for key in (
+                "lifetime_allocations", "lifetime_releases", "physical_samples"))):
+        raise ValueError("CUDA lifetime rows disagree with accountable events")
+    if (case["peaks"]["cuda_live"][arm] != trace["cupy_live_peak_bytes"]
+            or case["peaks"]["cuda_reserved"][arm] != trace["pool_reserved_driver_peak_bytes"]
+            or (snapshots[0], snapshots[-1]) != (accounting["cold_trace_baseline_bytes"],
+                                                 accounting["completed_device_used_bytes"])
+            or measurements.get("dispatch", measurements["baseline"])["device_used_bytes"] != accounting["execution_baseline_bytes"]):
+        raise ValueError("CUDA peak and snapshot data differ from the raw trace")
+    method = accounting["measurement_method"]
+    if method == "pool-allocation-snapshots":
+        observed = {(r["device"], r["address"], r["bytes"]) for r in trace["device_usage_after_pool_allocations"]}
+        if (trace["async_event_count"] or trace["async_pool_reserved_high_bytes"]
+                or not all(tuple(r[1:]) in observed for r in events)):
+            raise ValueError("CUDA pool allocation sampling does not cover every lifetime")
+        recomputed = max(snapshots)
+    elif method == "retained-device-growth":
+        if (trace["async_event_count"] or trace["async_pool_reserved_high_bytes"]
+                or trace["device_bytes_at_end"] != trace["known_device_peak_bytes"]
+                or any(a > b for a, b in zip(snapshots, snapshots[1:]))):
+            raise ValueError("CUDA retained memory did not monotonically grow")
+        recomputed = snapshots[-1]
+    else:
+        if (trace["async_event_count"] or trace["async_pool_reserved_high_bytes"]
+                or any(trace["snapshot_residual_bytes"].values())):
+            raise ValueError("CUDA lifetime trace does not reconcile at markers")
+        start = snapshots[0]-trace["markers"]["baseline"]["known_device_bytes"]
+        recomputed = start+trace["known_device_peak_bytes"]
+    if recomputed != accounting["device_peak_bytes"] or recomputed < max(snapshots):
+        raise ValueError("raw CUDA trace does not reproduce the accounted peak")

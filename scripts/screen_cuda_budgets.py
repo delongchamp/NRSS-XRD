@@ -1,4 +1,4 @@
-"""Screen exact pixel batches over the useful ray and device-workspace ranges."""
+"""Screen eligible CUDA workflows over independent device-workspace ranges."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 from cuda_allocation_trace import DeviceTrace
-from cuda_budget_device import device_memory, make_budget, trace_charge
+from cuda_budget_device import compute_residency, device_memory, make_budget, trace_charge
 from qualification_cases import comparison, screen
 from qualify_cv import host_peak_rss
 
@@ -22,11 +22,10 @@ def probe(args):
     import numpy as np
 
     initial = device_memory(args.uuid)
-    tuning = dict(ray_block=args.rays,trial_workspace_bytes=args.workspace)
-    sample = comparison("I","cupy",args.packet,args.guard,cuda_tuning=tuning)
+    processes = compute_residency(args.uuid)
+    tuning = dict(ray_block=args.rays,trial_workspace_bytes=args.workspace) if args.rays is not None else {}
+    sample = comparison(args.family, "cupy", args.packet, args.guard, cuda_tuning=tuning, hardening=args.hardening)
     args.output.mkdir()
-    observed, arrays = screen(sample,"cupy",3)
-    np.savez_compressed(args.output/"arrays.npz", **arrays)
     from cupy import get_default_memory_pool
     get_default_memory_pool().free_all_blocks()
     arm = sample.names[args.arm]
@@ -41,15 +40,21 @@ def probe(args):
     peak = dict(cuda_live=received["cupy_live_peak_bytes"],cuda_reserved=received["pool_reserved_driver_peak_bytes"],
                 host_rss=host_peak_rss())
     try:
+        after = compute_residency(args.uuid)
+        if any(after.get(pid) != value for pid, value in processes.items()) or len(after.keys()-processes.keys()) != 1:
+            raise ValueError("CUDA residency changed during the screen")
         peak.update(trace_charge(received,initial,final))
+        peak["compute_residency"] = [processes, after]
     except ValueError as error:
         peak["unverified"] = str(error)
+    observed, arrays = screen(sample,"cupy",3)
+    np.savez_compressed(args.output/"arrays.npz", **arrays)
     write(args.output/"screen.json",dict(tuning=tuning,arm=arm,peak=peak,screen=observed))
 
 
 def sweep(args):
     args.output.mkdir()
-    budget = make_budget(args.uuid,args.budget_bytes)
+    budget = make_budget(args.uuid,args.budget_bytes,version=2)
     write(args.output/"initial-device-budget.json",budget)
     mib = 2**20
     workspaces = [size*mib for size in (256,512,1024,2048,4096,8192,16384,32768) if size*mib < budget["budget_bytes"]]
@@ -57,34 +62,57 @@ def sweep(args):
     cases = [(256,256*mib,0,0)]
     cases += [(rays,workspaces[0],0,1) for rays in (256,512,1024,2048,4096,8192,16384,22869)]
     cases += [(22869,capacity,0,1) for capacity in workspaces[1:]]
+    if args.family not in ("I", "W"):
+        cases = [(None, None, guard, arm) for guard in range(3) for arm in range(2)]
     rows = []
 
     def run(rays,capacity,guard,arm):
         directory = args.output/f"sample-{len(rows):02d}"
-        subprocess.run([sys.executable,"-B",str(Path(__file__).resolve()),str(args.packet),str(directory),
-                        "--uuid",args.uuid,"--trace",str(args.trace),"--probe",
-                        "--rays",str(rays),"--workspace",str(capacity),"--guard",str(guard),"--arm",str(arm)],check=True)
+        command = [sys.executable, "-B", str(Path(__file__).resolve()), str(args.packet), str(directory),
+                   "--uuid", args.uuid, "--trace", str(args.trace), "--family", args.family, "--probe",
+                   "--guard", str(guard), "--arm", str(arm)]
+        if rays is not None:
+            command.extend(("--rays", str(rays), "--workspace", str(capacity)))
+        if args.hardening is not None:
+            command.extend(("--hardening", str(args.hardening)))
+        completed = subprocess.run(command, capture_output=True, text=True)
+        if not directory.exists():
+            directory.mkdir()
+        (directory/"stdout.log").write_text(completed.stdout)
+        (directory/"stderr.log").write_text(completed.stderr)
+        if completed.returncode:
+            rows.append(dict(guard=guard, arm_index=arm, tuning={} if rays is None else
+                             dict(ray_block=rays, trial_workspace_bytes=capacity), error=completed.returncode,
+                             source=str(directory)))
+            print(args.family, guard, arm, rows[-1]["tuning"], "failed", flush=True)
+            return
         screen = json.loads((directory/"screen.json").read_text())
-        row = dict(guard=guard,**screen,source=str(directory))
+        row = dict(guard=guard,arm_index=arm,**screen,source=str(directory))
         rows.append(row)
         print(guard,screen["arm"],screen["tuning"],screen["screen"]["median_wall_ms"],
               screen["peak"].get("cuda_total",screen["peak"].get("unverified")),flush=True)
 
     for point in cases:
         run(*point)
-    viable = [row for row in rows[1:] if row["peak"].get("cuda_total",budget["budget_bytes"]+1) <= budget["budget_bytes"]
-              and row["screen"]["eligibility_arms_executed"]]
+    def eligible(row):
+        if "peak" not in row:
+            return False
+        p = row["peak"]
+        return (0 < p["cuda_live"] <= p["cuda_reserved"] <= p.get("cuda_total", -1) <= budget["budget_bytes"]
+                and p["host_rss"] <= 2*2**30 and row["screen"]["eligibility_arms_executed"])
+
+    viable = [row for row in rows if row["arm_index"] == 1 and row["guard"] == 0 and eligible(row)]
     def cost(row):
         return row["screen"]["median_wall_ms"][1], row["peak"]["cuda_total"]
     frontier = sorted((row for row in viable if not any(
         all(a<=b for a,b in zip(cost(other),cost(row),strict=True)) and cost(other)!=cost(row) for other in viable
-    )),key=lambda row: (*cost(row),row["tuning"]["trial_workspace_bytes"]))
-    if not frontier:
-        raise ValueError("No batch in the measured sweep has qualified peak evidence")
-    selected = frontier[0]["tuning"]
-    for guard in (1,2):
-        run(selected["ray_block"],selected["trial_workspace_bytes"],guard,1)
-    write(args.output/"frontier.json",dict(budget=budget,rows=rows,frontier=frontier,selected=selected))
+    )),key=lambda row: (*cost(row),row["tuning"].get("trial_workspace_bytes", 0)))
+    selected = frontier[0]["tuning"] if frontier else None
+    if selected is not None and args.family in ("I", "W"):
+        for guard in (1, 2):
+            run(selected["ray_block"], selected["trial_workspace_bytes"], guard, 1)
+    write(args.output/"frontier.json",dict(family=args.family, budget=budget, rows=rows, frontier=frontier,
+                                         selected=selected, candidate_arm=None if not frontier else frontier[0]["arm"]))
 
 
 if __name__ == "__main__":
@@ -94,6 +122,8 @@ if __name__ == "__main__":
     p.add_argument("--uuid",required=True)
     p.add_argument("--trace",required=True,type=Path)
     p.add_argument("--budget-bytes",type=int)
+    p.add_argument("--family",default="I",choices=("H","R","W","I","O1","O2","O3"))
+    p.add_argument("--hardening",type=Path)
     p.add_argument("--probe",action="store_true")
     p.add_argument("--rays",type=int)
     p.add_argument("--workspace",type=int)

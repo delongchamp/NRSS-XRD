@@ -10,6 +10,7 @@ import numpy as np
 from .aperture import polar_aperture_nodes
 from .conventions import frozen, real_array, unit_vector, wavelength_A
 from .isolated_lines import line_coordinates, line_metadata, signed_line_power
+from .line_aperture import integrate_signed_apertures, panel_support_planes
 from .panel_solve import grain_power
 from .polarization import outgoing_analyzers, transverse_frame
 from .results import DiffractionResult
@@ -25,6 +26,7 @@ class PowderGrid:
     zero: np.ndarray | None = None
     radial_order: int | None = None
     azimuth_order: int | None = None
+    fixed_quadrature: bool = True
 
     @classmethod
     def directions(cls, k_out):
@@ -36,7 +38,7 @@ class PowderGrid:
         return cls(rays=frozen(rays / np.linalg.norm(rays, axis=-1, keepdims=True)))
 
     @classmethod
-    def bins(cls, radial, azimuth, zero, radial_order, azimuth_order):
+    def bins(cls, radial, azimuth, zero, radial_order, azimuth_order, *, fixed_quadrature=True):
         radial = real_array(radial, "radial_edges_Ainv")
         azimuth = real_array(azimuth, "azimuth_edges_rad")
         for edges in (radial, azimuth):
@@ -48,7 +50,7 @@ class PowderGrid:
             if isinstance(order, (bool, np.bool_)) or not isinstance(order, (int, np.integer)) or order < 1:
                 raise ValueError("powder quadrature orders must be positive integers")
         return cls(radial=frozen(radial), azimuth=frozen(azimuth), zero=frozen(unit_vector(zero, "azimuth_zero")),
-                   radial_order=int(radial_order), azimuth_order=int(azimuth_order))
+                   radial_order=int(radial_order), azimuth_order=int(azimuth_order), fixed_quadrature=fixed_quadrature)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -124,6 +126,35 @@ def prepare_powder(experiment, beam, energies, angles):
                              frozen(weights), frozen(omega), frozen(wanted), frozen(e1))
 
 
+def _sector_pieces(plan, live):
+    experiment = plan.experiment
+    grid = experiment.powder_grid
+    beam = plan.beam.k_in
+    basis = np.stack(transverse_frame(beam, grid.zero))
+    rectangles = ([np.empty((0, 3))] if experiment.aperture is None else
+                  [panel_support_planes(rectangle) for rectangle in experiment.aperture.rectangles()])
+    wedges = []
+    for start, stop in zip(grid.azimuth[:-1], grid.azimuth[1:], strict=True):
+        if stop-start >= 2*np.pi:
+            wedges.append([np.empty((0, 3))])
+            continue
+        edges = [start, stop] if stop-start <= np.pi else [start, (start+stop)/2, stop]
+        axes = np.stack([np.cos(edges), np.sin(edges)], axis=-1) @ basis
+        inward = np.cross(beam, axes)
+        wedges.append([np.stack([lower, -upper]) for lower, upper in zip(inward[:-1], inward[1:], strict=True)])
+    for scan, k in enumerate(2*np.pi/wavelength_A(plan.energies)):
+        x = .5*np.minimum(grid.radial/k, 2.)**2
+        pieces = []
+        for i, j in zip(*np.nonzero(live[scan]), strict=True):
+            for wedge in wedges[j]:
+                for rectangle in rectangles:
+                    normals = np.concatenate(([beam, -beam], wedge, rectangle))
+                    levels = np.zeros(len(normals))
+                    levels[:2] = 1-x[i+1], x[i]-1
+                    pieces.append(((i, j), normals, levels, None))
+        yield pieces
+
+
 def run_powder(plan):
     """Run a prepared powder projection, keeping analyzer powers separate."""
     started = perf_counter()
@@ -145,6 +176,7 @@ def run_powder(plan):
     ray_live &= coverage > 0
     live = ray_live if explicit else (config.accepted_omega > 0) & (coverage > 0)
     variables = {}
+    refinement = None
     coords = {"scan": np.arange(len(plan.energies)), "energy_eV": ("scan", plan.energies, {"units": "eV"}),
               "incident": np.arange(n_fields), "analyzer": ["s", "p"], "xyz": list("xyz"),
               "analyzer_transmission": ("analyzer", experiment.analyzer_weights),
@@ -157,12 +189,22 @@ def run_powder(plan):
         rotations = sample @ xp.asarray(plan.texture.rotations, dtype=real)
         available = np.flatnonzero(plan.texture.valid & (plan.texture.weights > 0))
         lines = plan.reflections is not None
+        adaptive = lines and not explicit and not grid.fixed_quadrature
         channels = xp.zeros((*ray_live.shape, 2, n_fields), dtype=real)
         if lines:
             coords.update(line_coordinates(plan))
             line_shape = ray_live.shape if explicit else config.accepted_omega.shape
             signed = xp.zeros((len(plan.reflections.hkl), *line_shape, 2, n_fields), dtype=real)
-        for scan, mask in enumerate(ray_live):
+        if adaptive:
+            refinement = dict(relative_tolerance=experiment.lines.panel_rtol or 1e-7,
+                              max_order=experiment.lines.panel_max_order)
+            for scan, (radial, azimuth), row, value in integrate_signed_apertures(
+                    plan, _sector_pieces(plan, live), incoming, coherency, sample, rotations, available, refinement):
+                signed[row, scan, radial, azimuth] += value
+        elif lines and not explicit:
+            refinement = dict(method="polar_gauss", status="unchecked", radial_order=grid.radial_order,
+                              azimuth_order=grid.azimuth_order)
+        for scan, mask in enumerate(ray_live if not adaptive else ()):
             ids = np.flatnonzero(mask)
             if not len(ids):
                 continue
@@ -204,7 +246,8 @@ def run_powder(plan):
             omega = xp.asarray(config.accepted_omega, dtype=real)
             weights = xp.asarray(config.weights, dtype=real)
             power = channels.reshape((*weights.shape, 2, n_fields))
-            integral = xp.where(support, xp.sum(power*weights[..., None, None], axis=-3), xp.nan)
+            total = signed.sum(axis=0) if adaptive else xp.sum(power*weights[..., None, None], axis=-3)
+            integral = xp.where(support, total, xp.nan)
             analyzed = integral / xp.where(omega > 0, omega, 1.)[..., None, None]
             total_integral = xp.einsum("...ab,a->...b", integral, xp.asarray(experiment.analyzer_weights, dtype=real))
             variables.update(
@@ -243,6 +286,8 @@ def run_powder(plan):
             )
         backend.synchronize()
     metadata = json.loads(plan.metadata_json)
+    if refinement is not None:
+        metadata["powder_refinement"] = refinement
     metadata.update(powder_measure="differential ray" if explicit else "outgoing solid angle",
                     population_convention="absolute texture probability per coherent domain",
                     powder_orders=[grid.radial_order, grid.azimuth_order],

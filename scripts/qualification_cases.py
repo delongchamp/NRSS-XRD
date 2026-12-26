@@ -42,6 +42,8 @@ class Comparison:
     automatic: object = None
     channels: object = None
     amplitude_audit: object = None
+    science_check: object = None
+    prepare: object = None
 
 
 def _sample(result, method, name):
@@ -98,7 +100,8 @@ def _tensors(packet, backend, family, guard):
         def observe(plan):
             result = plan.run().to_xarray()
             return _sample(result.I_analyzed_signed.values, result.roll_method_used.item(),
-                           {"J_sp_mean": result.J_sp_mean.values})
+                           {"J_sp_mean": result.J_sp_mean.values,
+                            "imaginary_peak": result.roll_prereal_imaginary_peak.item()})
 
         def automatic(registry, shifted=False):
             return observe(tracked("auto", registry=registry, shifted=shifted).prepare())
@@ -478,12 +481,20 @@ def _footprint(packet, backend, family, guard, cuda_tuning=None):
 
         def run(name, registry=None, shifted=False):
             definition_used = define(True) if shifted else definition
-            dataset = definition_used.run(backend=backend, recipe=name, max_order=17, recipe_registry=registry)
+            tuning = cuda_tuning if name == "compact_batch" and cuda_tuning else {}
+            dataset = definition_used.run(backend=backend, recipe=name, max_order=17, recipe_registry=registry,
+                                          **tuning)
             row = reduce_scan_peak(dataset, edges, scan=1, analyzer=1, incident=0,
                                    fixed_window_Ainv=edges[[2, 7]], predicted_center_Ainv=edges[5],
                                    moving_half_width_Ainv=(edges[7]-edges[2])*.5,
                                    fit_window_Ainv=edges[[1, -1]])
             measured = dataset.I_detector.values[:, 0].copy()
+            selected, counts = _tile_methods(dataset)
+            return _sample(measured, selected, dict(response=(dataset, row), executed_group_tiles=counts))
+
+        def verify_response(observed):
+            measured, _, diagnostic = observed
+            dataset, row = diagnostic.pop("response")
             n = dataset.I_node_analyzed_integral_computed.values[:, :, 0] + .00024
             v = np.nan_to_num(n, nan=0.)
             expected = .78*v+.10*np.pad(v[:, :, :-1], ((0,0),(0,0),(1,0),(0,0),(0,0)))+.07*np.pad(v[:, :, 1:], ((0,0),(0,0),(0,1),(0,0),(0,0)))
@@ -499,17 +510,20 @@ def _footprint(packet, backend, family, guard, cuda_tuning=None):
             np.testing.assert_allclose(row.observed_area.values, checked_areas, atol=1e-12, rtol=1e-11)
             np.testing.assert_allclose(row.covered_width_Ainv.values, fractional[:, 1:] @ (right-left)[1:],
                                        atol=1e-13, rtol=1e-12)
-            selected, counts = _tile_methods(dataset)
-            return _sample(measured, selected,
-                           dict(areas=row.observed_area.values.tolist(), independent_areas=checked_areas.tolist(),
-                                fit_status=row.attrs["fit_status"], q_Ainv=edges.tolist(), executed_group_tiles=counts))
+            diagnostic.update(areas=row.observed_area.values.tolist(), independent_areas=checked_areas.tolist(),
+                              fit_status=row.attrs["fit_status"], q_Ainv=edges.tolist())
 
-        return Comparison(("compact", "compact_batch"), run, lambda: run("compact")[0],
+        def oracle():
+            reference = run("compact")
+            verify_response(reference)
+            return reference[0]
+
+        return Comparison(("compact", "compact_batch"), run, oracle,
                           dict(energies_eV=e, ordered_nodes=light.nodes_eV.tolist(), pitch_mm=panel.pitch_mm.tolist(),
                                fit_boundary="simulated detector response and observed fixed/moving areas"),
                           scope=definition.pixel_recipe_scope(backend=backend, max_order=17),
                           automatic=lambda registry, shifted=False: run("auto", registry, shifted),
-                          amplitude_audit=amplitude_audit)
+                          amplitude_audit=amplitude_audit, science_check=verify_response)
 
     def run(name, registry=None, shifted=False):
         roi = [[True, False, True, True, True, True, True]] if shifted else None
@@ -546,7 +560,13 @@ def _footprint(packet, backend, family, guard, cuda_tuning=None):
                       amplitude_audit=amplitude_audit)
 
 
-def comparison(family, backend, packet, guard, cuda_tuning=None):
+def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None):
+    if family in ("O1", "O2", "O3"):
+        from qualification_oop_cases import make_comparison
+
+        if hardening is None:
+            raise ValueError("OOP needs the verified hardening manifests")
+        return make_comparison(family, backend, hardening, guard)
     if family in ("B", "R"):
         return _tensors(packet, backend, family, guard)
     if family == "M":
@@ -565,6 +585,8 @@ def screen(case, backend, samples):
     started = perf_counter()
     expected = np.asarray(case.oracle())
     oracle_seconds = perf_counter()-started
+    if case.prepare is not None:
+        case.prepare()
     observations, times, routes = [None, None], [[], []], [None, None]
     for pair in range(samples+1):
         for arm in ((0, 1) if pair % 2 == 0 else (1, 0)):
@@ -579,6 +601,8 @@ def screen(case, backend, samples):
             medium.synchronize()
             wall = (perf_counter()-start)*1000
             event = medium.xp.cuda.get_elapsed_time(start_event, end_event) if backend == "cupy" else None
+            if case.science_check is not None:
+                case.science_check((signal, observed, diagnostics))
             active = np.isfinite(expected)
             np.testing.assert_array_equal(np.isfinite(signal), active)
             scale = np.max(abs(expected[active]))
@@ -613,9 +637,10 @@ def main():
     p.add_argument("--backend", choices=("numpy", "cupy"), required=True)
     p.add_argument("--guard", choices=(0, 1, 2), type=int, default=0)
     p.add_argument("--samples", type=int, default=3)
+    p.add_argument("--hardening", type=Path)
     a = p.parse_args()
     a.output.mkdir()
-    result, data = screen(comparison(a.family, a.backend, a.packet, a.guard), a.backend, a.samples)
+    result, data = screen(comparison(a.family, a.backend, a.packet, a.guard, hardening=a.hardening), a.backend, a.samples)
     (a.output/"screen.json").write_text(json.dumps(result, indent=2, allow_nan=False)+"\n")
     np.savez_compressed(a.output/"arrays.npz", **data)
 

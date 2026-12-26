@@ -38,8 +38,10 @@ from .pixel_integral import layered_pixel_integral
 from .molecular import MolecularFrame, read_molecular_frames
 from .optical_archive import copy_archive, write_archive, write_legacy_view
 from .optics import atomic_f0
+from .oop import LayeredPowder, OOPConvergence, OOPConvergenceError, OOPResult, OOPRule, PreparedContinuousOOP, PreparedOOPSweep
 from .peak_reduction import reduce_peak_profile
 from .powder import powder_debye
+from .radial_aperture import PixelApertureGeometry, RadialAperture
 from .reduction import reduce_panel, straight_path_absorption
 from .reflections import ReflectionTable, select_reflections
 from .results import read_netcdf, read_run_config, select_energy
@@ -58,6 +60,9 @@ __all__ = [
     "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel", "layered_pixel_integral",
     "PreparedLayeredScan", "prepare_layered_scan",
     "DetectorResponse", "reduce_scan_peak",
+    "LayeredPowder", "OOPConvergence", "OOPConvergenceError", "OOPResult", "OOPRule", "PreparedContinuousOOP",
+    "PreparedOOPSweep",
+    "PixelApertureGeometry", "RadialAperture",
     "AzimuthConvergenceError", "AzimuthResult", "PreparedAzimuth", "PreparedAzimuthQuadrature",
     "LatticeMomentCache", "PathPower", "path_pair_intensity",
     "Ensemble", "coherent_sum",
