@@ -9,7 +9,7 @@ from .conventions import frozen
 from .detector import DetectorPanel
 from .ensemble import probabilities
 from .illumination import IlluminationSchedule
-from .layered_scattering import ScatteringRegion, layered_panel
+from .layered_scattering import ScatteringRegion, _layered_center_support, layered_panel
 from .layers import LayerStack
 from .pixel_integral import layered_pixel_integral
 from .polarization import analyzer_reference, analyzer_weights
@@ -31,6 +31,8 @@ class PreparedLayeredScan:
     missing_policy: str
     _geometry: tuple
     _status: tuple
+    _center_count: np.ndarray
+    _footprint_count: np.ndarray
 
     @property
     def preflight(self):
@@ -39,11 +41,10 @@ class PreparedLayeredScan:
 
         schedule = self.illumination
         shape = schedule.weights.shape
-        coverage = np.array([0 if geo is None else int(geo.valid.sum()) for geo in self._geometry]).reshape(shape)
-        return xr.Dataset(
+        report = xr.Dataset(
             {
                 "node_weight": (("scan", "node"), schedule.weights),
-                "expected_live_pixel_centers": (("scan", "node"), coverage),
+                "expected_live_pixel_centers": (("scan", "node"), self._center_count),
                 "node_status": (("scan", "node"), np.asarray(self._status).reshape(shape)),
                 "k_in_unit": (("scan", "node", "xyz"), schedule.directions),
             },
@@ -52,6 +53,9 @@ class PreparedLayeredScan:
                     "calibrated_eV": ("scan", schedule.energies.calibrated_eV, {"units": "eV"}),
                     "node_energy_eV": (("scan", "node"), schedule.nodes_eV, {"units": "eV"})},
         )
+        if self.pixel_integral:
+            report["expected_live_pixel_footprints"] = (("scan", "node"), self._footprint_count)
+        return report
 
     def run(self, *, backend="numpy", device=None, recipe="direct", ray_block=256, rtol=1e-6, max_order=33):
         """Evaluate native scattering per node and reduce labeled host powers in float64.
@@ -136,8 +140,9 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
     (or coherent groups), or a callable of energy returning the same schema.
     A missing-bulk-optics ValueError or a donor callable's KeyError or ValueError
     fails by default. Use missing='mask' to preserve its lost probability.
-    Geometry without any illuminated center is skipped for center sampling.
-    Pixel-integral requests use the full clipped physical support.
+    Center sampling requires a detector-active, illuminated center in the
+    ROI above the horizon. Pixel-integral requests use the clipped physical
+    footprint, which may contribute even if its center is below the horizon.
     """
     if not isinstance(stack, LayerStack) or not isinstance(illumination, IlluminationSchedule) or not isinstance(panel, DetectorPanel):
         raise TypeError("use a LayerStack, IlluminationSchedule and DetectorPanel")
@@ -156,6 +161,8 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
         weights = frozen(weights)
     fixed = None if callable(members) else tuple(members)
     geometry, status, populations = [], [], []
+    center_counts = np.zeros(illumination.weights.shape, dtype=int)
+    footprint_counts = np.zeros_like(center_counts)
     names = tuple(layer.name for layer in stack.layers)
     for scan, node in np.ndindex(illumination.weights.shape):
         if illumination.weights[scan, node] == 0:
@@ -169,12 +176,16 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
             raise ValueError(f"DWBA requires downward incidence at scan {scan}, node {node}")
         geo = panel.geometry(beam, [energy], roi=roi)
         geometry.append(geo)
+        _, _, centers = _layered_center_support(geo)
+        center_counts[scan, node] = np.count_nonzero(centers)
         if pixel_integral:
             margin = .5*(abs(panel.u_hat[2])*panel.pitch_mm[0] + abs(panel.v_hat[2])*panel.pitch_mm[1])
-            support = (~panel.mask) & (geo.position_xyz_mm.values[..., 2] + margin > 0)
+            support = (geo.detector_active.values & geo.roi.values
+                       & (geo.position_xyz_mm.values[..., 2] + margin > 0))
+            footprint_counts[scan, node] = np.count_nonzero(support)
         else:
-            support = geo.illuminated.values & (geo.k_out_unit.values[..., 2] > 0)
-        if not (support & geo.roi.values).any():
+            support = centers
+        if not support.any():
             status.append("geometric support absent")
             populations.append(None)
             continue
@@ -212,4 +223,5 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
         status.append("resolved donors")
         populations.append(groups)
     return PreparedLayeredScan(stack, illumination, panel, tuple(populations), weights, roi, basis, transmission,
-                               pixel_integral, missing, tuple(geometry), tuple(status))
+                               pixel_integral, missing, tuple(geometry), tuple(status),
+                               frozen(center_counts), frozen(footprint_counts))

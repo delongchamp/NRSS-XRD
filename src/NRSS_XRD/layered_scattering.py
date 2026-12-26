@@ -732,6 +732,12 @@ class LayeredScattering:
         return xp.einsum("...i,...ij,...j->...", amplitude, gram, amplitude.conj()).real
 
 
+def _layered_center_support(geometry):
+    illuminated = geometry.illuminated.values & (geometry.k_out_unit.values[..., 2] > 0)
+    support = illuminated & geometry.roi.values
+    return illuminated, support, support & geometry.detector_active.values
+
+
 def layered_panel(
     stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
     analyzer_weights=(1., 1.), analyzer_basis=None, backend="numpy", device=None, ray_block=256, return_xarray=True,
@@ -765,9 +771,7 @@ def layered_panel(
     geometry = panel.geometry(beam, energies_eV, roi=roi)
     rays = geometry.k_out_unit.values.reshape(-1, 3)
     outgoing, analyzer_attrs = outgoing_analyzers(beam.k_in, rays, selection, default="surface")
-    illuminated = geometry.illuminated.values & (geometry.k_out_unit.values[..., 2] > 0)
-    support = illuminated & geometry.roi.values
-    live_mask = support & geometry.detector_active.values
+    illuminated, support, live_mask = _layered_center_support(geometry)
     field = beam.fields([0.])
     density = beam.coherencies
     n_fields = len(density) if field is None else len(field)

@@ -53,3 +53,34 @@ def test_unused_geometry_does_not_sample_optics_or_sites():
         assert prepared.preflight.node_status.item() == "geometric support absent"
         result = prepared.run()
         assert not result.valid.item() and np.isnan(result.I_analyzed).all()
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_scan_support_distinguishes_inactive_centers_and_clipped_footprints(backend):
+    stack = LayerStack(Layer("air"), [Layer("film", thickness_nm=80)], Layer("back"))
+    illumination = IlluminationSchedule(Beam.grazing(1.6), EnergySchedule([2401., 2400., 2401.]))
+    detector = DetectorPanel((2, 2), [140., 0., .15], [.25, .4], u_hat=[0, 1, 0], v_hat=[0, 0, 1],
+                             mask=[[True, False], [False, True]])
+    seen = []
+
+    def members(energy):
+        seen.append(energy)
+        return [ScatteringRegion("film", [[0, 0, -400]], [1.])]
+
+    # The live lower pixel crosses the horizon. The upper center is
+    # detector-active but excluded by the reporting ROI.
+    roi = [[True, True], [False, False]]
+    for integrated in (False, True):
+        seen.clear()
+        plan = prepare_layered_scan(stack, illumination, detector, members, roi=roi, pixel_integral=integrated)
+        np.testing.assert_array_equal(plan.preflight.expected_live_pixel_centers, 0)
+        actual = plan.run(backend=backend)
+        if integrated:
+            assert seen == [2401., 2400., 2401.]
+            np.testing.assert_array_equal(plan.preflight.expected_live_pixel_footprints, 1)
+            assert actual.valid.values[:, 0, 1].all()
+            assert not actual.valid.values[:, 1].any()
+        else:
+            assert seen == []
+            assert not actual.valid.any()
+            assert np.isnan(actual.I_analyzed).all()
