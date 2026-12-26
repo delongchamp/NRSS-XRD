@@ -70,3 +70,36 @@ def test_narrow_rotated_gaussian_center_edge_and_clipped_tails():
     analytic = (ndtr(edges[1]/sigma)-.5)*(ndtr(other[1]/sigma)-ndtr(other[0]/sigma))**2
     np.testing.assert_allclose(mass[:, 0, 0], analytic, atol=5e-12)
     assert mass.sum() < 1.
+
+
+@pytest.mark.parametrize("reflection", [-1, 1])
+def test_oblique_weak_wing_gaussian_conserves_mass_in_each_axis(reflection):
+    # For this y rotation the y marginal is independent. Integrate its
+    # clipped mass and the exact conditional z CDF over laboratory x.
+    pose = rotation([0, 1, 0], 43.)
+    sigma = np.array([.010, .007, .0006])
+    x = np.sort(reflection * np.array([.024, .026, .028, .029]))
+    y = np.array([-.013, .002, .011])
+    z = np.sort(reflection * np.array([-.034, -.023, -.015]))
+    peak = PeakProfile(sigma*np.sqrt(8*np.log(2)), rotation=pose)
+    xx, zz = (pose*sigma)[[0, 2]]
+    std_x = np.linalg.norm(xx)
+    slope = xx @ zz / std_x**2
+    std_z = sigma[0]*sigma[2]/std_x
+    expected = []
+    for lo, hi in zip(x[:-1], x[1:], strict=True):
+        def marginal(value):
+            z_mass = ndtr((z[-1]-slope*value)/std_z)-ndtr((z[0]-slope*value)/std_z)
+            return z_mass*np.exp(-.5*(value/std_x)**2)/(std_x*np.sqrt(2*np.pi))
+
+        expected.append(quad(marginal, lo, hi, epsabs=1e-15)[0]*np.diff(ndtr(y[[0,-1]]/sigma[1]))[0])
+    measured = peak.lab_bin_mass(x, y, z)
+    np.testing.assert_allclose(measured.sum(axis=(1, 2)), expected, atol=2e-12, rtol=2e-8)
+    whole = peak.lab_bin_mass(x[[0,-1]], y[[0,-1]], z[[0,-1]]).item()
+    assert measured.sum() == pytest.approx(whole, abs=2e-12)
+
+
+def test_lab_bin_cap_names_unresolved_bin():
+    profile = PeakProfile([.1, .2, .3], rotation=rotation([1, 2, 3], 42.))
+    with pytest.raises(RuntimeError, match=r"reciprocal bin \(0, 0, 0\).*subdivision limit"):
+        profile.lab_bin_mass([-.5, .5], [-.5, .12], [-.5, .5], max_subdivisions=10)

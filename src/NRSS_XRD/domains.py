@@ -125,9 +125,11 @@ class PeakProfile:
         """Integrate the rotated density on finite reciprocal Cartesian boxes.
 
         Edges are angular Å⁻¹ offsets from the peak center along the target
-        axes. The integration clips the box in principal coordinates and
-        uses adaptive quadrature in marginal probability coordinates. Missing
-        tails stay unnormalized. An unresolved box raises RuntimeError.
+        axes. The Gaussian uses a conditional laboratory-frame factorization.
+        The Lorentzian product is clipped in standardized principal
+        coordinates. Both integrate in marginal probability coordinates and
+        split around modal slices. Missing tails stay unnormalized. An
+        unresolved box raises RuntimeError naming the bin.
         """
         edges = tuple(real_array(e, "lab bin edges") for e in (x_edges, y_edges, z_edges))
         if any(e.ndim != 1 or len(e) < 2 or np.any(np.diff(e) <= 0) for e in edges):
@@ -148,8 +150,9 @@ class PeakProfile:
                 ):
                     if weight > 0:
                         scale = self.fwhm_Ainv / divisor
-                        parts.append(weight * _rotated_box(
-                            self.rotation, scale, bounds, cauchy, absolute, relative, max_subdivisions,
+                        integrate = _rotated_box if cauchy else _gaussian_box
+                        parts.append(weight * integrate(
+                            self.rotation, scale, bounds, absolute, relative, max_subdivisions,
                         ))
                 result[idx] = sum(parts)
             except (ArithmeticError, RuntimeError) as exc:
@@ -187,18 +190,64 @@ def _weighted_integral(func, lo, hi, breaks, cauchy, absolute, relative, cap):
             continue
         physical = np.asarray(breaks)*sign
         points = _tail(physical[(physical > a) & (physical < b)], cauchy)
+        points = np.unique(points[(points > pa) & (points < pb)])
+        if len(points) >= cap:
+            raise RuntimeError(f"{len(points)} breakpoints exceed the subdivision limit {cap}")
         with warnings.catch_warnings():
             warnings.simplefilter("error", IntegrationWarning)
             try:
                 total += quad(lambda p: func(sign*(1/np.tan(np.pi*p) if cauchy else -ndtri(p))),
-                              pa, pb, points=np.unique(points[(points > pa) & (points < pb)]),
+                              pa, pb, points=points,
                               epsabs=absolute/2, epsrel=relative, limit=cap)[0]
             except IntegrationWarning as exc:
                 raise RuntimeError(str(exc)) from exc
     return total
 
 
-def _rotated_box(rotation, scale, bounds, cauchy, absolute, relative, cap):
+def _gaussian_box(rotation, scale, bounds, absolute, relative, cap):
+    """Integrate conditional normal slab probabilities without covariance subtraction."""
+    scaled = rotation*scale
+    marginals = np.hypot.reduce(scaled, axis=1)
+    standard = bounds/marginals[:, None]
+    order = np.argsort([_interval_mass(a, b, False) for a, b in standard])
+    bounds = bounds[order]
+    # QR keeps the narrow conditional widths in the factor instead of
+    # obtaining them by subtracting nearly equal squared marginal scales.
+    factor = np.linalg.qr(scaled[order].T, mode="r")
+    factor = (np.sign(np.diag(factor))[:, None]*factor).T
+    ax, ay, az = np.diag(factor)
+    if not np.all(np.isfinite(factor)) or min(ax, ay, az) <= 0:
+        raise ArithmeticError("Gaussian conditional widths are not representable")
+    by, bx, cy = factor[1, 0], factor[2, 0], factor[2, 1]
+    knots = np.array([-8., -4., -1., 0., 1., 4., 8.])
+    z_edges = (bounds[2, :, None]-az*knots).ravel()
+    x_breaks = []
+    if by:
+        x_breaks.extend(((bounds[1, :, None]-ay*knots)/by).ravel())
+    if bx:
+        x_breaks.extend(((z_edges[:, None]-cy*knots)/bx).ravel())
+    # A clipped y boundary can cross a narrow conditional z slice between
+    # the fixed y knots. Include those intersections as well.
+    slope = bx-cy*by/ay
+    if slope:
+        x_breaks.extend(((z_edges[:, None]-cy*bounds[1]/ay)/slope).ravel())
+
+    def slice_mass(x):
+        lo, hi = (bounds[1]-by*x)/ay
+        if not cy:
+            return _interval_mass(lo, hi, False)*_interval_mass(*((bounds[2]-bx*x)/az), False)
+
+        def line_mass(y):
+            return _interval_mass(*((bounds[2]-bx*x-cy*y)/az), False)
+
+        return _weighted_integral(
+            line_mass, lo, hi, (z_edges-bx*x)/cy, False, absolute/8, relative/8, cap,
+        )
+
+    return _weighted_integral(slice_mass, *(bounds[0]/ax), x_breaks, False, absolute/2, relative/2, cap)
+
+
+def _rotated_box(rotation, scale, bounds, absolute, relative, cap):
     # Express physical slab constraints in standardized principal coordinates.
     # Each row with z coefficient nonzero defines affine bounds on z(x,y).
     rows = rotation * scale
@@ -229,13 +278,27 @@ def _rotated_box(rotation, scale, bounds, cauchy, absolute, relative, cap):
         usable = yz_slope[i] != yz_slope[j]
         i, j = i[usable], j[usable]
         denominator = yz_slope[i] - yz_slope[j]
-        splits = np.r_[(lower[j]-lower[i])/denominator, (upper[j]-upper[i])/denominator]
+        sloping = yz_slope != 0
+        mode_crossings = (np.array([-1., 0., 1.])[:, None, None]-intercept[sloping])/yz_slope[sloping, None]
+        splits = np.r_[(lower[j]-lower[i])/denominator, (upper[j]-upper[i])/denominator, mode_crossings.ravel()]
 
         def line_mass(y):
             delta = yz_slope*y
             a, b = (lower+delta).max(), (upper+delta).min()
-            return max(0., _interval_mass(a, b, cauchy)) if b > a else 0.
+            return max(0., _interval_mass(a, b, True)) if b > a else 0.
 
-        return _weighted_integral(line_mass, lo, hi, splits, cauchy, absolute/8, relative/8, cap)
+        return _weighted_integral(line_mass, lo, hi, splits, True, absolute/8, relative/8, cap)
 
-    return _weighted_integral(slice_mass, x_min, x_max, corners[:, 0], cauchy, absolute/2, relative/2, cap)
+    # Project intersections of the box edges with the principal y/z mode
+    # bands. The extra x splits expose narrow interior slices.
+    corners = corners.reshape(2, 2, 2, 3)
+    x_breaks = [corners[..., 0].ravel()]
+    for axis in range(3):
+        start, stop = np.moveaxis(corners, axis, 0).reshape(2, 4, 3)
+        for a, b in zip(start, stop, strict=True):
+            delta = b-a
+            for coordinate in (1, 2):
+                if delta[coordinate]:
+                    position = (np.array([-1., 0., 1.])-a[coordinate])/delta[coordinate]
+                    x_breaks.append(a[0]+delta[0]*position[(position > 0) & (position < 1)])
+    return _weighted_integral(slice_mass, x_min, x_max, np.concatenate(x_breaks), True, absolute/2, relative/2, cap)

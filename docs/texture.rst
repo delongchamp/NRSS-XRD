@@ -43,5 +43,8 @@ domain and texture in both a powder request and a fixed panel. Resolved
 bin integrals require independent refinement of radial and azimuth orders
 and grain sampling. Lesson 11 exercises these APIs on an oblique example.
 ``PeakProfile.lab_bin_mass`` integrates isolated reciprocal envelopes over
-finite Cartesian bins in the target frame, including clipped tails. It raises
-RuntimeError if the adaptive integration cannot resolve a box.
+finite Cartesian bins in the target frame, including clipped tails. The
+Gaussian integral conditions on laboratory coordinates to resolve narrow
+intersections with oblique bin edges. Each Cauchy term retains its rotated
+principal axes. A subdivision limit raises RuntimeError with the affected
+bin index and bounds.
