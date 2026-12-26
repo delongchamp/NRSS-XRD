@@ -118,7 +118,7 @@ def run_session(args, campaign, plan, comparisons):
                     fallbacks.append([index, case.names[arm], actual])
                 if index == 0:
                     samples[f"observed_arm_{arm}"] = signal
-                    if plan["family"] == "W":
+                    if plan["family"] in {"I", "W"}:
                         workflow_details[case.names[arm]] = diagnostics
                     if channels is not None:
                         samples[f"observed_J_arm_{arm}"] = diagnostics["J_sp_mean"]
@@ -187,9 +187,10 @@ def replay(args, plan, case):
     explicit = case.run(case.names[0])
     no_proof = case.automatic(None)
     assert result[1] == case.names[1] and different[1] == explicit[1] == no_proof[1] == case.names[0]
+    counters = result[2].get("executed_group_tiles") if isinstance(result[2], dict) else None
     put(args.output/"replay.json", dict(observed_recipe=result[1], reversed_or_shifted_route=different[1],
                                         explicit_route=explicit[1], no_registry=no_proof[1],
-                                        scientific_errors=metrics, signed_errors=signed))
+                                        executed_group_tiles=counters, scientific_errors=metrics, signed_errors=signed))
 
 
 def main():

@@ -48,6 +48,12 @@ def _sample(result, method, name):
     return np.asarray(result), method, name
 
 
+def _tile_methods(dataset):
+    counts = json.loads(dataset.attrs["provenance_json"])["executed_group_tiles"]
+    methods = sorted(counts)
+    return methods[0] if len(methods) == 1 else methods, counts
+
+
 def _aligned(crystal, optical, nominal, energies):
     q = 2*np.pi*np.linalg.norm(np.linalg.inv(crystal.cell_A)[0])
     tensor = site_response(crystal, nominal, optical, q)
@@ -493,9 +499,10 @@ def _footprint(packet, backend, family, guard):
             np.testing.assert_allclose(row.observed_area.values, checked_areas, atol=1e-12, rtol=1e-11)
             np.testing.assert_allclose(row.covered_width_Ainv.values, fractional[:, 1:] @ (right-left)[1:],
                                        atol=1e-13, rtol=1e-12)
-            return _sample(measured, sorted(json.loads(dataset.attrs["provenance_json"])["executed_group_tiles"]),
+            selected, counts = _tile_methods(dataset)
+            return _sample(measured, selected,
                            dict(areas=row.observed_area.values.tolist(), independent_areas=checked_areas.tolist(),
-                                fit_status=row.attrs["fit_status"], q_Ainv=edges.tolist()))
+                                fit_status=row.attrs["fit_status"], q_Ainv=edges.tolist(), executed_group_tiles=counts))
 
         return Comparison(("compact", "compact_batch"), run, lambda: run("compact")[0],
                           dict(energies_eV=e, ordered_nodes=light.nodes_eV.tolist(), pitch_mm=panel.pitch_mm.tolist(),
@@ -509,8 +516,9 @@ def _footprint(packet, backend, family, guard):
         ds = layered_pixel_integral(stack, [energy], beam, panel, [region], recipe=name, backend=backend,
                                     rtol=5e-8, max_order=33, roi=roi, recipe_registry=registry, **options)
         assert np.array_equal(ds.pixel_active, ds.valid)
-        return _sample(ds.I_pixel_analyzed.values[0], sorted(json.loads(ds.attrs["provenance_json"])["executed_group_tiles"]),
-                       ds.pixel_order.values.tolist())
+        selected, counts = _tile_methods(ds)
+        return _sample(ds.I_pixel_analyzed.values[0], selected,
+                       dict(pixel_order=ds.pixel_order.values.tolist(), executed_group_tiles=counts))
 
     def oracle():
         step_u, step_v = panel.pitch_mm
