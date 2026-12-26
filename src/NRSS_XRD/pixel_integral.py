@@ -7,6 +7,7 @@ from numpy.polynomial.legendre import leggauss
 
 from .backends import resolve_backend
 from .conventions import real_array
+from .cuda_memory import cuda_allocation_failure
 from .detector import DetectorPanel, _directions, _solid_angle
 from .experiments import Beam
 from .layered_scattering import LayeredScattering, _array_identity, _coherent_regions, _validate_recipe
@@ -166,6 +167,7 @@ def layered_pixel_integral(
     states = len(fields) if fields is not None else len(coherency)
     energies = geometry.energy_eV.values
     fixed = None if callable(members) else tuple(_coherent_regions(group) for group in members)
+    medium = resolve_backend(backend, device)
     if recipe == "auto":
         scope = None
         if recipe_registry is not None and fixed is not None and geometry.valid.any():
@@ -175,7 +177,22 @@ def layered_pixel_integral(
                 max_order=max_order, backend=backend, device=device, ray_block=ray_block,
                 trial_workspace_bytes=trial_workspace_bytes,
             )
-        recipe = read_workflow_recipe(recipe_registry, scope, allowed={"compact_batch"}, default="compact")
+        tuning = {}
+        recipe = read_workflow_recipe(recipe_registry, scope, allowed={"compact_batch"}, default="compact",
+                                      medium=medium, tuning=tuning)
+        if tuning:
+            try:
+                return layered_pixel_integral(
+                    stack, energies, beam, panel, fixed, weights=weights, roi=roi, analyzer_weights=transmission,
+                    analyzer_basis=analyzer_basis, rtol=relative, atol_electron2_sr=absolute, max_order=max_order,
+                    backend=backend, device=device, recipe=recipe, propagation=propagation, **tuning,
+                )
+            except Exception as error:
+                if not cuda_allocation_failure(medium, error):
+                    raise
+            with medium.context():
+                medium.xp.get_default_memory_pool().free_all_blocks()
+            recipe = "compact"
     batched = recipe == "compact_batch"
     solve_recipe = "compact" if batched else recipe
     shape = (len(energies), *panel.shape)
@@ -188,7 +205,6 @@ def layered_pixel_integral(
     axes = np.stack([panel.u_hat, panel.v_hat])
     distance = np.cross(*axes) @ panel.reference_xyz_mm
     groups = [fixed] * len(energies)
-    medium = resolve_backend(backend, device)
     incident = [None] * len(energies)
     routes = {}
     attenuation = [straight_attenuation(stack, energy) if propagation == "straight" else None for energy in energies]

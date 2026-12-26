@@ -4,6 +4,7 @@ import random
 from math import isfinite
 from statistics import median
 
+from .cuda_memory import validate_cuda_budget, validate_cuda_envelope
 from .qualification import stable_digest
 from .qualification_runner import FAMILIES, SESSION_SEEDS, validate_sessions
 
@@ -63,6 +64,16 @@ def _score(plan, record, rules):
     categories = {"host_rss"} if backend == "numpy" else {"host_rss", "cuda_live", "cuda_reserved", "cuda_total"}
     if set(caps) != categories:
         raise ValueError("memory cap categories changed")
+    budget = plan.get("cuda_memory_budget")
+    if budget is not None:
+        limit = validate_cuda_budget(budget)
+        if backend != "cupy" or caps["host_rss"] != 2*2**30 or any(caps[k] != limit for k in categories-{"host_rss"}):
+            raise ValueError("device caps differ from the frozen CUDA budget")
+        provisional = plan["cuda_provisional_envelope"]
+        validate_cuda_envelope(provisional)
+        if (provisional["budget"] != budget or provisional["tuning"] != plan["cuda_tuning"]
+                or provisional["peak_bytes"] != limit or provisional["required_free_bytes"] != limit):
+            raise ValueError("provisional tuning differs from the frozen CUDA memory contract")
     summary = []
     for session in record["sessions"]:
         for name, case in session["cases"].items():
@@ -71,8 +82,13 @@ def _score(plan, record, rules):
             if set(case["peaks"]) != categories:
                 raise ValueError(f"{name} memory evidence changed")
             for category, (base, candidate) in case["peaks"].items():
-                if max(base, candidate) > _positive(caps[category]) or candidate > rules["peak_byte_ratio_max"]*base:
+                relative = budget is None or category == "host_rss"
+                if (max(base, candidate) > _positive(caps[category])
+                        or (relative and candidate > rules["peak_byte_ratio_max"]*base)):
                     raise ValueError(f"{name} exceeded {category} ceiling")
+            if budget is not None:
+                for total, entry in zip(case["peaks"]["cuda_total"], case["cuda_accounting"], strict=True):
+                    _cuda_accounting(total, entry, budget)
             errors = case["errors"]
             if errors.keys() != limits.keys():
                 raise ValueError(f"{name} lacks a mandatory error channel")
@@ -96,3 +112,27 @@ def _score(plan, record, rules):
                 raise ValueError(f"{name} held-out speed regressed")
             summary.append({"session": session["id"], "case": name, "median": ratio, "lower": lower})
     return summary
+
+
+def _cuda_accounting(total, entry, budget):
+    prior, current = entry["initial_compute_residency_mib"], entry["final_compute_residency_mib"]
+    if (any(type(value) is not int or value < 0 for frame in (prior, current) for value in frame.values())
+            or any(current.get(pid) != resident for pid, resident in prior.items())
+            or len(current.keys()-prior.keys()) != 1):
+        raise ValueError("CUDA process residency did not remain stable")
+    initial, final = entry["initial"], entry["final"]
+    for frame in (initial, final):
+        if (frame["total"] != budget["device_total_bytes"]
+                or frame["reserved"] != budget["driver_reserved_bytes"]
+                or any(type(frame[key]) is not int or frame[key] < 0 for key in ("used","free"))
+                or frame["used"]+frame["reserved"]+frame["free"] != frame["total"]):
+            raise ValueError("invalid CUDA accounting frame")
+    exclusive = entry["preexisting_subtracted_bytes"]
+    peak = entry["device_peak_bytes"]
+    before = entry["execution_baseline_bytes"]
+    after = entry["completed_device_used_bytes"]
+    if (entry["device_uuid"] != budget["device_uuid"] or exclusive != initial["used"]
+            or not exclusive <= min(before, after) <= max(before, after) <= peak <= initial["total"]-initial["reserved"]
+            or final["used"] < exclusive or abs(final["used"]-after) > 2**20
+            or total != peak-exclusive or entry["measured_peak_increment_bytes"] != peak-before):
+        raise ValueError("CUDA peak does not reconcile with the pre-existing residency and execution baseline")

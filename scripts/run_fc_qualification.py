@@ -9,12 +9,14 @@ import subprocess
 import sys
 
 from NRSS_XRD import get_backend_info
+from NRSS_XRD.cuda_memory import validate_cuda_envelope
 from NRSS_XRD.qualification import package_code_digest, stable_digest
 from NRSS_XRD.qualification_policy import paired_statistics, score_scope
 from NRSS_XRD.qualification_runner import FAMILIES, SESSION_SEEDS, FrozenCampaign
 from NRSS_XRD.qualified_recipes import publish_qualified_recipe
 from qualify_exact_jones import ARMS, CASES, _case
 from qualify_finite_workflows import FAMILIES as FINITE_WORKFLOWS, ROLES, cases as finite_cases
+from cuda_budget_device import make_budget
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -57,6 +59,18 @@ def freeze(args):
     fc, wheel, source = args.fc.resolve(), args.wheel.resolve(), args.source.resolve()
     policy = fc/"inputs/cv/policy/gates.json"
     recorded = _environment(backend)
+    budget = None
+    workspace = None
+    if args.cuda_budget_screen:
+        budget = make_budget(recorded["CUDA_VISIBLE_DEVICES"],args.cuda_budget_bytes)
+        workspace = get(args.cuda_budget_screen.resolve())
+        if workspace["budget"]["device_uuid"] != budget["device_uuid"]:
+            raise ValueError("screen and qualification require the same physical CUDA device")
+        candidates = [row for row in workspace["rows"] if row["tuning"] == workspace["selected"]
+                      and row["arm"] == "compact_batch" and row["screen"]["eligibility_arms_executed"]
+                      and row["peak"].get("cuda_total",budget["budget_bytes"]+1) <= budget["budget_bytes"]]
+        if {row["guard"] for row in candidates} != {0,1,2}:
+            raise ValueError("the selected batch must have a measured peak and a valid screen for every role")
     identity = {"backend": get_backend_info(backend), "environment": recorded,
                 "affinity": sorted(os.sched_getaffinity(0)), "python": sys.executable,
                 "uname": list(os.uname()), "policy": sha(policy)}
@@ -84,15 +98,19 @@ def freeze(args):
         entries.append(args.trace_library.resolve())
     if args.release_science:
         entries.append(args.release_science.resolve())
+    if workspace is not None:
+        entries.append(args.cuda_budget_screen.resolve())
     wheel_sha = sha(wheel)
     primary = next(iter(CASES))
     case_scopes = {}
-    for name in CASES:
+    for name in (() if budget else CASES):
         calc, region = _case(e, name, backend)("direct")
         case_scopes[name] = calc.jones_recipe_scope(region, return_paths=True)
-    scope = case_scopes[primary]
+    scope = case_scopes.get(primary)
     caps = {"host_rss": 2*2**30}
-    if backend == "cupy":
+    if budget:
+        caps.update(dict.fromkeys(("cuda_live","cuda_reserved","cuda_total"),budget["budget_bytes"]))
+    elif backend == "cupy":
         caps.update(dict.fromkeys(("cuda_live", "cuda_reserved"), min(8*2**30, int(identity["initial_free_bytes"]*.65))))
         caps["cuda_total"] = 8*2**30
     stages = []
@@ -104,26 +122,26 @@ def freeze(args):
         stage("E", name, "qualify_exact_jones.py", (e, "result", policy, "--backend", backend, *extra),
               ["result/"+name for name in outputs], needs=needs)
 
-    jones("E-science", (), ["science.json", *[k+".npz" for k in CASES]])
-    for seed in SESSION_SEEDS:
-        jones(f"E-session-{seed}", ("--seed", seed), ["session.json", *[k+".npz" for k in CASES]], needs=["E-science"])
-    memory_stages = []
-    for name in CASES:
-        for arm in range(2):
-            identifier = f"E-memory-{name}-{arm}"
-            memory_stages.append(identifier)
-            options = ["--memory-case", name, "--memory-arm", arm]
-            if backend == "cupy":
-                options.extend(["--trace-library", args.trace_library.resolve()])
-            jones(identifier, options, ["memory.json"], needs=["E-science"])
+    if budget is None:
+        jones("E-science", (), ["science.json", *[k+".npz" for k in CASES]])
+        for seed in SESSION_SEEDS:
+            jones(f"E-session-{seed}", ("--seed", seed), ["session.json", *[k+".npz" for k in CASES]], needs=["E-science"])
+        for name in CASES:
+            for arm in range(2):
+                identifier = f"E-memory-{name}-{arm}"
+                options = ["--memory-case", name, "--memory-arm", arm]
+                if backend == "cupy":
+                    options.extend(["--trace-library", args.trace_library.resolve()])
+                jones(identifier, options, ["memory.json"], needs=["E-science"])
     screens = set(FAMILIES if args.screen_all else args.screen_family or [])
     for name in (family for family in FAMILIES if family in screens and family != "E"):
         stage(name, f"{name}-screen", "qualification_cases.py",
               (e, "result", "--backend", backend, "--family", name, "--samples", 3),
               ["result/screen.json", "result/arrays.npz"])
-    mandatory = [stage["id"] for stage in stages if stage["family"] == "E"]
-    stage("E", "score-replay-E", Path(__file__).name, ("score", args.manifest.resolve()),
-          ["result/decision.json", "result/proof.json"], needs=mandatory)
+    if budget is None:
+        mandatory = [stage["id"] for stage in stages if stage["family"] == "E"]
+        stage("E", "score-replay-E", Path(__file__).name, ("score", args.manifest.resolve()),
+              ["result/decision.json", "result/proof.json"], needs=mandatory)
     plan = dict(family="E", scope=scope, revision=revision, build=wheel_sha, backend=backend,
                 order_seeds=list(SESSION_SEEDS), policy=stable_digest(get(policy)), runtime=stable_digest(identity),
                 workload=stable_digest(list(case_scopes.items())), observable="path Jones", precision="complex128",
@@ -132,10 +150,11 @@ def freeze(args):
                 cases={name: row[0] for name, row in CASES.items()}, memory_cap=caps)
     active = job/"qualified"/wheel_sha/backend/"active.json"
     registry = str(active.relative_to(job))
-    activations = [dict(registry=registry, scope=scope, family="E")]
+    activations = [] if budget else [dict(registry=registry, scope=scope, family="E")]
     workflows = {}
     for family in args.qualify_family or []:
-        sample = finite_cases(family, backend, e)
+        tuning = None if workspace is None else workspace["selected"]
+        sample = finite_cases(family, backend, e, cuda_tuning=tuning)
         names = list(sample)
         if family == "B" and args.born_primary_reflections:
             # The independent 257-reflection scope can qualify separately from the 401-energy screen.
@@ -154,6 +173,12 @@ def freeze(args):
             "cases": dict(zip(names, ROLES, strict=True)), "baseline": baseline,
             "candidate": candidate, "harmonic": family == "R",
         }
+        if budget:
+            provision = dict(budget=budget,peak_bytes=budget["budget_bytes"],
+                             required_free_bytes=budget["budget_bytes"],tuning=tuning)
+            validate_cuda_envelope(provision)
+            workflows[family].update(cuda_memory_budget=budget,cuda_provisional_envelope=provision,
+                                     cuda_tuning=tuning)
         activations.append(dict(registry=registry, scope=primary_scope, family=family))
         cli = (args.manifest.resolve(), "result", "--family", family)
         dependencies = []
@@ -166,8 +191,11 @@ def freeze(args):
             for arm in range(2):
                 mid = f"{family}-memory-{name}-{arm}"
                 options = ("--trace-library", args.trace_library.resolve()) if args.trace_library else ()
+                outputs = ["result/memory.json"]
+                if budget:
+                    outputs.extend(("result/trace/peaks.json","result/trace/device.csv"))
                 stage(family, mid, "qualify_finite_workflows.py",
-                      (*cli, "--case", name, "--arm", arm, *options), ["result/memory.json"])
+                      (*cli, "--case", name, "--arm", arm, *options), outputs)
                 dependencies.append(mid)
         stage(family, f"score-replay-{family}", Path(__file__).name,
               ("score", args.manifest.resolve(), "--family", family),
@@ -175,7 +203,7 @@ def freeze(args):
     put(args.manifest, dict(format=1, implementation=package_code_digest(), interpreter=sys.executable,
                             wheel_sha256=wheel_sha, inputs=[dict(path=str(x), sha256=sha(x)) for x in entries],
                             stages=stages, activations=activations, workflows=workflows,
-                            exact_jones=plan, environment_identity=identity, fc=str(fc), data=str(e),
+                            exact_jones=None if budget else plan, environment_identity=identity, fc=str(fc), data=str(e),
                             execution="isolated rehearsal" if not args.release_science else "candidate qualification",
                             release_science=None if not args.release_science else str(args.release_science.resolve())))
     manifest = FrozenCampaign(args.manifest)
@@ -186,6 +214,7 @@ def score(args):
     manifest = FrozenCampaign(args.manifest)
     family = args.family
     plan = manifest.plan["exact_jones"] if family == "E" else manifest.plan["workflows"][family]
+    budget = plan.get("cuda_memory_budget")
     backend = plan["backend"]
     labels = [plan["baseline"], plan["candidate"]]
     fc = Path(manifest.plan["fc"])
@@ -207,6 +236,8 @@ def score(args):
             case["fallbacks"].extend([["memory", arm["arm"], seen]
                                       for arm in arms for seen in arm.get("observed", []) if seen != arm["arm"]])
             case["peaks"] = {k: [a["peaks"][k] for a in arms] for k in plan["memory_cap"]}
+            if budget:
+                case["cuda_accounting"] = [arm.get("cuda_accounting") for arm in arms]
             med, lower = paired_statistics([r["wall_ms"] for r in case["pairs"]])
             stats.append(dict(seed=seed, case=name, median=med, lower=lower))
         sessions.append(row)
@@ -216,7 +247,10 @@ def score(args):
     target = here/"proof.json"
     put(target, proof)
     production = score_scope(plan, record, get(policy))
-    check = subprocess.run([sys.executable, "-B", str(fc/"policy/recheck.py"), str(target)], capture_output=True, text=True)
+    checker = [str(SCRIPTS/"recheck_cuda_budget.py"),str(target),str(policy)] if budget else [
+        str(fc/"policy/recheck.py"),str(target),
+    ]
+    check = subprocess.run([sys.executable, "-B", *checker], capture_output=True, text=True)
     if check.returncode not in (0, 2):
         raise RuntimeError(check.stderr)
     independent = json.loads(check.stdout)
@@ -234,6 +268,8 @@ def score(args):
         registry = manifest.root/activation["registry"]
         root_env = os.environ.copy()
         receipts = []
+        primary_case, = [name for name, role in plan["cases"].items() if role == "primary"]
+        primary_peak = record["sessions"][0]["cases"][primary_case]["peaks"]
 
         def replay(path, token=None):
             output = here/f"replay-{len(receipts):02}"
@@ -243,7 +279,9 @@ def score(args):
                            str(policy), "--backend", backend, "--replay-case", next(iter(CASES)), "--registry", str(path)]
             else:
                 command = [sys.executable, str(SCRIPTS/"qualify_finite_workflows.py"), str(manifest.manifest), str(output),
-                           "--family", family, "--case", next(iter(plan["cases"])), "--registry", str(path)]
+                           "--family", family, "--case", primary_case, "--registry", str(path)]
+                if budget:
+                    command.extend(("--fallback-pool-limit",str(2*primary_peak["cuda_reserved"][0])))
             subprocess.run(command, env=env, check=True)
             result = get(output/"replay.json")
             limits = dict(get(policy)["ceilings"]["exact"])
@@ -257,8 +295,16 @@ def score(args):
 
         active = get(registry)["active"].get(plan["scope"]) if registry.exists() else None
         if active is None:
+            certificate = dict(verified_gates="passed",plan_digest=stable_digest(plan),evidence_digest=sha(target))
+            if budget:
+                peak = record["sessions"][0]["cases"][primary_case]
+                envelope = dict(budget=budget,peak_bytes=peak["peaks"]["cuda_total"][1],
+                                required_free_bytes=max(1,peak["cuda_accounting"][1]["measured_peak_increment_bytes"]),
+                                tuning=plan["cuda_tuning"])
+                validate_cuda_envelope(envelope)
+                certificate["cuda_memory"] = report["cuda_memory_envelope"] = envelope
             report["publication"] = publish_qualified_recipe(registry, scope=plan["scope"], recipe=plan["candidate"],
-                    certificate=dict(verified_gates="passed", plan_digest=stable_digest(plan), evidence_digest=sha(target)),
+                    certificate=certificate,
                     verify=replay, verify_published=replay)
         else:
             proof_path = registry.parent/f"proof-{active['proof']}.json"
@@ -266,6 +312,8 @@ def score(args):
             if (sha(proof_path) != active["proof"] or evidence["plan_digest"] != stable_digest(plan)
                     or evidence["evidence_digest"] != sha(target) or active["recipe"] != plan["candidate"]):
                 raise ValueError("existing activation differs from the verified proof")
+            if budget:
+                report["cuda_memory_envelope"] = evidence["cuda_memory"]
             report["publication"] = {"reopened_existing": replay(registry)}
         report["fresh_active_readback"] = replay(registry)
     put(here/"decision.json", report)
@@ -286,6 +334,8 @@ def main():
     screen.add_argument("--screen-all", action="store_true")
     screen.add_argument("--screen-family", action="append", choices=[family for family in FAMILIES if family != "E"])
     af.add_argument("--qualify-family", action="append", choices=FINITE_WORKFLOWS)
+    af.add_argument("--cuda-budget-screen", type=Path, help="Select a measured tuning under the initial-free CUDA policy")
+    af.add_argument("--cuda-budget-bytes", type=int, help="Override the default budget of 80 percent of initially free VRAM")
     af.add_argument("--born-primary-reflections", action="store_true",
                     help="place the 257-reflection Born workload first and guard it with the dense energy scan")
     sa = actions.add_parser("score")
@@ -295,6 +345,10 @@ def main():
     if args.mode == "freeze":
         if args.backend == "cupy" and not args.trace_library:
             p.error("a CUDA campaign needs the built CUPTI trace library")
+        if args.cuda_budget_screen and (args.backend != "cupy" or args.qualify_family != ["I"]):
+            p.error("the budget screen currently supplies the physical CUDA pixel integration family")
+        if args.cuda_budget_bytes is not None and args.cuda_budget_screen is None:
+            p.error("--cuda-budget-bytes requires --cuda-budget-screen")
         args.manifest = args.manifest.resolve()
         freeze(args)
     else:

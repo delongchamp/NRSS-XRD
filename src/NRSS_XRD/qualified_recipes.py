@@ -74,7 +74,7 @@ def _readable_generation(path):
             and _hash(path.read_bytes()) == transaction["after"])
 
 
-def qualified_recipe(path, scope, record, *, allowed=_LAYERED, default="direct"):
+def qualified_recipe(path, scope, record, *, allowed=_LAYERED, default="direct", medium=None, tuning=None):
     """Accept one verified build-bound exact route and its local certificate."""
     from .qualification import package_code_digest
 
@@ -102,21 +102,28 @@ def qualified_recipe(path, scope, record, *, allowed=_LAYERED, default="direct")
     # Confirm the entry still names the current on-disk generation.
     if json.loads(path.read_bytes()) != record or not _readable_generation(path):
         return default
+    envelope = certificate.get("cuda_memory")
+    if envelope is not None:
+        from .cuda_memory import cuda_budget_eligible
+
+        if tuning is None or not cuda_budget_eligible(envelope, medium):
+            return default
+        tuning.update(envelope["tuning"])
     return entry["recipe"]
 
 
-def read_workflow_recipe(path, scope, *, allowed, default):
+def read_workflow_recipe(path, scope, *, allowed, default, medium=None, tuning=None):
     """Read an exact certificate for a specific public observable."""
     if path is not None:
         try:
             record = json.loads(Path(path).read_bytes())
-            return qualified_recipe(path, scope, record, allowed=allowed, default=default)
+            return qualified_recipe(path, scope, record, allowed=allowed, default=default, medium=medium, tuning=tuning)
         except (OSError, UnicodeError, AttributeError, TypeError, KeyError, ValueError):
             pass
     return default
 
 
-def stage_qualified_recipes(directory, entries, *, plan_digest, evidence_digest):
+def stage_qualified_recipes(directory, entries, *, plan_digest, evidence_digest, cuda_memory=None):
     """Create a provisional registry for public dispatch timing in a fresh private directory."""
     from .qualification import package_code_digest
 
@@ -124,16 +131,26 @@ def stage_qualified_recipes(directory, entries, *, plan_digest, evidence_digest)
         raise ValueError("provisional entries require approved recipes and exact scopes")
     if not all(_valid_digest(x) for x in (plan_digest, evidence_digest)):
         raise ValueError("staging requires frozen plan and science digests")
+    if cuda_memory is not None:
+        from .cuda_memory import validate_cuda_envelope
+
+        if set(cuda_memory) != set(entries):
+            raise ValueError("memory envelopes must cover all staged scopes")
+        for envelope in cuda_memory.values():
+            validate_cuda_envelope(envelope)
     directory = Path(directory).resolve()
     directory.mkdir(mode=0o700)
     implementation = package_code_digest()
     active = {}
     for scope, recipe in entries.items():
-        proof = _canonical({
+        certificate = {
             "format": _FORMAT, "scope": scope, "recipe": recipe, "implementation": implementation,
             "verified_gates": "provisional", "provisional_directory": str(directory),
             "plan_digest": plan_digest, "evidence_digest": evidence_digest,
-        })
+        }
+        if cuda_memory is not None:
+            certificate["cuda_memory"] = cuda_memory[scope]
+        proof = _canonical(certificate)
         digest = _hash(proof)
         _publish(directory / f"proof-{digest}.json", proof)
         active[scope] = {"recipe": recipe, "proof": digest}
@@ -183,6 +200,10 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify
     from .qualification import _locked, package_code_digest
 
     path = Path(path)
+    if "cuda_memory" in certificate:
+        from .cuda_memory import validate_cuda_envelope
+
+        validate_cuda_envelope(certificate["cuda_memory"])
     if (recipe not in _RECIPES or not _valid_digest(scope) or certificate.get("verified_gates") != "passed"
             or not all(_valid_digest(certificate.get(k)) for k in ("plan_digest", "evidence_digest"))):
         raise ValueError("qualification proof and an exact scope are required")

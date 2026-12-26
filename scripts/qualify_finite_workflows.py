@@ -13,6 +13,7 @@ from NRSS_XRD.qualification import stable_digest
 from NRSS_XRD.qualification_runner import FrozenCampaign, SESSION_SEEDS, paired_order
 from NRSS_XRD.qualified_recipes import stage_qualified_recipes
 from cuda_allocation_trace import DeviceTrace
+from cuda_budget_device import compute_residency, device_memory, trace_charge
 from qualification_cases import comparison
 from qualify_cv import host_peak_rss
 
@@ -21,8 +22,8 @@ FAMILIES = ("B", "M", "R", "H", "I", "W")
 ROLES = ("primary", "held_out", "sentinel")
 
 
-def cases(family, backend, packet):
-    return {f"{family}-{role}": comparison(family, backend, packet, index)
+def cases(family, backend, packet, cuda_tuning=None):
+    return {f"{family}-{role}": comparison(family, backend, packet, index, cuda_tuning=cuda_tuning)
             for index, role in enumerate(ROLES)}
 
 
@@ -96,8 +97,8 @@ def run_session(args, campaign, plan, comparisons):
     output = args.output
     backend = plan["backend"]
     medium = resolve_backend(backend)
-    stage = stage_qualified_recipes(output/"staged", {case.scope: case.names[1] for case in comparisons.values()},
-                                   plan_digest=stable_digest(plan), evidence_digest=campaign.identity)
+    entries = {case.scope: case.names[1] for case in comparisons.values()}
+    stage = stage_recipes(output,plan,campaign,entries)
     os.environ["NRSS_XRD_QUALIFICATION_STAGE"] = str(stage.parent)
     receipt = {"id": f"{backend}-{os.getpid()}-{args.seed}", "seed": args.seed, "cases": {}}
     for name, case in comparisons.items():
@@ -143,28 +144,36 @@ def run_session(args, campaign, plan, comparisons):
     put(output/"session.json", receipt)
 
 
-def memory(args, campaign, plan, case):
+def stage_recipes(output, plan, campaign, entries):
+    provisional = plan.get("cuda_provisional_envelope")
+    envelopes = {scope: provisional for scope in entries} if provisional else None
+    return stage_qualified_recipes(output/"staged",entries,plan_digest=stable_digest(plan),
+                                   evidence_digest=campaign.identity,cuda_memory=envelopes)
+
+
+def memory(args, campaign, plan, case, initial=None, before_processes=None):
     backend = plan["backend"]
     medium = resolve_backend(backend)
     label = case.names[args.arm]
     registry = None
     if args.arm:
-        registry = stage_qualified_recipes(args.output/"staged", {case.scope: label},
-                                           plan_digest=stable_digest(plan), evidence_digest=campaign.identity)
+        registry = stage_recipes(args.output,plan,campaign,{case.scope: label})
         os.environ["NRSS_XRD_QUALIFICATION_STAGE"] = str(registry.parent)
 
     def observe():
         result, _, _ = measure(case, medium, label, registry)
         return result[1]
 
-    actual = [observe()]
+    actual = [] if initial is not None else [observe()]
     values = {}
+    accounting = None
+    measurement_issue = None
     if backend == "cupy":
         cp = medium.xp
         cp.get_default_memory_pool().free_all_blocks()
         with DeviceTrace(args.trace_library, args.output/"trace") as trace:
             trace.mark("baseline")
-            actual.extend(observe() for _ in range(3))
+            actual.extend(observe() for _ in range(4 if initial is not None else 3))
             trace.mark("completed")
         peaks = json.loads((args.output/"trace/peaks.json").read_text())
         total = peaks.get("measured_absolute_cuda_total_bytes")
@@ -172,8 +181,25 @@ def memory(args, campaign, plan, case):
             total = peaks.get("absolute_cuda_total_bytes")
         values.update(cuda_live=peaks["cupy_live_peak_bytes"], cuda_reserved=peaks["pool_reserved_driver_peak_bytes"],
                       cuda_total=total)
+        if initial is not None:
+            uuid = plan["cuda_memory_budget"]["device_uuid"]
+            try:
+                charged = trace_charge(peaks, initial, device_memory(uuid))
+                after_processes = compute_residency(uuid)
+                if (any(after_processes.get(pid) != resident for pid, resident in before_processes.items())
+                        or len(after_processes.keys()-before_processes.keys()) != 1):
+                    raise ValueError("Unstable CUDA process residency during isolated peak measurement")
+                values["cuda_total"] = charged["cuda_total"]
+                accounting = dict(charged["accounting"],device_uuid=uuid,
+                                  initial_compute_residency_mib=before_processes,final_compute_residency_mib=after_processes)
+            except ValueError as error:
+                values["cuda_total"] = None
+                measurement_issue = str(error)
     values["host_rss"] = host_peak_rss()
-    put(args.output/"memory.json", dict(case=args.case, backend=backend, arm=label, observed=actual, peaks=values))
+    receipt = dict(case=args.case,backend=backend,arm=label,observed=actual,peaks=values)
+    if initial is not None:
+        receipt.update(cuda_accounting=accounting,cuda_measurement_issue=measurement_issue)
+    put(args.output/"memory.json",receipt)
 
 
 def replay(args, plan, case):
@@ -188,9 +214,48 @@ def replay(args, plan, case):
     no_proof = case.automatic(None)
     assert result[1] == case.names[1] and different[1] == explicit[1] == no_proof[1] == case.names[0]
     counters = result[2].get("executed_group_tiles") if isinstance(result[2], dict) else None
+    fallback = {}
+    if "cuda_memory_budget" in plan:
+        fallback = verify_cuda_fallback(case,args.registry,plan["scope"],explicit,args.fallback_pool_limit)
     put(args.output/"replay.json", dict(observed_recipe=result[1], reversed_or_shifted_route=different[1],
                                         explicit_route=explicit[1], no_registry=no_proof[1],
-                                        executed_group_tiles=counters, scientific_errors=metrics, signed_errors=signed))
+                                        executed_group_tiles=counters, scientific_errors=metrics, signed_errors=signed,
+                                        **fallback))
+
+
+def verify_cuda_fallback(case, registry, scope, incumbent, pool_limit):
+    from unittest.mock import patch
+
+    import cupy as cp
+    from NRSS_XRD import pixel_integral
+
+    before = registry.read_bytes()
+    active = json.loads(before)["active"][scope]
+    proof = registry.parent/f"proof-{active['proof']}.json"
+    threshold = json.loads(proof.read_bytes())["cuda_memory"]["required_free_bytes"]
+    pool = cp.get_default_memory_pool()
+    original = cp.cuda.runtime.memGetInfo
+    _, capacity = original()
+    with patch.object(cp.cuda.runtime,"memGetInfo",return_value=(threshold-1,capacity)) as available:
+        low = case.automatic(registry)
+    assert available.called
+    cp.cuda.get_current_stream().synchronize()
+    pool.free_all_blocks()
+    prior_limit = pool.get_limit()
+    pool.set_limit(size=pool_limit)
+    try:
+        with patch.object(pixel_integral,"cuda_allocation_failure",wraps=pixel_integral.cuda_allocation_failure) as oom:
+            capped = case.automatic(registry)
+        assert oom.call_count == 1 and isinstance(oom.call_args.args[1],cp.cuda.memory.OutOfMemoryError)
+    finally:
+        pool.set_limit(size=prior_limit)
+    for output in (low,capped):
+        assert output[1] == incumbent[1]
+        np.testing.assert_array_equal(output[0],incumbent[0])
+    assert registry.read_bytes() == before
+    return dict(cuda_fallback=dict(required_free_bytes=threshold,below_threshold_bytes=threshold-1,
+                ineligible_route=low[1],real_pool_oom_route=capped[1],pool_limit_bytes=pool_limit,
+                matches_compact_exactly=True,registry_bytes_preserved=True))
 
 
 def main():
@@ -203,10 +268,15 @@ def main():
     parser.add_argument("--arm", type=int, choices=(0, 1))
     parser.add_argument("--trace-library", type=Path)
     parser.add_argument("--registry", type=Path)
+    parser.add_argument("--fallback-pool-limit", type=int)
     args = parser.parse_args()
     campaign = FrozenCampaign(args.manifest)
     plan = campaign.plan["workflows"][args.family]
-    recipe_cases = cases(args.family, plan["backend"], Path(campaign.plan["data"]))
+    budget = plan.get("cuda_memory_budget")
+    uuid = budget["device_uuid"] if budget and args.arm is not None else None
+    before_processes = compute_residency(uuid) if uuid else None
+    initial = device_memory(uuid) if uuid else None
+    recipe_cases = cases(args.family,plan["backend"],Path(campaign.plan["data"]),cuda_tuning=plan.get("cuda_tuning"))
     for name, case in recipe_cases.items():
         if plan["point_scopes"][name] != case.scope or (plan["baseline"], plan["candidate"]) != case.names:
             raise ValueError(f"physical input or recipe definitions changed for {name}")
@@ -217,7 +287,7 @@ def main():
     elif args.registry:
         replay(args, plan, recipe_cases[args.case])
     else:
-        memory(args, campaign, plan, recipe_cases[args.case])
+        memory(args, campaign, plan, recipe_cases[args.case], initial, before_processes)
 
 
 if __name__ == "__main__":

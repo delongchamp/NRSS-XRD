@@ -389,7 +389,7 @@ def _panel(packet, backend, pitch, guard):
                            cpu_affinity=sorted(os.sched_getaffinity(0))))
 
 
-def _footprint(packet, backend, family, guard):
+def _footprint(packet, backend, family, guard, cuda_tuning=None):
     from NRSS_XRD import LayeredScattering
 
     stack, energy, beam, region, _ = panel_fixture(packet, 172)
@@ -513,8 +513,9 @@ def _footprint(packet, backend, family, guard):
 
     def run(name, registry=None, shifted=False):
         roi = [[True, False, True, True, True, True, True]] if shifted else None
+        tuning = cuda_tuning if name == "compact_batch" and cuda_tuning else {}
         ds = layered_pixel_integral(stack, [energy], beam, panel, [region], recipe=name, backend=backend,
-                                    rtol=5e-8, max_order=33, roi=roi, recipe_registry=registry, **options)
+                                    rtol=5e-8, max_order=33, roi=roi, recipe_registry=registry, **options, **tuning)
         assert np.array_equal(ds.pixel_active, ds.valid)
         selected, counts = _tile_methods(ds)
         return _sample(ds.I_pixel_analyzed.values[0], selected,
@@ -545,7 +546,7 @@ def _footprint(packet, backend, family, guard):
                       amplitude_audit=amplitude_audit)
 
 
-def comparison(family, backend, packet, guard):
+def comparison(family, backend, packet, guard, cuda_tuning=None):
     if family in ("B", "R"):
         return _tensors(packet, backend, family, guard)
     if family == "M":
@@ -556,7 +557,7 @@ def comparison(family, backend, packet, guard):
         return _optical(packet, backend, family, guard)
     if family in ("P172", "P075"):
         return _panel(packet, backend, int(family[1:]), guard)
-    return _footprint(packet, backend, family, guard)
+    return _footprint(packet, backend, family, guard, cuda_tuning)
 
 
 def screen(case, backend, samples):

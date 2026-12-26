@@ -34,4 +34,13 @@ Pass ``--release-science /absolute/release-science.json`` only for a scientifica
 
    "$PY" -m NRSS_XRD.qualification_runner undo /absolute/job/manifest.json
 
+CUDA memory budgets
+-------------------
+
+For CUDA pixel integration, use ``scripts/screen_cuda_budgets.py`` to measure the exact ray-block and workspace sweep on one physical device. Add ``--qualify-family I --cuda-budget-screen /absolute/screen/frontier.json`` to a new CUDA freeze. The default cap is 80% of NVML's free VRAM before the campaign creates its CUDA context. The screen flag ``--budget-bytes`` and freeze flag ``--cuda-budget-bytes`` accept the same explicit positive byte limit up to the initial free VRAM. The frozen contract, tuning, wheel and screen are part of the manifest.
+
+The budget applies to each measured CUDA live, reserved and total peak. Total is device high-water usage less residency present before the measuring process created its context. The total includes the request's context, outputs and non-pool allocations within that one measurement. The host RAM, numerical, statistical and transaction gates continue to apply.
+
+A budget-qualified pixel recipe matches one verified physical request and GPU. The automatic route checks then-current CUDA free memory against its measured incremental peak and applies the frozen ray block and workspace. Insufficient free memory or CUDA allocation exhaustion uses the verified compact route. A fresh request is needed to see an activation or an undo.
+
 Finite optical response sequences fix the propagation stack, laboratory polarization, motif and angular population. ``PreparedAzimuth.run_response_sequence`` takes a base site contrast, a set of tensor edits and one real coefficient row per response. Its power axes are edit, ray, analyzer and incident state. The direct route solves individual edits. The exact angular Gram route forms coherent amplitudes per grain before averaging their powers. A continuous angular density uses independently resolved quadrature.
