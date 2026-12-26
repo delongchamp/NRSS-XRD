@@ -6,6 +6,7 @@ import json
 from multiprocessing import current_process, get_context
 import os
 from pathlib import Path
+from resource import RUSAGE_SELF, getrusage
 from time import perf_counter
 
 import numpy as np
@@ -63,6 +64,7 @@ def _tile(item):
     result = prepared.to_xarray().assign_coords(v=np.arange(lo, hi))
     ready = perf_counter()
     return result, {"pid": os.getpid(), "affinity": sorted(os.sched_getaffinity(0)),
+                    "host_high_water_bytes": getrusage(RUSAGE_SELF).ru_maxrss*1024,
                     "native_wall_s": native_ready-start, "host_copy_and_label_s": ready-native_ready}
 
 
@@ -166,13 +168,14 @@ def main():
                 cp.cuda.runtime.deviceSynchronize()
                 trace.mark("completed host result")
 
-        result, receipt = measure(*params, before=lambda: trace.mark("baseline"), after=after, recipe=args.recipe)
+            result, receipt = measure(*params, before=lambda: trace.mark("baseline"), after=after, recipe=args.recipe)
     else:
         result, receipt = measure(*params, recipe=args.recipe)
     valid = result.valid.values[0]
     omega = result.solid_angle_sr.values[valid]
     channels = result.I_analyzed.values[0, valid]
     receipt["integrated_analyzed"] = np.einsum("r,rcj->cj", omega, channels).tolist()
+    receipt["parent_high_water_bytes"] = getrusage(RUSAGE_SELF).ru_maxrss*1024
     (args.output/"summary.json").write_text(json.dumps(receipt, indent=2)+"\n")
     np.savez(args.output/"aperture.npz", valid=valid, omega=omega, power=channels,
              centers=result.q_lab_xyz.values, corners=result.q_lab_corners_xyz.values,

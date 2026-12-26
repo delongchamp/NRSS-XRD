@@ -30,6 +30,7 @@ class DeviceTrace:
                 self.releases = 0
                 self.raw = {}
                 self.errors = []
+                self.repeated_callbacks = 0
                 self.physical = []
                 self.observe_physical = False
 
@@ -43,15 +44,18 @@ class DeviceTrace:
 
             def malloc_postprocess(self, *, device_id, size, mem_size, mem_ptr, pmem_id):
                 if pmem_id:
-                    key = (device_id, pmem_id)
+                    key = (device_id, mem_ptr, pmem_id)
                     if key in self.live:
-                        self.errors.append("existing pool object identifier")
+                        if self.live[key] != mem_size:
+                            self.errors.append("conflicting size for an existing pool object")
+                        self.repeated_callbacks += 1
+                        return
                     self.live[key] = mem_size
                     self.total += mem_size
                     self.peak = max(self.peak, self.total)
 
             def free_postprocess(self, *, device_id, mem_size, mem_ptr, pmem_id):
-                key = (device_id, pmem_id)
+                key = (device_id, mem_ptr, pmem_id)
                 if key not in self.live or self.live[key] != mem_size:
                     self.errors.append("pool released an unobserved allocation")
                 self.total -= self.live.pop(key, 0)
@@ -108,6 +112,7 @@ class DeviceTrace:
         record.update(
             measurements=self.measurements, cupy_live_peak_bytes=self.hook.peak,
             cupy_frees=self.hook.releases, pool_hook_errors=self.hook.errors,
+            exact_duplicate_pool_callbacks=self.hook.repeated_callbacks,
         )
         record["device_usage_after_pool_allocations"] = self.hook.physical
         event_peak = max((sample["device_used_bytes"] for sample in self.hook.physical), default=0)

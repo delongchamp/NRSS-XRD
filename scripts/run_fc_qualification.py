@@ -72,9 +72,13 @@ def freeze(args):
     if subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"], text=True).strip():
         raise ValueError("freeze the committed source")
     entries = [wheel, source/"uv.lock", policy, fc/"SHA256SUMS", fc/"policy/recheck.py",
-               fc/"inputs/cv/policy/decision.py", e/"SOURCE.sha256", e/"reference/mcneill/P3HT_Dudenko.cif",
-               e/"reference/mcneill/P3HT_Kayunkid.cif", e/"reference/gi/S_anomalous.csv",
-               e/"reference/layer/optics.csv", e/"bulk/pgBTTT_GIRXRD/SHA256SUMS"]
+               fc/"inputs/cv/policy/decision.py", e/"SOURCE.sha256"]
+    for line in (e/"SOURCE.sha256").read_text().splitlines():
+        _, relative = line.split("  ", 1)
+        parts = Path(relative).parts
+        if parts[0] == "reference" or parts[:3] in (
+                ("bulk", "pgBTTT_GIRXRD", "audit"), ("bulk", "pgBTTT_GIRXRD", "tables")):
+            entries.append(e/relative)
     entries.extend(sorted(SCRIPTS.glob("*.py")))
     if args.trace_library:
         entries.append(args.trace_library.resolve())
@@ -112,13 +116,11 @@ def freeze(args):
             if backend == "cupy":
                 options.extend(["--trace-library", args.trace_library.resolve()])
             jones(identifier, options, ["memory.json"], needs=["E-science"])
-    if args.screen_all:
-        for name in FAMILIES:
-            if name == "E":
-                continue
-            stage(name, f"{name}-screen", "qualification_cases.py",
-                  (e, "result", "--backend", backend, "--family", name, "--samples", 3),
-                  ["result/screen.json", "result/arrays.npz"])
+    screens = set(FAMILIES if args.screen_all else args.screen_family or [])
+    for name in (family for family in FAMILIES if family in screens and family != "E"):
+        stage(name, f"{name}-screen", "qualification_cases.py",
+              (e, "result", "--backend", backend, "--family", name, "--samples", 3),
+              ["result/screen.json", "result/arrays.npz"])
     mandatory = [stage["id"] for stage in stages if stage["family"] == "E"]
     stage("E", "score-replay-E", Path(__file__).name, ("score", args.manifest.resolve()),
           ["result/decision.json", "result/proof.json"], needs=mandatory)
@@ -250,11 +252,17 @@ def score(args):
             receipts.append(result)
             return result
 
-        if not registry.exists() or plan["scope"] not in get(registry)["active"]:
+        active = get(registry)["active"].get(plan["scope"]) if registry.exists() else None
+        if active is None:
             report["publication"] = publish_qualified_recipe(registry, scope=plan["scope"], recipe=plan["candidate"],
                     certificate=dict(verified_gates="passed", plan_digest=stable_digest(plan), evidence_digest=sha(target)),
                     verify=replay, verify_published=replay)
         else:
+            proof_path = registry.parent/f"proof-{active['proof']}.json"
+            evidence = get(proof_path)
+            if (sha(proof_path) != active["proof"] or evidence["plan_digest"] != stable_digest(plan)
+                    or evidence["evidence_digest"] != sha(target) or active["recipe"] != plan["candidate"]):
+                raise ValueError("existing activation differs from the verified proof")
             report["publication"] = {"reopened_existing": replay(registry)}
         report["fresh_active_readback"] = replay(registry)
     put(here/"decision.json", report)
@@ -271,7 +279,9 @@ def main():
         af.add_argument("--"+name, type=Path, required=True)
     af.add_argument("--trace-library", type=Path)
     af.add_argument("--release-science", type=Path)
-    af.add_argument("--screen-all", action="store_true")
+    screen = af.add_mutually_exclusive_group()
+    screen.add_argument("--screen-all", action="store_true")
+    screen.add_argument("--screen-family", action="append", choices=[family for family in FAMILIES if family != "E"])
     af.add_argument("--qualify-family", action="append", choices=FINITE_WORKFLOWS)
     sa = actions.add_parser("score")
     sa.add_argument("manifest", type=Path)

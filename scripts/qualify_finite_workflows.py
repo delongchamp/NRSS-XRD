@@ -163,8 +163,11 @@ def memory(args, campaign, plan, case):
             actual.extend(observe() for _ in range(3))
             trace.mark("completed")
         peaks = json.loads((args.output/"trace/peaks.json").read_text())
+        total = peaks.get("measured_absolute_cuda_total_bytes")
+        if total is None and peaks["trace_complete_at_markers"]:
+            total = peaks.get("absolute_cuda_total_bytes")
         values.update(cuda_live=peaks["cupy_live_peak_bytes"], cuda_reserved=peaks["pool_reserved_driver_peak_bytes"],
-                      cuda_total=peaks["measured_absolute_cuda_total_bytes"])
+                      cuda_total=total)
     values["host_rss"] = host_peak_rss()
     put(args.output/"memory.json", dict(case=args.case, backend=backend, arm=label, observed=actual, peaks=values))
 

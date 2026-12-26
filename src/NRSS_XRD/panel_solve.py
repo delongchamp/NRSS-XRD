@@ -195,17 +195,43 @@ def run_panel(plan):
         coords.update(line_coordinates(plan))
         metadata["isolated_lines"] = line_metadata(plan)
         metadata["panel_quadrature_order"] = lines.panel_quadrature_order
+        if lines.panel_rtol is not None:
+            metadata["panel_refinement"] = dict(relative_tolerance=lines.panel_rtol, max_order=lines.panel_max_order)
     metadata["timings_s"]["solve"] = perf_counter() - started
     return DiffractionResult(variables, coords, json.dumps(metadata, sort_keys=True), backend)
 
 
 def _integrate_panel_lines(plan, support, live, solid_angle, fields, density, sample, rotations, available):
     """Integrate outgoing solid angle in planar coordinates inside each pixel."""
+    lines = plan.experiment.lines
+    xp = plan.backend.xp
+    arguments = (plan, support, live, solid_angle, fields, density, sample, rotations, available)
+    order = lines.panel_quadrature_order
+    result = _panel_line_order(order, *arguments)
+    if lines.panel_rtol is None or not np.any(support):
+        return result
+    axes = tuple(range(support.ndim))
+    while order < lines.panel_max_order:
+        order = min(lines.panel_max_order, order + max(1, order//2))
+        finer = _panel_line_order(order, *arguments)
+        left, per_order = result
+        right, finer_per_order = finer
+        peak = xp.max(xp.where(xp.isfinite(right), abs(right), 0.), axis=axes)
+        enough = xp.where(xp.isfinite(right), abs(left-right) <= lines.panel_rtol*peak, True)
+        line_ok = xp.all(abs(per_order-finer_per_order) <= lines.panel_rtol*abs(finer_per_order))
+        if bool(xp.all(enough) & line_ok):
+            return finer
+        result = finer
+    first = np.argwhere(~plan.backend.to_host(enough))
+    location = first[0].tolist() if len(first) else "signed line integral"
+    raise ArithmeticError(f"isolated-line panel integration exhausted order {order} at {location}")
+
+
+def _panel_line_order(order, plan, support, live, solid_angle, fields, density, sample, rotations, available):
     aperture = plan.panel_geometry.aperture
     panel = aperture.panel
     xp = plan.backend.xp
     real = solid_angle.dtype
-    order = plan.experiment.lines.panel_quadrature_order
     node, weight = np.polynomial.legendre.leggauss(order)
     u_node, v_node = np.meshgrid(node, node)
     u_node, v_node = u_node.ravel(), v_node.ravel()

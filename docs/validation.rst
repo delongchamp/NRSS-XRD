@@ -6,3 +6,22 @@ The signed scalar amplitude uses the phase :math:`\exp[-2\pi i (hx+ky+lz)]` for 
 The three-dimensional Debye average weights each intersite cross term by :math:`\sin(qr)/(qr)`. A complex two-site control resolves the interference at intermediate momenta as well as its value at zero. The fixture requires no downloaded inputs.
 
 Use ``uv run --locked pytest -m 'not gpu'`` for the CPU test suite. The packet replay scripts take extracted input and output paths explicitly. A full replay requires the matching hashed study inputs.
+
+Local alpha workflow changes
+----------------------------
+
+The signed isolated-line mode is explicit. Existing finite objects continue
+to add registered site amplitudes coherently. An isolated profile returns an
+independent-domain power density with its units, omitted-volume bound and
+normalization. A panel aperture can be shared with the outgoing-angle sector
+integral. Pass a panel tolerance and maximum order on ``IsolatedLines`` to
+request refinement and an explicit unresolved error.
+
+The ordered layered scan can now keep the physical model, intercepted photon
+weights and detector counts in one labeled result. Set the propagation and
+response explicitly to reproduce a measurement definition. The response acts
+on node-wise footprint integrals before summing the exposures. The reducer
+retains invalid fit flags and raw areas for incompletely measured windows.
+Dynamic elastic corrections use the region's reference q and independently
+specified element weights. The default optical contrast is still the supplied
+pre-subtracted site tensor.

@@ -149,6 +149,35 @@ def continuous(plan, contrast, edits, common, narrow):
     return results
 
 
+def near_null(plan, base, edits, common):
+    angle = np.array([.291])
+    weights = np.ones(1)
+    host = plan.backend.to_host
+    constant = host(signals(plan, base, angle, weights, common))
+    delta = np.stack([host(signals(plan, base+edit, angle, weights, common))-constant for edit in edits], axis=-1)
+    matrix = np.stack((delta.real, delta.imag), axis=-2)
+    determinants = np.linalg.det(matrix)
+    where = np.unravel_index(abs(determinants).argmax(), determinants.shape)
+    reference = constant[where]
+    coeff = np.linalg.solve(matrix[where], -np.array([reference.real, reference.imag]))
+    adjusted = base+coeff[0]*edits[0]+coeff[1]*edits[1]
+    remaining = host(signals(plan, adjusted, angle, weights, common))[where]
+    scale = float(abs(constant).max())
+    assert abs(reference) > 1e-4*scale and abs(remaining) < 2e-12*scale
+    edited = plan.with_response(adjusted)
+    try:
+        direct = host(edited.run(angle, weights=weights, **common).power)
+    finally:
+        edited.release()
+    gram = host(angular_gram(plan, base, edits, angle, weights, common))
+    vector = np.r_[1., coeff]
+    rescued = np.einsum("i,rceij,j->rce", vector, gram, vector).real
+    np.testing.assert_allclose(rescued, direct, atol=2e-12*direct.max(), rtol=4e-11)
+    return dict(index=list(map(int, where)), coefficients=coeff.tolist(), prior_abs_e=float(abs(reference)),
+                remaining_abs_e=float(abs(remaining)), peak_abs_e=scale,
+                gram_signed_residual_e2=(rescued-direct).tolist())
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("packet", type=Path)
@@ -169,6 +198,8 @@ def main():
         plan, contrast, edits, pure, _ = setup(args.packet, args.backend, 2477.6, 11, 96 if args.narrow else 24, cache)
         result = continuous(plan, contrast, edits, pure, args.narrow)
         (args.output/"continuum-edits.json").write_text(json.dumps(result, indent=2, allow_nan=False)+"\n")
+        (args.output/"near-null.json").write_text(json.dumps(
+            near_null(plan, contrast, edits, pure), indent=2, allow_nan=False)+"\n")
         plan.release()
         print("continuous optical edits verified", [(x["coefficients"], x["response"]["proposal_accepted"]) for x in result])
 

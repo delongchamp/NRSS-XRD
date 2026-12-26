@@ -28,6 +28,8 @@ class IsolatedLines:
     total_cells: int | None = None
     hkl: np.ndarray | None = None
     panel_quadrature_order: int = 6
+    panel_rtol: float | None = None
+    panel_max_order: int = 33
 
     def __post_init__(self):
         if not isinstance(self.profile, PeakProfile):
@@ -36,13 +38,18 @@ class IsolatedLines:
         if radius.ndim or radius <= 0:
             raise ValueError("support_Ainv must be positive")
         object.__setattr__(self, "support_Ainv", float(radius))
-        for name in ("cells_per_domain", "total_cells", "panel_quadrature_order"):
+        for name in ("cells_per_domain", "total_cells", "panel_quadrature_order", "panel_max_order"):
             number = getattr(self, name)
             if number is None and name == "total_cells":
                 continue
             if isinstance(number, (bool, np.bool_)) or not isinstance(number, (int, np.integer)) or number < 1:
                 raise ValueError(f"{name} must be a positive integer")
             object.__setattr__(self, name, int(number))
+        if self.panel_rtol is not None:
+            tolerance = real_array(self.panel_rtol, "panel_rtol")
+            if tolerance.ndim or tolerance <= 0 or self.panel_max_order <= self.panel_quadrature_order:
+                raise ValueError("a panel tolerance requires a positive scalar and a larger panel_max_order")
+            object.__setattr__(self, "panel_rtol", float(tolerance))
         if self.total_cells is not None and self.total_cells % self.cells_per_domain:
             raise ValueError("total_cells must contain a whole number of domains")
         if self.hkl is not None:

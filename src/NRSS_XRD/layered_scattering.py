@@ -1,5 +1,6 @@
 """Reciprocal exit fields, coherent site sums and independent depth probes."""
 
+from collections import Counter
 from dataclasses import dataclass, field, fields
 from hashlib import sha256
 from math import fsum
@@ -27,7 +28,7 @@ class ScatteringRegion:
     Each response is a scalar or complex symmetric tensor in reduced electron
     units. The optical mean used for propagation must already be excluded.
     Elastic terms are element-to-site weights multiplying
-    f0(|q|) - f0(elastic_reference_Ainv) in the isotropic tensor component.
+    ``f0(|q|) - f0(elastic_reference_Ainv)`` in the isotropic tensor component.
     """
 
     layer: str
@@ -885,18 +886,27 @@ def layered_panel(
     energy = geometry.energy_eV.values
     base_members = None if callable(members) else tuple(members)
     routes = {}
+    incidents = {}
+    reflectivity = {}
+    remaining = Counter(energy)
     with medium.context():
         analyzer = xp.asarray(transmission)
         all_channels = xp.full((len(energy), len(rays), 2, n_fields), xp.nan)
         specular = xp.empty((len(energy), 2))
         angle_in = np.rad2deg(np.arcsin(np.clip(-beam.k_in[2], 0, 1)))
         for i, energy_eV in enumerate(energy):
-            items = tuple(members(float(energy_eV))) if base_members is None else base_members
+            remaining[energy_eV] -= 1
             allowed = np.flatnonzero(support[i].ravel())
             if not len(allowed):
-                for j, label in enumerate("sp"):
-                    specular[i, j] = stack.solve(energy_eV, angle_in, label, backend=backend, device=device).reflectivity
-            incident = None
+                if energy_eV not in reflectivity:
+                    reflectivity[energy_eV] = xp.stack([
+                        stack.solve(energy_eV, angle_in, label, backend=backend, device=device).reflectivity
+                        for label in "sp"
+                    ])
+                specular[i] = reflectivity[energy_eV]
+                continue
+            items = tuple(members(float(energy_eV))) if base_members is None else base_members
+            incident = incidents.get(energy_eV)
             for start in range(0, len(allowed), ray_block):
                 subset = allowed[start:start+ray_block]
                 if incident is None:
@@ -904,7 +914,9 @@ def layered_panel(
                         stack, energy_eV, beam.k_in, rays[subset], backend=backend, device=device,
                         recipe=recipe, trial_workspace_bytes=trial_workspace_bytes, recipe_registry=recipe_registry,
                     )
-                    specular[i] = xp.stack([mode.reflectivity for mode in solver._modes_in])
+                    if remaining[energy_eV]:
+                        incidents[energy_eV] = incident
+                    reflectivity[energy_eV] = xp.stack([mode.reflectivity for mode in solver._modes_in])
                 else:
                     solver = incident._with_rays(rays[subset])
                 all_channels[i, xp.asarray(subset)] = solver.population(
@@ -912,6 +924,9 @@ def layered_panel(
                 )
                 for route, count in solver.population_recipes.items():
                     routes[route] = routes.get(route, 0) + count
+            specular[i] = reflectivity[energy_eV]
+            if not remaining[energy_eV]:
+                incidents.pop(energy_eV, None)
         analyzed = all_channels.reshape((*live_mask.shape, 2, n_fields))
         total = xp.einsum("...ab,a->...b", analyzed, analyzer)
         live = xp.asarray(live_mask)

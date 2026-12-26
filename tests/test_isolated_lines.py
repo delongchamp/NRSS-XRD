@@ -1,5 +1,7 @@
 """Independent absolute line strengths and two parameterizations of one aperture."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -191,6 +193,19 @@ def test_common_pitch_intersection():
 @pytest.mark.gpu
 def test_common_pitch_intersection_cuda():
     check_pitch_intersection("cupy")
+
+
+def test_isolated_panel_explicit_refinement_and_cap():
+    solve, lines, _, _, _, _, origin, axes, *_ = setup("numpy")
+    panel = DetectorPanel((1, 3), origin, [.172, .172], u_hat=axes[:, 1], v_hat=axes[:, 2])
+    checked = replace(lines, panel_rtol=1e-7, panel_max_order=15)
+    fine = solve(Experiment.fixed_panel(panel, lines=replace(lines, panel_quadrature_order=17),
+                                        f0_mode="as_tabulated")).run()
+    observed = solve(Experiment.fixed_panel(panel, lines=checked, f0_mode="as_tabulated")).run()
+    np.testing.assert_allclose(observed.I_line_analyzed_integral, fine.I_line_analyzed_integral, rtol=1e-8)
+    exhausted = replace(lines, panel_rtol=1e-15, panel_quadrature_order=1, panel_max_order=2)
+    with pytest.raises(ArithmeticError, match="exhausted order 2"):
+        solve(Experiment.fixed_panel(panel, lines=exhausted, f0_mode="as_tabulated")).run()
 
 
 def test_signed_pole_conditional_gauge():

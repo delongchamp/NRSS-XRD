@@ -213,6 +213,10 @@ class FrozenCampaign:
         with _locked(self.root / "campaign") as lock_fd:
             records = {}
             try:
+                if self.plan.get("release_science"):
+                    for path in {self._registry(item) for item in self.plan["activations"]}:
+                        if path.parent.exists():
+                            recover_qualified_recipes(path)
                 for name, stage in self.stages.items():
                     self.verify_inputs()
                     dependencies = {needed: records[needed] for needed in stage["needs"]}
@@ -226,17 +230,27 @@ class FrozenCampaign:
                 raise
         return self.status()
 
+    def _registry(self, item):
+        path = (self.root / item["registry"]).resolve()
+        private = self.root / "qualified" / self.plan["wheel_sha256"]
+        if not path.is_relative_to(private):
+            raise ValueError("activation registry is outside this build namespace")
+        return path
+
     def _undo_locked(self):
         checked = set()
         for item in reversed(self.plan["activations"]):
-            path = (self.root / item["registry"]).resolve()
-            private = self.root / "qualified" / self.plan["wheel_sha256"]
-            if not path.is_relative_to(private):
-                raise ValueError("activation registry is outside this build namespace")
+            path = self._registry(item)
             if path not in checked and path.parent.exists():
                 recover_qualified_recipes(path)
                 checked.add(path)
             if path.exists() and item["scope"] in json.loads(path.read_bytes())["active"]:
+                directory = self.journal / f"score-replay-{item['family']}"
+                current = directory / "current.json"
+                if current.exists():
+                    attempt = json.loads(current.read_bytes())["attempt"]
+                    os.replace(current, directory / f"rolled-back-{attempt:04d}.json")
+                    _sync(directory)
                 restore_qualified_recipe(path, item["scope"])
 
     def undo(self):

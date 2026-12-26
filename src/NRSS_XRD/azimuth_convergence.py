@@ -138,7 +138,7 @@ class PreparedAzimuthQuadrature:
 def _quadrature_identity(prepared):
     p = prepared.plan
     return (p, prepared.region, prepared.backend, p.stack, p.energy_eV, p.k_in, p.k_out,
-            p.valid, p.q_lab_Ainv, p.trial_workspace_bytes, prepared._local,
+            p.valid, p.q_lab_Ainv, p.incoming_basis, p.outgoing_basis, p.trial_workspace_bytes, prepared._local,
             prepared._contrast, prepared._terms, prepared._reference)
 
 

@@ -8,6 +8,8 @@ from NRSS_XRD import (AzimuthConvergenceError, Beam, Crystal, FiniteDomain, Laye
 from NRSS_XRD.backends import resolve_backend
 from NRSS_XRD.harmonics import _normalize_weights
 from NRSS_XRD.lattice_moments import _contract_short_grid, _short_moments
+from NRSS_XRD.qualification import stable_digest
+from NRSS_XRD.qualified_recipes import stage_qualified_recipes
 from test_layers import index_layer
 
 
@@ -238,6 +240,59 @@ def test_response_edit_revalidates_independent_angular_grids(backend):
     finally:
         expected.release()
     assert len(checked.diagnostics["proposal_checks"]) == 3
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_snapshot_rejects_changed_geometry_and_propagation(backend, monkeypatch):
+    solver, grain, response = setup(backend)
+    fields = solver.incoming_basis[[0]].copy()
+    prepared = solver.prepare_azimuth(grain)
+    frozen = prepared.prepare_quadrature(fields=fields)
+    expected = solver.backend.to_host(frozen.run().power)
+    new_stack = LayerStack(Layer("air"), [index_layer("film", 5e-5+3e-6j, thickness_nm=100)], Layer("back"))
+    changes = dict(stack=new_stack, valid=~solver.valid, k_out=solver.k_out[::-1],
+                   q_lab_Ainv=solver.q_lab_Ainv[::-1], incoming_basis=solver.incoming_basis[::-1],
+                   outgoing_basis=solver.outgoing_basis[:, ::-1], trial_workspace_bytes=1024*1024)
+    for attribute, new in changes.items():
+        with monkeypatch.context() as change:
+            change.setattr(solver, attribute, new)
+            with pytest.raises(ValueError, match="plan changed"):
+                frozen.run()
+            with pytest.raises(ValueError, match="plan changed"):
+                frozen.revalidate_response(response)
+    fresh = LayeredScattering(new_stack, solver.energy_eV, solver.k_in, solver.k_out, backend=backend)
+    with fresh.prepare_azimuth(grain) as updated:
+        observed = fresh.backend.to_host(updated.average(fields=fields).power)
+    assert np.nanmax(abs(observed-expected)) > .01*np.nanmax(expected)
+    with pytest.raises(ValueError, match="WRITEABLE"):
+        solver.valid.flags.writeable = True
+    prepared.release()
+    np.testing.assert_array_equal(solver.backend.to_host(frozen.run().power), expected)
+
+
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_response_sequence_uses_exact_scope_with_off_axis_analyzer(backend, tmp_path, monkeypatch):
+    solver, grain, contrast = setup(backend)
+    edits = np.array([.11*contrast, -.23j*contrast])
+    angle = np.linspace(.1, .9, 7)
+    coefficients = [[.1, .7], [.5, -.4]]
+    options = dict(weights=np.arange(1., 8.), fields=solver.incoming_basis,
+                   analyzer_basis=[0., 1., .27])
+    with solver.prepare_azimuth(grain) as plan:
+        scope = plan.response_sequence_scope(angle, contrast, edits, coefficients, **options)
+        digest = stable_digest("physical response sequence test")
+        staged = stage_qualified_recipes(tmp_path/"staged", {scope: "angular_gram"},
+                                         plan_digest=digest, evidence_digest=digest)
+        monkeypatch.setenv("NRSS_XRD_QUALIFICATION_STAGE", str(staged.parent))
+        found = plan.run_response_sequence(angle, contrast, edits, coefficients, recipe="auto",
+                                           recipe_registry=staged, **options)
+        oracle = plan.run_response_sequence(angle, contrast, edits, coefficients, **options)
+        assert found.diagnostics["executed"] == "angular_gram"
+        np.testing.assert_allclose(solver.backend.to_host(found.power), solver.backend.to_host(oracle.power),
+                                   rtol=1e-11, atol=1e-12)
+        changed = plan.run_response_sequence(angle[::-1], contrast, edits, coefficients, recipe="auto",
+                                             recipe_registry=staged, **options)
+        assert changed.diagnostics["executed"] == "direct_edits"
 
 
 @pytest.mark.gpu

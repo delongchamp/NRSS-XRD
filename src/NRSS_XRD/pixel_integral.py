@@ -187,13 +187,15 @@ def layered_pixel_integral(
     resolved = np.zeros(shape, bool)
     axes = np.stack([panel.u_hat, panel.v_hat])
     distance = np.cross(*axes) @ panel.reference_xyz_mm
-    groups = tuple(tuple(members(float(energy))) for energy in energies) if fixed is None else (fixed,) * len(energies)
+    groups = [fixed] * len(energies)
     medium = resolve_backend(backend, device)
     incident = [None] * len(energies)
     routes = {}
     attenuation = [straight_attenuation(stack, energy) if propagation == "straight" else None for energy in energies]
     tested_orders = np.unique([o for o in (1, 2, 3, 5, 9, 17, 25, 33, max_order) if o <= max_order])
     def evaluate(scan, rays):
+        if groups[scan] is None:
+            groups[scan] = tuple(_coherent_regions(group) for group in members(float(energies[scan])))
         if propagation == "dwba":
             if incident[scan] is None:
                 calc = incident[scan] = LayeredScattering(

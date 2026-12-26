@@ -592,14 +592,12 @@ class PreparedAzimuth:
             raise ValueError("each response edit must be symmetric")
         fields = None if fields is None else np.array(fields, copy=True)
         coherency = None if coherency is None else np.array(coherency, copy=True)
-        analyzer_basis = analyzer_reference(analyzer_basis)
+        if analyzer_basis is not None and not isinstance(analyzer_basis, str):
+            analyzer_basis = np.array(analyzer_basis, copy=True)
         prep = self.with_response(base)
         with self.backend.context():
             xp = self.backend.xp
             weights = None if weights is None else xp.array(weights, copy=True)
-            w = _normalize_weights(xp, weights, len(self.plan.valid), len(angles))
-            inc, rev = self._channels(self.plan, fields, coherency, analyzer_basis)
-            options = dict(weights=weights, fields=fields, coherency=coherency, analyzer_basis=analyzer_basis)
             if recipe == "auto":
                 scope = self.response_sequence_scope(
                     angles, base, edits, coefficients, weights=weights, fields=fields,
@@ -608,6 +606,10 @@ class PreparedAzimuth:
                 recipe = read_workflow_recipe(recipe_registry, scope, allowed={"angular_gram"}, default="direct_edits")
             if recipe not in ("direct_edits", "angular_gram"):
                 raise ValueError("unknown response sequence recipe")
+            analyzer_basis = analyzer_reference(analyzer_basis)
+            w = _normalize_weights(xp, weights, len(self.plan.valid), len(angles))
+            inc, rev = self._channels(self.plan, fields, coherency, analyzer_basis)
+            options = dict(weights=weights, fields=fields, coherency=coherency, analyzer_basis=analyzer_basis)
             requested = recipe
             n = len(edits) + 1
             # Paths, projected basis, and the contraction have separate live arrays.

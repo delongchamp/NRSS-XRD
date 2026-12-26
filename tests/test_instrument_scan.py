@@ -118,6 +118,44 @@ def test_scan_detector_halo_cuda(tmp_path):
     _check_instrument("cupy", tmp_path)
 
 
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_scan_matches_incident_photons_and_absorbed_dose_for_s_and_p(backend):
+    illumination, panel, stack, groups, dose, _ = _case(absorbing=True, elastic=True)
+    panel = DetectorPanel((1, 2), (145., 0., 1.5), (.172, .172), u_hat=(0, 1, 0), v_hat=(0, 0, 1))
+    mass = 2e-9
+    absorption = {"s": np.array([.18, .29]), "p": np.array([.31, .51])}
+    results = {}
+    direct_dose = {}
+    for pol in absorption:
+        light = IlluminationSchedule(
+            Beam.grazing(1.2, pol), EnergySchedule([2476.]),
+            angular_offsets_rad=np.deg2rad([[-.4, 0], [.4, 0]]), angular_zero=[0., 0., -1.],
+            weights=[.25, .75], joint_energy_offsets_eV=[-.2, .4],
+        )
+        options = dict(dose, exposure_s=3., absorption_fraction=absorption[pol], irradiated_mass_kg=mass)
+        kwargs = dict(detector_response=DetectorResponse(counts_per_photon_electron2_sr=1.),
+                      analyzer_basis=[0., 1., 0.], pixel_integral=True)
+        incident = prepare_layered_scan(stack, light, panel, groups, dose_options=options, **kwargs)
+        result = incident.run(backend=backend)
+        count = options["photon_flux_hz"]*options["exposure_s"]
+        clipped = np.minimum(1., np.sin(np.deg2rad([.8, 1.6]))/.03)
+        expected = count*clipped*light.weights[0]
+        np.testing.assert_allclose(result.intercepted_weight.values[0], expected, rtol=1e-12)
+        direct_dose[pol] = np.dot(expected*absorption[pol], light.nodes_eV[0])*1.602176634e-19/mass
+        assert result.absorbed_dose_Gy.item() == pytest.approx(direct_dose[pol], rel=1e-12, abs=0.)
+        results[pol] = result
+    np.testing.assert_array_equal(results["s"].incident_weight, results["p"].incident_weight)
+    assert direct_dose["p"] > 1.5*direct_dose["s"]
+    ratio = direct_dose["s"]/direct_dose["p"]
+    matched = prepare_layered_scan(
+        stack, light, panel, groups, dose_options=dict(options, exposure_s=3.*ratio), **kwargs,
+    ).run(backend=backend)
+    assert matched.absorbed_dose_Gy.item() == pytest.approx(direct_dose["s"], rel=1e-12, abs=0.)
+    np.testing.assert_allclose(matched.I_detector, results["p"].I_detector*ratio, rtol=1e-12)
+    np.testing.assert_array_equal(matched.I_node_analyzed_integral_computed,
+                                  results["p"].I_node_analyzed_integral_computed)
+
+
 def _check_elastic_jones(backend):
     illumination, _, stack, groups, _, _ = _case(absorbing=True, elastic=True)
     beam = illumination.beam_at(0, 0)

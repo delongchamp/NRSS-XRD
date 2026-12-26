@@ -134,11 +134,29 @@ def graph(cp, packet):
                 answers[arm] = (result.copy(), time)
             cp.testing.assert_array_equal(answers[0][0], answers[1][0])
             pairs.append([entry[1] for entry in answers])
-        result = call()  # The same stream remains usable after leaving graph execution.
+        tail_count = rays-2
+        tail = cp.empty((tail_count, nz), dtype=cp.complex128)
+        unpack = lambda: kernel(((tail_count*nz+127)//128,), (128,),
+                                (q[:tail_count], pos, kz[:tail_count], depth, np.int32(tail_count), np.int32(nz), tail))
+        unpack()
+        cp.testing.assert_array_equal(tail, result[:tail_count])
+        caught = False
+        stream.begin_capture()
+        try:
+            call()
+            raise RuntimeError("deliberate application exception during capture")
+        except RuntimeError:
+            caught = True
+        finally:
+            stream.end_capture()
+        original = result.copy()
+        call()
+        cp.testing.assert_array_equal(result, original)
         stream.synchronize()
     return {"capture_ms": prepare_ms, "pairs_wall_event_ms": pairs,
             "median_wall_ratio": median(pair[0][0]/pair[1][0] for pair in pairs),
-            "tail_policy": "recapture for different shape or launch normally", "shape": [rays, nz]}
+            "tail_shape": [tail_count, nz], "tail_direct_passed": True,
+            "capture_exception_recovered": caught, "shape": [rays, nz]}
 
 
 def main():
