@@ -94,7 +94,7 @@ def _roll_average(xp, amplitude, pose, basis, fixed, outgoing, fields, density, 
 
 
 def project_tracked(
-    backend, amplitude, geometry, experiment, angles_deg, *, specimen=None, laboratory=None,
+    backend, amplitude, geometry, experiment, angles_deg, *, specimen=None, laboratory=None, roll_method=None,
 ):
     """Return tracked Jones and intensity variables and laboratory coordinates."""
     xp = backend.xp
@@ -114,7 +114,7 @@ def project_tracked(
     density = None if fields is not None else xp.asarray(geometry["coherencies"], dtype=amplitude.dtype)
     averaged = len(experiment.roll_angles_deg) > 1
     args = (xp, amplitude, pose, target, fixed, outgoing, fields, density)
-    use_harmonic = experiment.roll_method == "harmonic" and np.count_nonzero(experiment.roll_weights) > 9
+    use_harmonic = (experiment.roll_method if roll_method is None else roll_method) == "harmonic" and np.count_nonzero(experiment.roll_weights) > 9
     if use_harmonic:
         lab, intensity = _roll_average(*args, geometry["harmonic_angles_deg"], geometry["harmonic_kernel"])
         # The signed quadrature can lose a weak signal to floating-point cancellation.

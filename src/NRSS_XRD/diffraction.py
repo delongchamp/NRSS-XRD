@@ -23,7 +23,8 @@ from .panel_solve import PanelPreparation, prepare_panel, run_panel
 from .isolated_lines import prepare_lines
 from .powder import PowderPreparation, prepare_powder, run_powder
 from .reflections import ReflectionTable
-from .qualification import recipe_scope, selected_contraction
+from .qualification import recipe_scope, selected_contraction, stable_digest
+from .qualified_recipes import read_workflow_recipe
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
 from .tracking import finish_tracking, prepare_tracking, project_tracked
@@ -246,6 +247,7 @@ class PreparedDiffraction:
                     backend, variables["F_crystal"][1], self.tracking_geometry,
                     self.experiment, self.angles_deg,
                     specimen=fixed.get("specimen"), laboratory=fixed.get("lab"),
+                    roll_method=self.options["roll_method"],
                 )
                 variables.update(projected)
                 finish_tracking(xp, variables, tracked_coordinates, self.energies, self.experiment)
@@ -613,7 +615,27 @@ class Diffraction:
             scope = recipe_scope(self.backend, workspace, self.experiment.observable, geometry_digest, response_digest)
         if contraction == "auto":
             contraction = "einsum" if scope is None else selected_contraction(registry, scope)
-        execution_options = MappingProxyType(dict(workspace) | {"contraction": contraction})
+        roll_method = self.experiment.roll_method
+        roll_scope = None
+        if tracking_geometry is not None and registry is not None:
+            domain = self.experiment.domain
+            fixed_geometry = {
+                "lattice": geometry_digest,
+                "rays": _checksum(tracking_geometry["k_out"], tracking_geometry["pose"],
+                                  tracking_geometry["roll_basis"], tracking_geometry["outgoing"],
+                                  tracking_geometry["live"]),
+                "angles": _checksum(angles, self.experiment.roll_angles_deg, self.experiment.roll_weights),
+                "polarization": _checksum(*(tracking_geometry[k] for k in ("fields", "coherencies")
+                                             if tracking_geometry[k] is not None)),
+                "friedel_weight": self.experiment.friedel_weight,
+                "analyzer_transmission": self.experiment.analyzer_weights.tolist(),
+                "domain": None if domain is None else _checksum(domain.repeats, domain.repeat_vectors_A, domain.origin_A),
+                "contraction": contraction,
+            }
+            roll_scope = recipe_scope(self.backend, workspace, "tracked_roll", stable_digest(fixed_geometry), response_digest)
+        if roll_method == "auto":
+            roll_method = read_workflow_recipe(registry, roll_scope, allowed={"harmonic"}, default="explicit")
+        execution_options = MappingProxyType(dict(workspace) | {"contraction": contraction, "roll_method": roll_method})
         key = (
             "direct-phase-v1", self.backend, self._backend.device, self.backend_options["precision"],
             self.backend_options["workspace_bytes"], self.backend_options["phase_cache"], geometry_digest,
@@ -665,6 +687,7 @@ class Diffraction:
             "backend_options": dict(self.backend_options),
             "contraction_selected": contraction,
             "recipe_scope": scope,
+            "roll_recipe_scope": roll_scope,
             "convention": "exp(-i omega t); q=k_out-k_in; exp(-i q.r); f1-i*f2",
             "site_ids": self.crystal.site_ids,
             "assignments": {site: int(key) for site, key in self.assignments.by_site.items()},

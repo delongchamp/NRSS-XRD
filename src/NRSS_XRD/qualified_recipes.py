@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 _FORMAT = "layered-convergence-1"
 _LAYERED = frozenset({"incident_reuse", "compact", "compact_fused"})
-_RECIPES = _LAYERED | {"matmul"}
+_RECIPES = _LAYERED | {"matmul", "harmonic"}
 
 
 def _canonical(record):
@@ -103,6 +103,17 @@ def qualified_recipe(path, scope, record, *, allowed=_LAYERED, default="direct")
     if json.loads(path.read_bytes()) != record or not _readable_generation(path):
         return default
     return entry["recipe"]
+
+
+def read_workflow_recipe(path, scope, *, allowed, default):
+    """Read an exact certificate for a specific public observable."""
+    if path is not None:
+        try:
+            record = json.loads(Path(path).read_bytes())
+            return qualified_recipe(path, scope, record, allowed=allowed, default=default)
+        except (OSError, UnicodeError, AttributeError, TypeError, KeyError, ValueError):
+            pass
+    return default
 
 
 def stage_qualified_recipes(directory, entries, *, plan_digest, evidence_digest):

@@ -126,8 +126,8 @@ class Experiment:
             raise ValueError("f0_mode must be finite_q, forward or as_tabulated")
         if self.solver != "born":
             raise ValueError("solver must be 'born' for direct structure factors")
-        if self.roll_method not in ("explicit", "harmonic"):
-            raise ValueError("roll_method must be explicit or harmonic")
+        if self.roll_method not in ("explicit", "harmonic", "auto"):
+            raise ValueError("roll_method must be explicit, harmonic or auto")
         if self.observable != "track_bragg" and (self.roll_angles_deg is not None or self.roll_weights is not None or self.roll_method != "explicit"):
             raise ValueError("roll quadrature requires a tracked reflection")
         if self.domain is not None and not isinstance(self.domain, FiniteDomain):
@@ -266,6 +266,7 @@ class Experiment:
         Optional azimuths rotate grains about each signed pole in degrees.
         Nonnegative roll masses are normalized before averaging intensities.
         The harmonic method uses nine node evaluations for larger E1 grids.
+        The auto method uses a build-private certificate or explicit rotation.
         ``analyzer_basis`` selects the scattering plane, the sample surface
         or a real laboratory first-axis reference.
         """

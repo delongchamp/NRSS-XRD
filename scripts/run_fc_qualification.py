@@ -77,10 +77,15 @@ def freeze(args):
     entries.extend(sorted(SCRIPTS.glob("*.py")))
     if args.trace_library:
         entries.append(args.trace_library.resolve())
+    if args.release_science:
+        entries.append(args.release_science.resolve())
     wheel_sha = sha(wheel)
     primary = next(iter(CASES))
-    calc, region = _case(e, primary, backend)("direct")
-    scope = calc.jones_recipe_scope(region, return_paths=True)
+    case_scopes = {}
+    for name in CASES:
+        calc, region = _case(e, name, backend)("direct")
+        case_scopes[name] = calc.jones_recipe_scope(region, return_paths=True)
+    scope = case_scopes[primary]
     caps = {"host_rss": 2*2**30}
     if backend == "cupy":
         caps.update(dict.fromkeys(("cuda_live", "cuda_reserved"), min(8*2**30, int(identity["initial_free_bytes"]*.65))))
@@ -118,7 +123,7 @@ def freeze(args):
           ["result/decision.json", "result/proof.json"], needs=mandatory)
     plan = dict(family="E", scope=scope, revision=revision, build=wheel_sha, backend=backend,
                 order_seeds=list(SESSION_SEEDS), policy=stable_digest(get(policy)), runtime=stable_digest(identity),
-                workload=stable_digest(CASES), observable="path Jones", precision="complex128",
+                workload=stable_digest(list(case_scopes.items())), observable="path Jones", precision="complex128",
                 contract="exact", harmonic=False, explicit_sampling=False,
                 boundary="prepared path Jones to synchronized host", baseline=ARMS[0], candidate=ARMS[1],
                 cases={name: row[0] for name, row in CASES.items()}, memory_cap=caps)
