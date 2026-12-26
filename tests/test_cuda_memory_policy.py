@@ -1,5 +1,7 @@
 from copy import deepcopy
+from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
+import json
 from pathlib import Path
 
 from NRSS_XRD.qualification import stable_digest
@@ -85,8 +87,7 @@ def test_budget_changes_only_cuda_memory_gates():
                 trial["peaks"]["cuda_total"][arm] = total
                 entry = trial["cuda_accounting"][arm] = dict(accounting(total), cold_trace_baseline_bytes=40)
                 path = stable_digest((session_index, case_index, arm))
-                source = dict(mode="shared_dedicated_attempt", receipt=path, peaks_sha256="a"*64, device_sha256="b"*64)
-                sources.append(source)
+                trace_csv = f"# marker,1,baseline\n2,1,3,16384,{total-20},2,0,0,0,0,1,\n# marker,3,completed\n"
                 trace = dict(
                     invalid_or_dropped=[], pool_hook_errors=[], async_event_count=0, async_pool_reserved_high_bytes=0,
                     measurements=dict(baseline=dict(device_used_bytes=40),
@@ -96,9 +97,14 @@ def test_budget_changes_only_cuda_memory_gates():
                     cupy_live_peak_bytes=trial["peaks"]["cuda_live"][arm],
                     pool_reserved_driver_peak_bytes=trial["peaks"]["cuda_reserved"][arm],
                     device_bytes_at_end=total-20, known_device_peak_bytes=total-20,
+                    markers=dict(baseline=dict(known_device_bytes=0), completed=dict(known_device_bytes=total-20)),
                 )
+                source = dict(mode="shared_dedicated_attempt", receipt=path,
+                              peaks_sha256=sha256((json.dumps(trace, sort_keys=True, indent=2)+"\n").encode()).hexdigest(),
+                              device_sha256=sha256(trace_csv.encode()).hexdigest())
+                sources.append(source)
                 assert entry["device_peak_bytes"] == total+20
-                raw[path] = dict(trace=trace, evidence=source, process=2)
+                raw[path] = dict(trace=trace, evidence=source, process=2, device_csv=trace_csv)
     v2_record["cuda_memory_envelope"] = dict(v2_plan["cuda_provisional_envelope"],
                                             peak_bytes=700, required_free_bytes=680)
     assert score_scope(v2_plan,v2_record,rules) == independent.evaluate(v2_plan,v2_record,rules)

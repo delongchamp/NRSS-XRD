@@ -78,13 +78,16 @@ def independently_replay_trace(case, arm, raw, account):
     require(evidence["evidence"] == reference and str(evidence["process"]) in account["final_compute_residency_mib"],
             "trace process")
     require(not observed["invalid_or_dropped"] and not observed["pool_hook_errors"], "complete CUDA event coverage")
+    raw_device_log = evidence["device_csv"]
+    require(hashlib.sha256(raw_device_log.encode()).hexdigest() == reference["device_sha256"]
+            and hashlib.sha256((json.dumps(observed, indent=2, sort_keys=True)+"\n").encode()).hexdigest()
+            == reference["peaks_sha256"], "exact dedicated trace bytes")
+    device_bound_from_log(raw_device_log, evidence["process"], observed)
     start = observed["measurements"]["baseline"]["device_used_bytes"]
     stop = observed["measurements"]["completed"]["device_used_bytes"]
     samples = observed["device_usage_after_pool_allocations"]
     counters = [start]+[item["device_used_bytes"] for item in samples]+[stop]
     events = observed["device_lifetimes_after_baseline"]
-    for command, _, _, size in events:
-        require(command in (1, 2) and type(size) is int and size > 0, "valid allocation event")
     require(account["lifetime_allocations"] == sum(row[0] == 1 for row in events)
             and account["lifetime_releases"] == sum(row[0] == 2 for row in events)
             and account["physical_samples"] == len(counters), "actual event counts")
@@ -109,6 +112,49 @@ def independently_replay_trace(case, arm, raw, account):
         require(all(tuple(row[1:]) in sampled for row in events), "all pool events were independently sampled")
         bound = max(counters)
     require(bound >= max(counters) and bound == account["device_peak_bytes"], "raw trace reproduces device peak")
+
+
+def device_bound_from_log(contents, process, declared):
+    timeline = []
+    for line in contents.splitlines():
+        columns = line.split(",")
+        entry = columns[0]
+        if entry == "# marker":
+            timeline.append((int(columns[1]), columns[2]))
+        elif entry in ("# driver_pool", "ns") or columns == ["# dropped", "0", "0"]:
+            continue
+        else:
+            values = list(map(int, columns[:10]))
+            if values[2] in (3, 4, 5, 6, 7):
+                timeline.append((values[0], values[1:]))
+    blocks = {}
+    markers = []
+    events = []
+    in_use = maximum = 0
+    for timestamp, item in sorted(timeline, key=lambda row: row[0]):
+        require(timestamp > 0, "valid CUDA event timestamp")
+        if isinstance(item, str):
+            markers.append(item)
+            require(declared["markers"][item]["known_device_bytes"] == in_use, "replayed marker")
+        else:
+            command, _, address, size, owner, device, context, _, asynchronous = item
+            require(owner == process and device == 0 and asynchronous == 0 and command in (1, 2),
+                    "synchronous trace of measured process")
+            location = (context, address)
+            if command == 2:
+                in_use -= blocks.pop(location)
+            else:
+                require(address > 0 and size > 0 and location not in blocks, "nonoverlapping CUDA lifetime")
+                blocks[location] = size
+                in_use += size
+                maximum = max(maximum, in_use)
+            if "baseline" in markers:
+                events.append([command, device, address, size])
+    require(markers in (["baseline", "completed"], ["baseline", "dispatch", "completed"])
+            and set(markers) == set(declared["markers"]), "CUDA marker ordering")
+    require(events == declared["device_lifetimes_after_baseline"]
+            and maximum == declared["known_device_peak_bytes"] and in_use == declared["device_bytes_at_end"],
+            "recomputed CUDA lifetimes and high water")
 
 
 def score(plan, record, rules):

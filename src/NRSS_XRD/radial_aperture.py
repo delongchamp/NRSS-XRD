@@ -10,7 +10,7 @@ from .line_aperture import _gauss
 
 @dataclass(frozen=True, slots=True, eq=False)
 class RadialAperture:
-    """An inclusive interval in |q| in angular Å⁻¹ before detector response.
+    """An inclusive interval in the magnitude of q in angular Å⁻¹ before detector response.
 
     Moving windows use each incident energy and direction. To hold the
     detector acceptance fixed, supply both reference_energy_eV and

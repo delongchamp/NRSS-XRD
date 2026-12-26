@@ -109,7 +109,7 @@ def sweep(args):
     )),key=lambda row: (*cost(row),row["tuning"].get("trial_workspace_bytes", 0)))
     fastest = cost(frontier[0])[0] if frontier else None
     finalists = sorted((row for row in frontier if cost(row)[0] <= 1.03*fastest
-                        and cost(row)[0] < row["screen"]["median_wall_ms"][0]),
+                        and row["screen"]["median_wall_ms"][0]/cost(row)[0] >= 1.05),
                        key=lambda row: (cost(row)[1], cost(row)[0], row["tuning"].get("trial_workspace_bytes", 0)))
     selected = None
     for finalist in finalists:
@@ -124,7 +124,7 @@ def sweep(args):
         break
     write(args.output/"frontier.json",dict(family=args.family, budget=budget, rows=rows, frontier=frontier,
                                          selected=selected, candidate_arm=None if not frontier else frontier[0]["arm"],
-                                         selection_rule="lowest measured total within 3% of fastest and faster than incumbent, all roles within budget"))
+                                         selection_rule="lowest measured total within 3% of fastest, at least 1.05 times faster than incumbent, all roles within budget"))
 
 
 if __name__ == "__main__":

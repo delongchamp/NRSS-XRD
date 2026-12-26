@@ -70,7 +70,7 @@ signed contribution and the total covered solid angle at matched physical
 acceptance. Panel integrals retain per-order totals across the live mask.
 
 Continuous out-of-plane powder
------------------------------
+------------------------------
 
 :class:`NRSS_XRD.LayeredPowder` uses a fixed laboratory beam and detector
 rays with one ordered coherent region group per photon energy. An

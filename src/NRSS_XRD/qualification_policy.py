@@ -1,5 +1,8 @@
 """Numerical adjudication of independently checked exact and sampled races."""
 
+import csv
+from hashlib import sha256
+import json
 import random
 from math import isfinite
 from statistics import median
@@ -187,6 +190,11 @@ def _validate_peak_trace(case, arm, accounting, traces):
         raise ValueError("CUDA trace process identity changed")
     if trace["invalid_or_dropped"] or trace["pool_hook_errors"]:
         raise ValueError("CUDA trace dropped or rejected allocation events")
+    csv_text = evidence["device_csv"]
+    if (sha256(csv_text.encode()).hexdigest() != receipt["device_sha256"]
+            or sha256((json.dumps(trace, sort_keys=True, indent=2)+"\n").encode()).hexdigest() != receipt["peaks_sha256"]):
+        raise ValueError("CUDA trace bytes differ from the dedicated attempt")
+    _device_lifetimes(csv_text, evidence["process"], trace)
     measurements = trace["measurements"]
     snapshots = [measurements["baseline"]["device_used_bytes"],
                  *[r["device_used_bytes"] for r in trace["device_usage_after_pool_allocations"]],
@@ -194,8 +202,7 @@ def _validate_peak_trace(case, arm, accounting, traces):
     events = trace["device_lifetimes_after_baseline"]
     allocate = sum(r[0] == 1 for r in events)
     release = sum(r[0] == 2 for r in events)
-    if (any(r[0] not in (1, 2) or r[3] <= 0 for r in events)
-            or (allocate, release, len(snapshots)) != tuple(accounting[key] for key in (
+    if ((allocate, release, len(snapshots)) != tuple(accounting[key] for key in (
                 "lifetime_allocations", "lifetime_releases", "physical_samples"))):
         raise ValueError("CUDA lifetime rows disagree with accountable events")
     if (case["peaks"]["cuda_live"][arm] != trace["cupy_live_peak_bytes"]
@@ -225,3 +232,46 @@ def _validate_peak_trace(case, arm, accounting, traces):
         recomputed = start+trace["known_device_peak_bytes"]
     if recomputed != accounting["device_peak_bytes"] or recomputed < max(snapshots):
         raise ValueError("raw CUDA trace does not reproduce the accounted peak")
+
+
+def _device_lifetimes(csv_text, process, trace):
+    entries = []
+    for row in csv.reader(csv_text.splitlines()):
+        if row[0] == "ns":
+            continue
+        if row[0] == "# marker":
+            entries.append((int(row[1]), row[2], None))
+            continue
+        if row[0] == "# driver_pool" or row == ["# dropped", "0", "0"]:
+            continue
+        stamp, op, kind, address, size, pid, device, context, _, asynchronous = map(int, row[:10])
+        if kind in (3, 4, 5, 6, 7):
+            if stamp <= 0 or op not in (1, 2) or pid != process or device != 0 or asynchronous != 0:
+                raise ValueError("CUDA event is outside the measured synchronous device process")
+            entries.append((stamp, None, (op, device, context, address, size)))
+    active = {}
+    baseline_events, markers = [], {}
+    known = high = 0
+    for _, marker, event in sorted(entries, key=lambda item: item[0]):
+        if marker is not None:
+            if marker in markers:
+                raise ValueError("duplicate CUDA trace marker")
+            markers[marker] = known
+            continue
+        op, device, context, address, size = event
+        key = context, address
+        if op == 1:
+            if key in active or address <= 0 or size <= 0:
+                raise ValueError("invalid CUDA allocation lifetime")
+            active[key] = size
+            known += size
+        else:
+            known -= active.pop(key)
+        high = max(high, known)
+        if "baseline" in markers:
+            baseline_events.append([op, device, address, size])
+    if (markers != {name: data["known_device_bytes"] for name, data in trace["markers"].items()}
+            or list(markers) not in (["baseline", "completed"], ["baseline", "dispatch", "completed"])
+            or baseline_events != trace["device_lifetimes_after_baseline"]
+            or (known, high) != (trace["device_bytes_at_end"], trace["known_device_peak_bytes"])):
+        raise ValueError("raw CUDA lifetimes differ from recorded markers and high water")

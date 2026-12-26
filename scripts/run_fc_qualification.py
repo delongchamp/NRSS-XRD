@@ -318,6 +318,7 @@ def score(args):
                     receipt = dict(mode="shared_dedicated_attempt", receipt=sha(directory/"memory.json"),
                                    peaks_sha256=sha(trace_path/"peaks.json"), device_sha256=sha(trace_path/"device.csv"))
                     raw_traces[receipt["receipt"]] = dict(trace=get(trace_path/"peaks.json"), evidence=receipt,
+                                                         device_csv=(trace_path/"device.csv").read_text(),
                                                          process=arm.get("process"))
                     sources.append(receipt)
                 case["cuda_peak_source"] = sources
