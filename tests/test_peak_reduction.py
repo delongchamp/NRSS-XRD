@@ -64,3 +64,31 @@ def test_peak_profile_masks_noise_overlap_and_flat():
     missing = reduce_peak_profile(edges, y, valid=valid, fixed_window_Ainv=[4, 5])
     assert missing.attrs["fit_status"] == "insufficient_degrees_of_freedom"
     assert np.isnan(missing.observed_area).all()
+
+
+@pytest.mark.parametrize("supply_variance", [False, True])
+def test_peak_fit_units_preserve_signal_estimates_and_uncertainties(supply_variance):
+    edges = np.linspace(-.7, .8, 451)
+    edges[1:-1] += .0004*np.sin(np.arange(1, 450))
+    noise = np.random.default_rng(4510).normal(0, .0008, len(edges)-1)
+    profile = gaussian(edges, 9.7, .24, .036) + .51*np.diff(edges) + noise
+    baseline = reduce_peak_profile(edges, profile, variance=np.full_like(profile, .0008**2) if supply_variance else None)
+    for scale in (1e-12, 1e12):
+        variance = np.full_like(profile, (.0008*scale)**2) if supply_variance else None
+        fit = reduce_peak_profile(edges, profile*scale, variance=variance)
+        assert fit.attrs["fit_status"] == baseline.attrs["fit_status"] == "resolved"
+        units = np.array([scale, 1., 1., scale, scale, scale])
+        np.testing.assert_allclose(fit.parameter_value/units, baseline.parameter_value, rtol=2e-8, atol=2e-10)
+        np.testing.assert_allclose(fit.parameter_se/units, baseline.parameter_se, rtol=2e-8, atol=2e-10)
+        np.testing.assert_allclose(fit.fitted_integrated/scale, baseline.fitted_integrated, rtol=2e-8, atol=2e-10)
+        np.testing.assert_allclose(fit.signed_residual/scale, baseline.signed_residual, rtol=2e-8, atol=2e-10)
+
+
+def test_width_support_is_geometric_across_bin_refinement():
+    for n in (200, 400, 801):
+        edges = np.linspace(-1., 1., n+1)
+        result = reduce_peak_profile(edges, gaussian(edges, 9.7, 0., .1)+.4*np.diff(edges))
+        assert result.attrs["fit_status"] == "resolved"
+    edges = np.linspace(-1., 1., 13)
+    result = reduce_peak_profile(edges, gaussian(edges, 9.7, .021, .025)+.4*np.diff(edges))
+    assert result.attrs["fit_status"] in ("unresolved_width", "singular")

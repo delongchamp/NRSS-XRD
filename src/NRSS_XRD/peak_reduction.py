@@ -29,8 +29,9 @@ def reduce_peak_profile(q_edges_Ainv, integrated, *, variance=None, valid=None, 
     density within a bin. Fit bins must be fully inside the fit window.
     A Gaussian and an affine background are integrated over their actual
     edges. With no variance, the fit assumes constant bin-integral variance
-    estimated from residuals. Model area includes tails. Fitted accepted area
-    excludes masked bins. Flags describe unsupported full-peak inference.
+    estimated from residuals. Fit conditioning is independent of intensity
+    units. Model area includes tails and fitted accepted area excludes masked
+    bins. Width resolution depends on physical bin support across the FWHM.
     """
     import xarray as xr
 
@@ -86,30 +87,44 @@ def reduce_peak_profile(q_edges_Ainv, integrated, *, variance=None, valid=None, 
         status = "unresolved_overlap"
     elif selected.sum() > 5:
         lo, hi = (left[selected]-origin)/span, (right[selected]-origin)/span
-        observed = y[selected]
-        sigma_y = np.ones(len(lo)) if measurement is None else np.sqrt(measurement[selected])
+        scale = max(np.max(abs(y[selected])), np.finfo(float).tiny)
+        observed = y[selected]/scale
+        std = np.ones(len(lo)) if measurement is None else np.sqrt(measurement[selected])
+        reference_std = std.min()
+        relative_weight = reference_std/std
         basis = np.stack((hi-lo, (hi-lo)*(hi+lo)/2), axis=-1)
-        base, *_ = np.linalg.lstsq(basis/sigma_y[:, None], observed/sigma_y, rcond=None)
+        base, *_ = np.linalg.lstsq(basis*relative_weight[:, None], observed*relative_weight, rcond=None)
         excess = observed-basis @ base
-        scale = max(np.max(abs(observed)), np.finfo(float).tiny)
-        if np.max(abs(excess)) <= 256*np.finfo(float).eps*scale:
+        if np.max(abs(excess)) <= 256*np.finfo(float).eps*np.max(abs(observed)):
             status = "vanished_peak"
         else:
             anchor = int(np.argmax(excess/(hi-lo)))
             sigma_min = max(1e-9, .04*np.min(hi-lo))
-            start = [max(scale, np.sum(np.maximum(excess, 0))), (lo[anchor]+hi[anchor])/2, .2, *base]
+            start = [max(1., np.sum(np.maximum(excess, 0))), (lo[anchor]+hi[anchor])/2, .2, *base]
 
             def model(p):
                 return p[0]*_normal_mass(lo, hi, p[1], p[2]) + basis @ p[3:]
 
-            opt = least_squares(lambda p: (model(p)-observed)/sigma_y, start, x_scale="jac",
-                                bounds=([0., -1., sigma_min, -np.inf, -np.inf], [np.inf, 1., 3., np.inf, np.inf]))
+            def jacobian(p):
+                area, center, width = p[:3]
+                a, b = (lo-center)/width, (hi-center)/width
+                fa, fb = np.exp(-.5*np.stack((a, b))**2)/np.sqrt(2*np.pi)
+                return relative_weight[:, None]*np.column_stack((
+                    _normal_mass(lo, hi, center, width), area*(fa-fb)/width,
+                    area*(a*fa-b*fb)/width, basis,
+                ))
+
+            opt = least_squares(
+                lambda p: (model(p)-observed)*relative_weight, start, jac=jacobian, x_scale="jac",
+                bounds=([0., -1., sigma_min, -np.inf, -np.inf], [np.inf, 1., 3., np.inf, np.inf]),
+                ftol=1e-12, gtol=1e-12, xtol=1e-12,
+            )
             mass, mu, sigma, offset, slope = opt.x
             height = mass/(np.sqrt(2*np.pi)*sigma*span)
             factor = np.sqrt(8*np.log(2))
-            estimates[:] = mass, origin+mu*span, sigma*span*factor, height, offset/span, slope/span**2
-            accepted = mass*_normal_mass(lo, hi, mu, sigma).sum()
-            prediction[selected] = model(opt.x)
+            estimates[:] = mass*scale, origin+mu*span, sigma*span*factor, height*scale, offset*scale/span, slope*scale/span**2
+            accepted = mass*scale*_normal_mass(lo, hi, mu, sigma).sum()
+            prediction[selected] = model(opt.x)*scale
             _, singular, vectors = np.linalg.svd(opt.jac, full_matrices=False)
             if not opt.success:
                 status = "optimizer_failed"
@@ -119,15 +134,18 @@ def reduce_peak_profile(q_edges_Ainv, integrated, *, variance=None, valid=None, 
                 transform = np.zeros((6, 5))
                 transform[[0, 1, 2, 4, 5], range(5)] = [1., span, span*factor, 1/span, 1/span**2]
                 transform[3, [0, 2]] = [1/(np.sqrt(2*np.pi)*sigma*span), -height/sigma]
-                cov_scale = 1. if measurement is not None else opt.fun @ opt.fun/(len(lo)-5)
-                uncertainty[:] = np.sqrt(cov_scale*np.sum((transform @ vectors.T / singular)**2, axis=-1))
-                if mass <= 2*uncertainty[0]:
+                residual_scale = (reference_std/scale if measurement is not None
+                                  else np.linalg.norm(opt.fun)/np.sqrt(len(lo)-5))
+                uncertainty[:] = residual_scale*np.linalg.norm(transform @ vectors.T / singular, axis=-1)
+                uncertainty[[0, 3, 4, 5]] *= scale
+                fwhm = sigma*factor
+                core = np.maximum(0., np.minimum(hi, mu+fwhm/2)-np.maximum(lo, mu-fwhm/2))
+                if estimates[0] <= 2*uncertainty[0]:
                     status = "vanished_peak"
-                elif sigma <= 1.1*sigma_min or (np.count_nonzero(_normal_mass(lo, hi, mu, sigma) > .02) < 3
-                                                and accepted >= .999*mass):
+                elif sigma <= 1.1*sigma_min or (core.max() > .5*fwhm and accepted >= .999*estimates[0]):
                     status = "unresolved_width"
                 else:
-                    status = "truncated" if accepted < .999*mass else "resolved"
+                    status = "truncated" if accepted < .999*estimates[0] else "resolved"
     return xr.Dataset(
         {
             "integrated": ("q_bin", y), "valid": ("q_bin", use), "fit_support": ("q_bin", selected),

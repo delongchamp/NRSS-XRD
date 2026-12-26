@@ -195,8 +195,11 @@ scan order. Node averaging runs on the host after native scattering.
 ``reduce_peak_profile`` consumes a physical signed linecut as an array of
 bin-integrated values. Fixed and predicted-center apertures return clipped
 observed areas. A local Gaussian with affine background returns a separate
-model area, centroid, FWHM, height and uncertainty. Report truncation and
-overlap flags with the estimated areas. Lesson 12 shows the preflight,
+model area, centroid, FWHM, height and uncertainty. The fitted status checks
+sampling across the observed peak core. Positive rescaling of all measured
+bin integrals and their associated standard deviations preserves centroid,
+FWHM and fit status. Report truncation and overlap flags with the estimated
+areas. Lesson 12 shows the preflight,
 ordered scan and peak fit from an installed wheel.
 
 ``PreparedAzimuth.prepare_quadrature`` freezes the accepted weights and
