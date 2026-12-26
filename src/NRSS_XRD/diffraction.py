@@ -20,7 +20,9 @@ from .domains import shape_amplitude
 from .experiments import Beam, Experiment, Texture
 from .optics import OpticalConstants, _it92_coefficients
 from .panel_solve import PanelPreparation, prepare_panel, run_panel
+from .isolated_lines import prepare_lines
 from .powder import PowderPreparation, prepare_powder, run_powder
+from .reflections import ReflectionTable
 from .qualification import recipe_scope, selected_contraction
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
@@ -185,6 +187,7 @@ class PreparedDiffraction:
     scalar_groups: tuple | None
     panel_geometry: PanelPreparation | None
     powder_geometry: PowderPreparation | None
+    reflections: ReflectionTable | None
     _direct_inputs: DirectInputs
 
     def run(self):
@@ -564,6 +567,9 @@ class Diffraction:
             if self.crystal.cell_A is None:
                 raise ValueError("experiment.hkl requires crystal.cell_A")
             q_xyz = frozen(reciprocal_vectors(self.crystal.cell_A, self.experiment.signed_hkl))
+        reflections = None if self.experiment.lines is None else prepare_lines(
+            self.crystal, self.experiment, q_xyz, energies,
+        )
         factors, frame_factors = self._sample_factors(energies)
         factors = frozen(factors)
         if frame_factors and self.experiment.observable not in ("track_bragg", "fixed_panel", "powder"):
@@ -684,7 +690,7 @@ class Diffraction:
         self._prepared = PreparedDiffraction(
             self.crystal, self.experiment, self.beam, self.texture, energies, angles, q_xyz, factors,
             self._backend, execution_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases,
-            frame_factors, displacement, scalar_groups, panel_geometry, powder_geometry, direct,
+            frame_factors, displacement, scalar_groups, panel_geometry, powder_geometry, reflections, direct,
         )
         return self._prepared
 

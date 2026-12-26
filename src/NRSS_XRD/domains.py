@@ -89,16 +89,7 @@ class PeakProfile:
         q = real_array(delta_q_xyz, "delta_q_xyz")
         if q.ndim == 0 or q.shape[-1] != 3:
             raise ValueError("delta_q_xyz must end in three Cartesian components")
-        principal = q @ self.rotation
-        fraction = self.lorentzian_fraction
-        result = np.zeros(q.shape[:-1])
-        if fraction < 1:
-            sigma = self.fwhm_Ainv / np.sqrt(8 * np.log(2))
-            result += (1 - fraction) * np.prod(np.exp(-0.5 * (principal / sigma)**2) / (np.sqrt(2 * np.pi) * sigma), axis=-1)
-        if fraction > 0:
-            halfwidth = self.fwhm_Ainv / 2
-            result += fraction * np.prod(1 / (np.pi * halfwidth * (1 + (principal / halfwidth)**2)), axis=-1)
-        return result
+        return profile_density(np, q @ self.rotation, self.fwhm_Ainv, self.lorentzian_fraction)
 
     def bin_mass(self, x_edges, y_edges, z_edges):
         """Integrate principal-axis bins with finite-range tails left unnormalized."""
@@ -158,6 +149,20 @@ class PeakProfile:
             except (ArithmeticError, RuntimeError) as exc:
                 raise RuntimeError(f"reciprocal bin {idx} did not resolve at the requested tolerance: {exc}") from exc
         return result
+
+
+def profile_density(xp, principal, fwhm, fraction):
+    """Evaluate normalized profile products on a native array backend."""
+    result = xp.zeros(principal.shape[:-1], dtype=principal.dtype)
+    if fraction < 1:
+        sigma = fwhm / np.sqrt(8 * np.log(2))
+        result += (1 - fraction) * xp.prod(
+            xp.exp(-0.5 * (principal / sigma)**2) / (np.sqrt(2 * np.pi) * sigma), axis=-1,
+        )
+    if fraction > 0:
+        halfwidth = fwhm / 2
+        result += fraction * xp.prod(1 / (np.pi * halfwidth * (1 + (principal / halfwidth)**2)), axis=-1)
+    return result
 
 
 def _tail(x, cauchy):

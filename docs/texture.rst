@@ -48,3 +48,23 @@ Gaussian integral conditions on laboratory coordinates to resolve narrow
 intersections with oblique bin edges. Each Cauchy term retains its rotated
 principal axes. A subdivision limit raises RuntimeError with the affected
 bin index and bounds.
+
+Set ``lines=IsolatedLines(profile, support_Ainv, cells_per_domain=N)`` for
+an intensity model of signed isolated orders. Optional ``total_cells``
+sets the fixed material amount for independent domains. Each signed
+reflection is counted once. The ideal reciprocal-volume weight is the
+number of cells times the reciprocal unit-cell volume times the projected
+squared motif factor at the order. The normalized 3D profile converts
+that weight to differential electron² at an outgoing ray. A sector
+integrates this quantity with ``q dq dphi / k**2`` and a panel uses
+its planar solid-angle Jacobian. The omitted volume bound is per line.
+The explicit finite-domain route resolves coherent overlap.
+
+``PanelAperture`` defines a shared physical readout area with detector masks
+and optional fractional pixel edges in local millimeters. Pass the same
+aperture to ``Experiment.powder`` and the isolated-line
+``Experiment.fixed_panel``. Powder bins use separate radial and azimuth
+orders with intersection boundaries split analytically. Refine both
+orders and the planar quadrature order for narrow peaks. Compare each
+signed contribution and the total covered solid angle at matched physical
+acceptance. Panel integrals retain per-order totals across the live mask.

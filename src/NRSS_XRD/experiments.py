@@ -6,8 +6,10 @@ import warnings
 
 import numpy as np
 
+from .aperture import PanelAperture
 from .conventions import frozen, real_array, reciprocal_A, unit_vector
 from .domains import FiniteDomain
+from .isolated_lines import IsolatedLines
 from .polarization import analyzer_reference, analyzer_weights, coherency_matrices, polarization_vectors
 from .powder import PowderGrid
 from .texture import Texture
@@ -103,6 +105,8 @@ class Experiment:
     analyzer_basis: str | np.ndarray | None = None
     friedel_weight: float | None | Literal["auto"] = "auto"
     powder_grid: PowderGrid | None = None
+    lines: IsolatedLines | None = None
+    aperture: PanelAperture | None = None
 
     def __post_init__(self):
         weight = self.friedel_weight
@@ -128,6 +132,20 @@ class Experiment:
             raise ValueError("roll quadrature requires a tracked reflection")
         if self.domain is not None and not isinstance(self.domain, FiniteDomain):
             raise TypeError("domain must be a FiniteDomain")
+        if self.lines is not None:
+            if not isinstance(self.lines, IsolatedLines):
+                raise TypeError("lines must be an IsolatedLines")
+            if self.observable not in ("fixed_panel", "powder") or self.domain is not None:
+                raise ValueError("isolated lines require a laboratory aperture and no coherent domain")
+        if self.aperture is not None:
+            if not isinstance(self.aperture, PanelAperture):
+                raise TypeError("aperture must be a PanelAperture")
+            if self.observable == "fixed_panel":
+                if self.panel is not self.aperture.panel or self.roi is not None or self.lines is None:
+                    raise ValueError("panel aperture uses the same panel, its own ROI and isolated-line integration")
+            elif (self.observable != "powder" or not isinstance(self.powder_grid, PowderGrid)
+                  or self.powder_grid.radial is None):
+                raise ValueError("aperture requires a panel or binned powder observable")
         if self.observable != "fixed_panel" and (self.panel is not None or self.roi is not None):
             raise ValueError("panel and roi require a fixed panel")
         if self.observable not in ("fixed_panel", "powder") and self.specimen_rotation is not None:
@@ -262,7 +280,7 @@ class Experiment:
     @classmethod
     def fixed_panel(
         cls, panel, *, roi=None, specimen_rotation=None, analyzer_weights=None, normalize_at_eV=None,
-        f0_mode="finite_q", apply_displacements=True, domain=None, analyzer_basis=None,
+        f0_mode="finite_q", apply_displacements=True, domain=None, analyzer_basis=None, lines=None, aperture=None,
     ):
         """Evaluate finite-object Born intensity on fixed physical pixels.
 
@@ -275,12 +293,13 @@ class Experiment:
             "fixed_panel", panel=panel, roi=roi, specimen_rotation=specimen_rotation,
             analyzer_weights=analyzer_weights, normalize_at_eV=normalize_at_eV,
             f0_mode=f0_mode, apply_displacements=apply_displacements, domain=domain, analyzer_basis=analyzer_basis,
+            lines=lines, aperture=aperture,
         )
 
     @classmethod
     def powder(cls, radial_edges_Ainv, azimuth_edges_rad, *, azimuth_zero, radial_order=6, azimuth_order=8,
                specimen_rotation=None, analyzer_weights=None, analyzer_basis=None, domain=None,
-               f0_mode="finite_q", apply_displacements=True):
+               f0_mode="finite_q", apply_displacements=True, lines=None, aperture=None):
         """Integrate finite-object Born power in beam-centered polar detector bins.
 
         Supply an explicit Texture to Diffraction for the grain population.
@@ -293,13 +312,14 @@ class Experiment:
         grid = PowderGrid.bins(radial_edges_Ainv, azimuth_edges_rad, azimuth_zero, radial_order, azimuth_order)
         return cls("powder", powder_grid=grid, specimen_rotation=specimen_rotation,
                    analyzer_weights=analyzer_weights, analyzer_basis=analyzer_basis,
-                   domain=domain, f0_mode=f0_mode, apply_displacements=apply_displacements)
+                   domain=domain, f0_mode=f0_mode, apply_displacements=apply_displacements, lines=lines,
+                   aperture=aperture)
 
     @classmethod
     def powder_rays(cls, k_out, *, specimen_rotation=None, analyzer_weights=None, analyzer_basis=None,
-                    domain=None, f0_mode="finite_q", apply_displacements=True):
+                    domain=None, f0_mode="finite_q", apply_displacements=True, lines=None):
         """Evaluate differential powder power at explicit outgoing unit rays without angular integration."""
         grid = PowderGrid.directions(k_out)
         return cls("powder", powder_grid=grid, specimen_rotation=specimen_rotation,
                    analyzer_weights=analyzer_weights, analyzer_basis=analyzer_basis,
-                   domain=domain, f0_mode=f0_mode, apply_displacements=apply_displacements)
+                   domain=domain, f0_mode=f0_mode, apply_displacements=apply_displacements, lines=lines)

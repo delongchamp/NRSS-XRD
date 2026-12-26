@@ -5,6 +5,7 @@ from importlib.metadata import version
 __version__ = version("NRSS-XRD")
 
 from .backends import available_backends, get_backend_info, known_backends
+from .aperture import PanelAperture
 from .coherence import GaussianCoherence, binary_occupation_intensity, partially_coherent_intensity
 from .diffraction import (
     Beam,
@@ -27,6 +28,7 @@ from .azimuth import AzimuthResult, PreparedAzimuth
 from .azimuth_convergence import AzimuthConvergenceError, PreparedAzimuthQuadrature
 from .harmonics import PathPower, path_pair_intensity
 from .illumination import IlluminationSchedule
+from .isolated_lines import IsolatedLines
 from .lattice_moments import LatticeMomentCache
 from .layered_scattering import LayeredScattering, ScatteringRegion, layered_panel
 from .layered_scan import PreparedLayeredScan, prepare_layered_scan
@@ -50,7 +52,7 @@ __all__ = [
     "get_backend_info", "known_backends", "read_netcdf", "read_run_config", "select_energy",
     "ChemicalFrame", "bond_frame", "dft_axes", "euler_zyz", "plane_frame", "topology_frame",
     "combine_tensors", "dipole_moment", "moment_from_Q", "uniaxial_Q",
-    "DetectorPanel", "FiniteDomain", "PeakProfile", "reciprocal_detector", "powder_debye",
+    "DetectorPanel", "FiniteDomain", "PeakProfile", "IsolatedLines", "PanelAperture", "reciprocal_detector", "powder_debye",
     "reduce_panel", "reduce_peak_profile", "straight_path_absorption",
     "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel", "layered_pixel_integral",
     "PreparedLayeredScan", "prepare_layered_scan",

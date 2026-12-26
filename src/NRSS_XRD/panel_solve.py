@@ -7,8 +7,10 @@ from types import MappingProxyType
 
 import numpy as np
 
-from .conventions import frozen
+from .aperture import PanelAperture
+from .conventions import frozen, wavelength_A
 from .domains import shape_amplitude
+from .isolated_lines import line_coordinates, line_metadata, signed_line_power
 from .polarization import outgoing_analyzers
 from .results import DiffractionResult
 from .solvers import direct_amplitudes
@@ -27,11 +29,24 @@ class PanelPreparation:
     outgoing: np.ndarray
     analyzer_attrs: object
     fields: np.ndarray | None
+    aperture: PanelAperture | None
 
 
 def prepare_panel(experiment, beam, energies, angles):
     """Resolve unchanged pixel positions and polarization bases for each live ray."""
     geometry = experiment.panel.geometry(beam, energies, roi=experiment.roi)
+    aperture = None
+    solid = geometry.solid_angle_sr.values
+    roi = geometry.roi.values
+    illuminated = geometry.illuminated.values
+    if experiment.lines is not None:
+        from .detector import _directions, _solid_angle
+
+        aperture = experiment.aperture or PanelAperture(experiment.panel, roi=experiment.roi)
+        roi = aperture.roi
+        points = aperture.corner_points(aperture.u_intervals_mm[None, :, :], aperture.v_intervals_mm[:, None, :])
+        solid = np.where(aperture.support, _solid_angle(_directions(points)), 0.)
+        illuminated = np.broadcast_to(solid > 0, illuminated.shape)
     rays = geometry.k_out_unit.values
     outgoing, attrs = outgoing_analyzers(beam.k_in, rays, experiment.analyzer_basis, default="scattering_plane")
     fields = beam.fields(angles)
@@ -40,9 +55,9 @@ def prepare_panel(experiment, beam, energies, angles):
         for name, value in geometry.coords.items()
     })
     return PanelPreparation(
-        coords, frozen(geometry.illuminated.values), frozen(geometry.detector_active.values), frozen(geometry.roi.values),
-        frozen(geometry.solid_angle_sr.values), frozen(outgoing), MappingProxyType(attrs),
-        None if fields is None else frozen(fields),
+        coords, frozen(illuminated), frozen(geometry.detector_active.values), frozen(roi),
+        frozen(solid), frozen(outgoing), MappingProxyType(attrs),
+        None if fields is None else frozen(fields), aperture,
     )
 
 
@@ -99,6 +114,7 @@ def run_panel(plan):
     support = config.illuminated & config.roi & (coverage > 0)
     live_mask = support & config.detector_active
     masked_inputs = np.any(support & ~live_mask)
+    lines = experiment.lines
     with backend.context():
         analyzer = xp.asarray(config.outgoing.reshape(-1, 2, 3), dtype=real)
         solid_angle = xp.asarray(config.solid_angle, dtype=real)
@@ -108,7 +124,13 @@ def run_panel(plan):
         sample = xp.asarray(experiment.specimen_rotation, dtype=real)
         rotation = sample @ xp.asarray(plan.texture.rotations, dtype=real)
         available = np.flatnonzero(plan.texture.valid & (plan.texture.weights > 0))
-        for scan, computed in enumerate(support):
+        if lines is not None:
+            line_integrals, by_order = _integrate_panel_lines(
+                plan, support, live_mask, solid_angle, fields_native, density, sample, rotation, available,
+            )
+            means = line_integrals / xp.where(solid_angle > 0, solid_angle, 1.)[..., None, None]
+            measured = means.reshape(measured.shape)
+        for scan, computed in enumerate(support if lines is None else ()):
             pixel = np.flatnonzero(computed)
             if not len(pixel):
                 continue
@@ -138,6 +160,15 @@ def run_panel(plan):
             "I_raw": (dims + ("incident",), reported, {"units": "electron^2"}),
             "I_pixel_solid_angle": (dims + ("incident",), reported * solid_angle[..., None], {"units": "electron^2 sr"}),
         }
+        if lines is not None:
+            integral = xp.where(live[..., None, None], line_integrals, xp.nan)
+            variables.update(
+                I_analyzed_integral=(dims + ("analyzer", "incident"), integral, {"units": "electron^2 sr"}),
+                I_line_analyzed_integral=(("scan", "reflection", "analyzer", "incident"), by_order,
+                                          {"units": "electron^2 sr", "measure": "live panel aperture"}),
+                I_pixel_solid_angle=(dims + ("incident",), xp.einsum("...ab,a->...b", integral, transmission),
+                                     {"units": "electron^2 sr"}),
+            )
         if masked_inputs:
             variables["I_psf_input"] = (dims + ("incident",), total, {"units": "electron^2"})
         if experiment.normalize_at_eV is not None:
@@ -160,5 +191,54 @@ def run_panel(plan):
         coords.update(cartesian_out=["x", "y", "z"], cartesian_in=["x", "y", "z"])
         variables["incident_coherency_xyz"] = (("incident", "cartesian_out", "cartesian_in"), density, {"frame": "laboratory"})
     metadata = json.loads(plan.metadata_json)
+    if lines is not None:
+        coords.update(line_coordinates(plan))
+        metadata["isolated_lines"] = line_metadata(plan)
+        metadata["panel_quadrature_order"] = lines.panel_quadrature_order
     metadata["timings_s"]["solve"] = perf_counter() - started
     return DiffractionResult(variables, coords, json.dumps(metadata, sort_keys=True), backend)
+
+
+def _integrate_panel_lines(plan, support, live, solid_angle, fields, density, sample, rotations, available):
+    """Integrate outgoing solid angle in planar coordinates inside each pixel."""
+    aperture = plan.panel_geometry.aperture
+    panel = aperture.panel
+    xp = plan.backend.xp
+    real = solid_angle.dtype
+    order = plan.experiment.lines.panel_quadrature_order
+    node, weight = np.polynomial.legendre.leggauss(order)
+    u_node, v_node = np.meshgrid(node, node)
+    u_node, v_node = u_node.ravel(), v_node.ravel()
+    weights = np.outer(weight, weight).ravel()
+    distance = np.cross(panel.u_hat, panel.v_hat) @ panel.reference_xyz_mm
+    n_fields = len(density) if fields is None else len(fields)
+    n_orders = len(plan.reflections.hkl)
+    values = xp.full((len(plan.energies), np.prod(panel.shape), 2, n_fields), xp.nan, dtype=real)
+    by_order = xp.zeros((len(plan.energies), n_orders, 2, n_fields), dtype=real)
+    block_bytes = len(weights) * max(1, n_orders) * 2 * n_fields * real.itemsize
+    block = max(1, min(16384 // len(weights), plan.options["workspace_bytes"] // block_bytes))
+    for scan, pixels in enumerate(support):
+        k = 2*np.pi / wavelength_A(plan.energies[scan])
+        ids = np.flatnonzero(pixels.ravel())
+        for start in range(0, len(ids), block):
+            index = ids[start:start + block]
+            v, u = np.unravel_index(index, panel.shape)
+            u_interval, v_interval = aperture.u_intervals_mm[u], aperture.v_intervals_mm[v]
+            du, dv = np.diff(u_interval), np.diff(v_interval)
+            u_mm = u_interval.mean(axis=-1, keepdims=True) + du*u_node/2
+            v_mm = v_interval.mean(axis=-1, keepdims=True) + dv*v_node/2
+            points = panel.reference_xyz_mm + u_mm[..., None]*panel.u_hat + v_mm[..., None]*panel.v_hat
+            dist = np.linalg.norm(points, axis=-1)
+            rays = (points / dist[..., None]).reshape(-1, 3)
+            analyzer, _ = outgoing_analyzers(
+                plan.beam.k_in, rays, plan.experiment.analyzer_basis, default="scattering_plane",
+            )
+            powers = signed_line_power(
+                plan, xp.asarray(k * (rays - plan.beam.k_in), dtype=real), scan,
+                xp.asarray(analyzer, dtype=real), fields, density, sample, rotations, available,
+            )
+            omega = xp.asarray(weights * du * dv * distance / (4 * dist**3), dtype=real)
+            integrated = xp.einsum("hpqai,pq->hpai", powers.reshape(n_orders, len(index), len(weights), 2, n_fields), omega)
+            values[scan, index] = integrated.sum(axis=0)
+            by_order[scan] += integrated[:, live[scan].ravel()[index]].sum(axis=1)
+    return values.reshape((*support.shape, 2, n_fields)), by_order

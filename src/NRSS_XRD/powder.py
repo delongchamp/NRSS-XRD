@@ -7,7 +7,9 @@ from types import MappingProxyType
 
 import numpy as np
 
+from .aperture import polar_aperture_nodes
 from .conventions import frozen, real_array, unit_vector, wavelength_A
+from .isolated_lines import line_coordinates, line_metadata, signed_line_power
 from .panel_solve import grain_power
 from .polarization import outgoing_analyzers, transverse_frame
 from .results import DiffractionResult
@@ -87,6 +89,25 @@ def prepare_powder(experiment, beam, energies, angles):
         wanted = nominal[:, :, None] * phi_width
     if not np.isfinite(wanted).all() or np.any(wanted <= 0):
         raise ValueError("powder bins must have positive representable angular measure at every energy")
+    if experiment.aperture is not None:
+        entries = [
+            polar_aperture_nodes(experiment.aperture, wave, beam.k_in, (e1, e2), grid.radial, grid.azimuth,
+                                 grid.radial_order, grid.azimuth_order) for wave in k
+        ]
+        count = max(weights.shape[-1] for _, weights in entries)
+        weights = np.zeros((*wanted.shape, count))
+        rays = np.broadcast_to(beam.k_in, (*weights.shape, 3)).copy()
+        for scan, (direction, measure) in enumerate(entries):
+            width = measure.shape[-1]
+            weights[scan, ..., :width] = measure
+            rays[scan, ..., :width, :] = direction.reshape(*measure.shape, 3)
+        rays = rays.reshape(len(k), -1, 3)
+        q = k[:, None, None] * (rays - beam.k_in)
+        outgoing, attrs = outgoing_analyzers(beam.k_in, rays, experiment.analyzer_basis, default="scattering_plane")
+        return PowderPreparation(
+            frozen(q), frozen(rays), frozen(outgoing), MappingProxyType(attrs), fields,
+            frozen(weights), frozen(weights.sum(axis=-1)), frozen(wanted), frozen(e1),
+        )
     clipped = np.minimum(radius, 2.)
     lower = .5 * clipped[:, :-1]**2
     width = .5 * np.diff(clipped, axis=1) * (clipped[:, 1:] + clipped[:, :-1])
@@ -104,7 +125,7 @@ def prepare_powder(experiment, beam, energies, angles):
 
 
 def run_powder(plan):
-    """Run a prepared finite-object powder projection, keeping analyzer powers separate."""
+    """Run a prepared powder projection, keeping analyzer powers separate."""
     started = perf_counter()
     backend = plan.backend
     xp = backend.xp
@@ -135,16 +156,43 @@ def run_powder(plan):
         sample = xp.asarray(experiment.specimen_rotation, dtype=real)
         rotations = sample @ xp.asarray(plan.texture.rotations, dtype=real)
         available = np.flatnonzero(plan.texture.valid & (plan.texture.weights > 0))
+        lines = plan.reflections is not None
         channels = xp.zeros((*ray_live.shape, 2, n_fields), dtype=real)
+        if lines:
+            coords.update(line_coordinates(plan))
+            line_shape = ray_live.shape if explicit else config.accepted_omega.shape
+            signed = xp.zeros((len(plan.reflections.hkl), *line_shape, 2, n_fields), dtype=real)
         for scan, mask in enumerate(ray_live):
             ids = np.flatnonzero(mask)
             if not len(ids):
                 continue
             q = xp.asarray(config.q_lab_Ainv[scan, ids], dtype=real)
             analyzer = config.outgoing[ids] if explicit else config.outgoing[scan, ids]
-            channels[scan, xp.asarray(ids)] = grain_power(
-                plan, q, scan, xp.asarray(analyzer, dtype=real), incoming, coherency, sample, rotations, available,
-            )
+            analyzer = xp.asarray(analyzer, dtype=real)
+            if lines:
+                ray_weight = None if explicit else config.weights[scan].ravel()
+                by_bin = signed[:, scan].reshape(len(plan.reflections.hkl), np.prod(line_shape[1:]), 2, n_fields)
+                order = 1 if explicit else config.weights.shape[-1]
+                bytes_per_ray = max(1, len(plan.reflections.hkl)) * 2 * n_fields * q.dtype.itemsize
+                block = max(1, min(16384, plan.options["workspace_bytes"] // bytes_per_ray))
+                for first in range(0, len(ids), block):
+                    selection = slice(first, first + block)
+                    indices = ids[selection]
+                    powers = signed_line_power(
+                        plan, q[selection], scan, analyzer[selection], incoming, coherency, sample, rotations, available,
+                    )
+                    channels[scan, xp.asarray(indices)] = powers.sum(axis=0)
+                    if explicit:
+                        by_bin[:, indices] = powers
+                    else:
+                        bins = indices // order
+                        weighted = powers * xp.asarray(ray_weight[indices], dtype=real)[None, :, None, None]
+                        starts = np.r_[0, np.flatnonzero(np.diff(bins)) + 1]
+                        by_bin[:, bins[starts]] += xp.add.reduceat(weighted, xp.asarray(starts), axis=1)
+            else:
+                channels[scan, xp.asarray(ids)] = grain_power(
+                    plan, q, scan, analyzer, incoming, coherency, sample, rotations, available,
+                )
         support = xp.asarray(live)[..., None, None]
         if explicit:
             coords["k_out_unit"] = (("ray", "xyz"), config.rays)
@@ -170,6 +218,13 @@ def run_powder(plan):
             coords["azimuth_edges_rad"] = ("azimuth_edge", grid.azimuth, {"units": "rad"})
             coords["azimuth_zero"] = ("xyz", config.azimuth_zero)
         raw = xp.einsum("...ab,a->...b", analyzed, xp.asarray(experiment.analyzer_weights, dtype=real))
+        if lines:
+            units = "electron^2" if explicit else "electron^2 sr"
+            name = "I_line_analyzed" if explicit else "I_line_analyzed_integral"
+            variables[name] = (
+                ("reflection",) + dims + ("analyzer", "incident"),
+                xp.where(support[None, ...], signed, xp.nan), {"units": units},
+            )
         variables["I_analyzed"] = (dims + ("analyzer", "incident"), analyzed, {"units": "electron^2"})
         variables["I_raw"] = (dims + ("incident",), raw, {"units": "electron^2"})
         if experiment.normalize_at_eV is not None:
@@ -192,6 +247,9 @@ def run_powder(plan):
                     population_convention="absolute texture probability per coherent domain",
                     powder_orders=[grid.radial_order, grid.azimuth_order],
                     analyzer_basis=dict(config.analyzer_attrs), friedel="all finite-object phases")
+    if lines:
+        metadata["isolated_lines"] = line_metadata(plan)
+        metadata["friedel"] = "explicit signed line weights"
     metadata["timings_s"]["solve"] = perf_counter() - started
     return DiffractionResult(variables, coords, json.dumps(metadata, sort_keys=True), backend)
 
