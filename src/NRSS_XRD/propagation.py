@@ -20,7 +20,9 @@ def grazing_born_power(backend, stack, energy, beam, rays, groups, weights, anal
     """Sum site amplitudes at their physical depths before projecting channel powers."""
     xp = backend.xp
     probability, _ = probabilities(weights, len(groups))
-    q = xp.asarray(2*np.pi/wavelength_A(energy) * (rays - beam.k_in))
+    transfer = 2*np.pi/wavelength_A(energy) * (rays - beam.k_in)
+    q = xp.asarray(transfer)
+    q_length = np.linalg.norm(transfer, axis=1)
     incoming = beam.fields([0.])
     fields = None if incoming is None else xp.asarray(incoming)
     density = None if incoming is not None else xp.asarray(beam.coherencies)
@@ -33,27 +35,29 @@ def grazing_born_power(backend, stack, energy, beam, rays, groups, weights, anal
     layer_ids = {layer.name: i for i, layer in enumerate(stack.layers)}
     sites_per_block = max(1, min(8192, (16*2**20)//max(1, 48*len(rays))))
     power = 0.
-    from .layered_scattering import ScatteringRegion
+    from .layered_scattering import _coherent_regions
 
     for group, mass in zip(groups, probability, strict=True):
         if mass <= 0:
             continue
-        regions = (group,) if isinstance(group, ScatteringRegion) else group
         amplitude = xp.zeros((len(rays), 3, 3), dtype=xp.complex128)
-        for region in regions:
+        for region in _coherent_regions(group):
             layer = layer_ids[region.layer]
             start = stack.interface_depth_A[layer-1] if layer else 0.
-            for positions, contrast, occupancy in region._blocks(sites_per_block):
-                center = positions[0]
-                local = xp.asarray(positions - center)
-                exponent = -1j * (q @ local.T)
-                if attenuation is not None:
-                    depth = np.maximum(0., -positions[:, 2] - start)
-                    optical_depth = xp.asarray(above[layer] + depth*attenuation[layer])
-                    exponent -= path[:, None] * optical_depth
-                source = (contrast * occupancy[:, None, None]).reshape(-1, 9)
-                amplitude += (xp.exp(-1j*(q @ xp.asarray(center)))[:, None]
-                              * (xp.exp(exponent) @ xp.asarray(source))).reshape(amplitude.shape)
+            for term, coefficient in region._response_terms(q_length):
+                multiplier = 1 if coefficient is None else xp.asarray(coefficient)[:, None]
+                for positions, contrast, occupancy in term._blocks(sites_per_block):
+                    center = positions[0]
+                    local = xp.asarray(positions - center)
+                    exponent = -1j * (q @ local.T)
+                    if attenuation is not None:
+                        depth = np.maximum(0., -positions[:, 2] - start)
+                        optical_depth = xp.asarray(above[layer] + depth*attenuation[layer])
+                        exponent -= path[:, None] * optical_depth
+                    source = (contrast * occupancy[:, None, None]).reshape(-1, 9)
+                    values = (xp.exp(-1j*(q @ xp.asarray(center)))[:, None]
+                              * (xp.exp(exponent) @ xp.asarray(source)))
+                    amplitude += (values * multiplier).reshape(amplitude.shape)
         _, analyzed = project_fields(xp, amplitude, analyzer, fields, density)
         power = power + mass*analyzed
     return power

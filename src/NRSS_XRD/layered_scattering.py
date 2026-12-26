@@ -1,6 +1,6 @@
 """Reciprocal exit fields, coherent site sums and independent depth probes."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from hashlib import sha256
 from math import fsum
 
@@ -11,6 +11,7 @@ from .crystal import Crystal
 from .domains import FiniteDomain, shape_amplitude
 from .ensemble import probabilities
 from .layers import LayerStack
+from .optics import atomic_f0
 from .polarization import analyzer_reference, coherency_matrices, outgoing_analyzers, polarization_vectors, surface_azimuth
 from .qualification import LAYERED_REGISTRY_FORMAT, recipe_scope, selected_layered_recipe, stable_digest
 from .results import DiffractionResult
@@ -25,6 +26,8 @@ class ScatteringRegion:
     local Cartesian coordinates and can be placed by a proper rotation.
     Each response is a scalar or complex symmetric tensor in reduced electron
     units. The optical mean used for propagation must already be excluded.
+    Elastic terms are element-to-site weights multiplying
+    f0(|q|) - f0(elastic_reference_Ainv) in the isotropic tensor component.
     """
 
     layer: str
@@ -32,13 +35,16 @@ class ScatteringRegion:
     _offsets: np.ndarray = field(repr=False)
     _contrast: np.ndarray = field(repr=False)
     _occupancy: np.ndarray = field(repr=False)
+    _elastic_terms: tuple = field(repr=False)
+    _elastic_reference: float | None
     origin_A: np.ndarray
     rotation: np.ndarray
     crystal: Crystal | None
     domain: FiniteDomain | None
     motif_contrast: np.ndarray | None
 
-    def __init__(self, layer, positions_A, contrast, *, origin_A=(0, 0, 0), rotation=None, occupancy=None):
+    def __init__(self, layer, positions_A, contrast, *, origin_A=(0, 0, 0), rotation=None, occupancy=None,
+                 elastic_terms=None, elastic_reference_Ainv=None):
         if not isinstance(layer, str) or not layer:
             raise ValueError("layer must name the optical host")
         p = real_array(positions_A, "positions_A")
@@ -55,12 +61,25 @@ class ScatteringRegion:
             f = f[:, None, None] * np.eye(3)
         if not np.allclose(f, f.swapaxes(-1, -2), rtol=0, atol=1e-13):
             raise ValueError("site contrast tensors must be symmetric")
+        terms = tuple((key, frozen(real_array(value, "elastic term"))) for key, value in (elastic_terms or {}).items())
+        reference = None
+        if terms:
+            if any(value.shape != (len(p),) for _, value in terms):
+                raise ValueError("each elastic term needs one weight per site")
+            reference_array = real_array(elastic_reference_Ainv, "elastic_reference_Ainv")
+            if reference_array.ndim or reference_array < 0:
+                raise ValueError("elastic reference momentum must be a nonnegative scalar")
+            reference = float(reference_array)
+            for element, _ in terms:
+                atomic_f0(element, reference)
         pose = Texture.single(rotation).rotation
         offsets = frozen(p @ pose.T)
         object.__setattr__(self, "_offsets", offsets)
         object.__setattr__(self, "_positions", frozen(offsets + origin))
         object.__setattr__(self, "_contrast", frozen(np.asarray(pose @ f @ pose.T, dtype=np.complex128)))
         object.__setattr__(self, "_occupancy", frozen(weights))
+        object.__setattr__(self, "_elastic_terms", terms)
+        object.__setattr__(self, "_elastic_reference", reference)
         object.__setattr__(self, "layer", layer)
         object.__setattr__(self, "origin_A", frozen(origin))
         object.__setattr__(self, "rotation", frozen(pose))
@@ -69,12 +88,12 @@ class ScatteringRegion:
         object.__setattr__(self, "motif_contrast", None)
 
     @classmethod
-    def from_crystal(cls, layer, crystal, contrast, *, domain=None, origin_A=(0, 0, 0), rotation=None):
+    def from_crystal(cls, layer, crystal, contrast, *, domain=None, origin_A=(0, 0, 0), rotation=None,
+                     elastic_terms=None, elastic_reference_Ainv=None):
         """Place a motif and any finite repeats as one coherent object in a layer.
 
         The domain origin and repeat vectors rotate with the crystal. Each
-        motif contrast uses the Crystal site order. The caller supplies a
-        static contrast or applies any motion model independently.
+        motif contrast and elastic basis use the Crystal site order.
         """
         if not isinstance(crystal, Crystal):
             raise TypeError("crystal must be a Crystal")
@@ -84,12 +103,31 @@ class ScatteringRegion:
         if domain is not None and not isinstance(domain, FiniteDomain):
             raise TypeError("domain must be a FiniteDomain")
         region = cls(layer, crystal.positions_A, factors, origin_A=origin_A,
-                     rotation=rotation, occupancy=crystal.occupancy)
+                     rotation=rotation, occupancy=crystal.occupancy, elastic_terms=elastic_terms,
+                     elastic_reference_Ainv=elastic_reference_Ainv)
         object.__setattr__(region, "crystal", crystal)
         object.__setattr__(region, "domain", domain)
         object.__setattr__(region, "motif_contrast", frozen(factors))
         return region
 
+    def _response_terms(self, transfer_Ainv):
+        if not self._elastic_terms:
+            yield self, None
+            return
+        terms = [(self._contrast, self.motif_contrast, None)]
+        for element, weight in self._elastic_terms:
+            coefficient = atomic_f0(element, transfer_Ainv) - atomic_f0(element, self._elastic_reference)
+            tensor = frozen(weight[:, None, None] * np.eye(3, dtype=np.complex128))
+            terms.append((tensor, weight if self.crystal is not None else None, coefficient))
+        for tensor, motif, coefficient in terms:
+            term = object.__new__(type(self))
+            for entry in fields(self):
+                object.__setattr__(term, entry.name, getattr(self, entry.name))
+            object.__setattr__(term, "_contrast", tensor)
+            object.__setattr__(term, "motif_contrast", motif)
+            object.__setattr__(term, "_elastic_terms", ())
+            object.__setattr__(term, "_elastic_reference", None)
+            yield term, coefficient
 
     @property
     def motif_size(self):
@@ -146,7 +184,7 @@ class ScatteringRegion:
 
     @property
     def contrast(self):
-        """Laboratory electron contrast tensors (site, XYZ, XYZ)."""
+        """Laboratory electron contrast tensors at the elastic reference."""
         return self.materialize()[1]
 
     @property
@@ -330,6 +368,8 @@ class LayeredScattering:
             "permittivity": tuple(_array_identity(layer.permittivity(self.energy_eV)) for layer in self.stack.layers),
             "contrast": tuple(_array_identity(region._contrast) for region in regions),
             "occupancy": tuple(_array_identity(region._occupancy) for region in regions),
+            "elastic": tuple((region._elastic_reference, tuple((k, _array_identity(w)) for k, w in region._elastic_terms))
+                             for region in regions),
         })
         options = {"device": self.backend.device, "precision": "complex128",
                    "workspace_bytes": self.trial_workspace_bytes, "phase_cache": False}
@@ -521,6 +561,33 @@ class LayeredScattering:
         if recipe == "auto" and self.recipe_registry is not None:
             scope = self.jones_recipe_scope(regions, return_paths=return_paths)
             recipe = selected_layered_recipe(self.recipe_registry, scope)
+        if any(region._elastic_terms for region in regions):
+            with self.backend.context():
+                xp = self.backend.xp
+                transfer = np.linalg.norm(self.q_lab_Ainv, axis=1)
+                static, elastic = [], []
+                for region in regions:
+                    for term, coefficient in region._response_terms(transfer):
+                        if coefficient is None:
+                            static.append(term)
+                        else:
+                            elastic.append((term, coefficient))
+                result = self._jones_static(static, recipe, return_paths)
+                routes = {self.last_recipe}
+                stable, fused = self.last_stable_regions, self.last_fused_tiles
+                for term, coefficient in elastic:
+                    values = self._jones_static((term,), recipe, return_paths)
+                    multiplier = xp.asarray(coefficient).reshape((len(transfer),) + (1,)*(values.ndim-1))
+                    result += values * multiplier
+                    routes.add(self.last_recipe)
+                    stable += self.last_stable_regions
+                    fused += self.last_fused_tiles
+                self.last_recipe = routes.pop() if len(routes) == 1 else "mixed"
+                self.last_stable_regions, self.last_fused_tiles = stable, fused
+                return result
+        return self._jones_static(regions, recipe, return_paths)
+
+    def _jones_static(self, regions, recipe, return_paths):
         with self.backend.context():
             xp = self.backend.xp
             lateral = xp.asarray(self.q_lab_Ainv[:, :2])
@@ -634,6 +701,16 @@ class LayeredScattering:
         """
         if not isinstance(region, ScatteringRegion):
             raise TypeError("region must be a ScatteringRegion")
+        if region._elastic_terms:
+            with self.backend.context():
+                xp = self.backend.xp
+                transfer = np.linalg.norm(self.q_lab_Ainv, axis=1)
+                terms = region._response_terms(transfer)
+                base, _ = next(terms)
+                result = self.jones_momentum(base)
+                for term, coefficient in terms:
+                    result += self.jones_momentum(term) * xp.asarray(coefficient)[:, None, None, None, None]
+                return result
         names = tuple(medium.name for medium in self.stack.layers)
         if region.layer not in names:
             raise ValueError(f"unknown optical layer {region.layer!r}")

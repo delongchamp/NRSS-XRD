@@ -243,14 +243,16 @@ def _optical_checks(prepared, angles, weights, common, recipe, reference, challe
     axes["joint"] = (axes["detector_u"][0], axes["detector_v"][1], fine_spins)
     attempts = diagnostics["optical_axes"]
     base = None
+    elastic = {} if prepared.region._elastic_terms else dict(
+        elastic_terms=dict(prepared._terms), elastic_reference_Ainv=prepared._reference,
+    )
     for axis, (uu, vv, mm) in axes.items():
         if axis in ("detector_u", "detector_v") and (len(uu), len(vv)) == (len(u), len(v)):
             attempts[axis] = {"status": "fixed coordinate"}
             continue
         trial = prepared if axis == "base" else prepared.plan.prepare_azimuth(
             prepared.region, optical_u=uu, optical_v=vv, optical_spins=mm, stencil=prepared._stencil,
-            coordinates=prepared._coordinates, elastic_terms=dict(prepared._terms),
-            elastic_reference_Ainv=prepared._reference, lattice_cache=prepared.lattice_cache,
+            coordinates=prepared._coordinates, lattice_cache=prepared.lattice_cache, **elastic,
         )
         try:
             result = trial._run(angles, weights=weights, recipe=recipe, tolerance=tol,

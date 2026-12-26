@@ -165,3 +165,46 @@ def test_admitted_tensor_tail(tmp_path):
 @pytest.mark.gpu
 def test_admitted_tensor_tail_cuda(tmp_path):
     check_admitted_tensor_tail("cupy", tmp_path)
+
+
+def check_pitch_intersection(backend):
+    solve, lines, _, _, _, _, origin, axes, *_ = setup(backend)
+    plans = []
+    for pitch in (.172, .075):
+        mask = np.zeros((13, 15), bool)
+        mask[:, 7] = True
+        panel = DetectorPanel(mask.shape, origin, [pitch, pitch], u_hat=axes[:, 1], v_hat=axes[:, 2], mask=mask)
+        # Select the same rectangle in physical coordinates after excluding
+        # both pitches' masked central columns from their common footprint.
+        aperture = PanelAperture(panel, u_mm=[-.381, -.104], v_mm=[-.307, .331])
+        plans.append(solve(Experiment.fixed_panel(panel, aperture=aperture, lines=lines, f0_mode="as_tabulated")).run())
+    np.testing.assert_allclose(
+        *(p.solid_angle_sr.where(p.valid[0]).sum() for p in plans), rtol=5e-12,
+    )
+    np.testing.assert_allclose(*(p.I_line_analyzed_integral for p in plans), atol=5e-13, rtol=2e-8)
+
+
+def test_common_pitch_intersection():
+    check_pitch_intersection("numpy")
+
+
+@pytest.mark.gpu
+def test_common_pitch_intersection_cuda():
+    check_pitch_intersection("cupy")
+
+
+def test_signed_pole_conditional_gauge():
+    poles = [[0, 0, 1], [0, 0, -1]]
+    angles = np.arange(37)*360/37+.27
+    conditional = [1+.55*np.cos(np.deg2rad(17*angles)), 1+.7*np.sin(np.deg2rad(2*angles))]
+    options = dict(weights=[.77, .23], conditional_weights=conditional)
+    original = Texture.from_inverse_poles(poles, roll_deg=angles, crystal_datum=[1, 0, 0], **options)
+    delta = 31.
+    new_datum = rotation([0, 0, 1], delta) @ [1., 0., 0.]
+    rebased = Texture.from_inverse_poles(
+        poles, roll_deg=angles[None, :] + np.array([[delta], [-delta]]),
+        crystal_datum=new_datum, **options,
+    )
+    np.testing.assert_allclose(rebased.rotations, original.rotations, atol=5e-15)
+    np.testing.assert_array_equal(rebased.weights, original.weights)
+    np.testing.assert_allclose(original.weights.reshape(2, -1).sum(axis=1), [.77, .23])

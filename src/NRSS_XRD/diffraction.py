@@ -612,7 +612,14 @@ class Diffraction:
         scope = None
         if (registry is not None and self.experiment.observable == "at_q" and
                 factors.ndim == 4 and self.experiment.domain is None):
-            scope = recipe_scope(self.backend, workspace, self.experiment.observable, geometry_digest, response_digest)
+            boundary = {
+                "phase": geometry_digest, "texture": _checksum(self.texture.rotation),
+                "beam": _checksum(self.beam.k_in, angles, *(v for v in (self.beam.fields(angles), self.beam.coherencies)
+                                                            if v is not None)),
+                "frames": [(name, _checksum(matrix)) for name, matrix in self.assignments.frames.items()],
+                "tensor_frames": dict(self.assignments.tensor_frames),
+            }
+            scope = recipe_scope(self.backend, workspace, self.experiment.observable, stable_digest(boundary), response_digest)
         if contraction == "auto":
             contraction = "einsum" if scope is None else selected_contraction(registry, scope)
         roll_method = self.experiment.roll_method

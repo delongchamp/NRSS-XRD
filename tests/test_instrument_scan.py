@@ -5,14 +5,15 @@ import pytest
 import xarray as xr
 
 from NRSS_XRD import (
-    Beam, DetectorPanel, DetectorResponse, EnergySchedule, IlluminationSchedule, Layer, LayerStack,
+    Beam, DetectorPanel, DetectorResponse, EnergySchedule, IlluminationSchedule, Layer, LayeredScattering, LayerStack,
     OpticalConstants, ScatteringRegion, prepare_layered_scan, read_netcdf, reduce_scan_peak,
 )
 from NRSS_XRD.conventions import wavelength_A
+from NRSS_XRD.optics import atomic_f0
 from NRSS_XRD.results import write_netcdf
 
 
-def _case(absorbing=False):
+def _case(absorbing=False, elastic=False):
     states = Beam.grazing(1.2, "s")
     beam = Beam(states.k_in, fields=[states.polarization, np.cross(states.k_in, states.polarization)])
     illumination = IlluminationSchedule(
@@ -26,8 +27,10 @@ def _case(absorbing=False):
     optic = OpticalConstants(None, n*n-1, scope="bulk", quantity="susceptibility")
     stack = LayerStack(Layer("air"), [Layer("film", optic, thickness_nm=100.)], Layer("substrate"))
     positions = np.array([[0., .3, -40.], [.07, 2.0, -120.]])
-    first = ScatteringRegion("film", positions[:1], [1.25-.2j])
-    second = ScatteringRegion("film", positions[1:], [.72+.38j])
+    first_model = dict(elastic_terms={"S": [1.5]}, elastic_reference_Ainv=.01) if elastic else {}
+    second_model = dict(elastic_terms={"C": [-.8]}, elastic_reference_Ainv=.04) if elastic else {}
+    first = ScatteringRegion("film", positions[:1], [1.25-.2j], **first_model)
+    second = ScatteringRegion("film", positions[1:], [.72+.38j], **second_model)
     dose = dict(exposure_s=[3., 5., 3.], sample_length_mm=1., beam_height_mm=.03, photon_flux_hz=40.,
                 absorption_fraction=[[.2, .1], [.3, .5], [.2, .1]])
     return illumination, panel, stack, [(first, second)], dose, n
@@ -47,8 +50,13 @@ def _integrate(illumination, groups, scan, node, n, order=60):
     q = k * (rays - beam.k_in)
     depth = -np.concatenate([region.positions_A for region in groups[0]])[:, 2]
     attenuation = (k*n.imag) * (1/-beam.k_in[2] + 1/rays[:, 2])
-    amplitude = np.exp(-1j*q @ np.concatenate([region.positions_A for region in groups[0]]).T
-                       - attenuation[:, None]*depth) @ np.array([1.25-.2j, .72+.38j])
+    transfer = np.linalg.norm(q, axis=1)
+    factors = np.column_stack([
+        1.25-.2j + 1.5*(atomic_f0("S", transfer)-atomic_f0("S", .01)),
+        .72+.38j - .8*(atomic_f0("C", transfer)-atomic_f0("C", .04)),
+    ])
+    amplitude = np.sum(np.exp(-1j*q @ np.concatenate([region.positions_A for region in groups[0]]).T
+                              - attenuation[:, None]*depth)*factors, axis=1)
     s = np.array([0., 1., 0.]) - rays[:, 1, None]*rays
     s /= np.linalg.norm(s, axis=1, keepdims=True)
     p = np.cross(rays, s)
@@ -59,7 +67,7 @@ def _integrate(illumination, groups, scan, node, n, order=60):
 
 def _check_instrument(backend, tmp_path):
     for branch in ("born", "straight", "dwba"):
-        illumination, panel, stack, groups, dose, n = _case(absorbing=branch == "straight")
+        illumination, panel, stack, groups, dose, n = _case(absorbing=branch == "straight", elastic=True)
         fluorescence = xr.DataArray([[.001, 0., 0.]], dims=("v", "u"))
         efficiency = xr.DataArray([[.90, .60, .35], [.35, .80, .60]], dims=("node", "u"))
         response = DetectorResponse(fluorescence=fluorescence, psf=[[0., 0., .8]], efficiency=efficiency,
@@ -106,3 +114,38 @@ def test_scan_detector_halo_node_exposure_and_propagation(tmp_path):
 @pytest.mark.gpu
 def test_scan_detector_halo_cuda(tmp_path):
     _check_instrument("cupy", tmp_path)
+
+
+def _check_elastic_jones(backend):
+    illumination, _, stack, groups, _, _ = _case(absorbing=True, elastic=True)
+    beam = illumination.beam_at(0, 0)
+    energy = illumination.nodes_eV[0, 0]
+    rays = np.array([[1., -.12, .021], [1., .17, .033], [1., 0., .045]])
+    rays /= np.linalg.norm(rays, axis=1)[:, None]
+    solver = LayeredScattering(stack, energy, beam.k_in, rays, recipe="compact", backend=backend)
+    dynamic = solver.backend.to_host(solver.jones(groups[0], return_paths=True))
+    expected = []
+    for ray, transfer in zip(rays, np.linalg.norm(solver.q_lab_Ainv, axis=1), strict=True):
+        response = [1.25-.2j + 1.5*(atomic_f0("S", transfer)-atomic_f0("S", .01)),
+                    .72+.38j - .8*(atomic_f0("C", transfer)-atomic_f0("C", .04))]
+        plan = LayeredScattering(stack, energy, beam.k_in, ray[None], recipe="direct", backend=backend)
+        static = [ScatteringRegion("film", region.positions_A, [factor])
+                  for factor, region in zip(response, groups[0], strict=True)]
+        expected.append(plan.backend.to_host(plan.jones(static, return_paths=True))[0])
+    np.testing.assert_allclose(dynamic, expected, atol=5e-14, rtol=2e-12)
+    momentum = sum(solver.backend.to_host(solver.jones_momentum(region)) for region in groups[0])
+    np.testing.assert_allclose(dynamic, momentum, atol=5e-14, rtol=2e-12)
+    prep = solver.prepare_azimuth(groups[0][0])
+    rotated = prep.run([0.], fields=beam.fields([0.])).power
+    single = solver.jones(groups[0][0])
+    np.testing.assert_allclose(solver.backend.to_host(rotated), solver.backend.to_host(
+        solver.intensity(single, fields=beam.fields([0.]))), atol=5e-14, rtol=2e-12)
+
+
+def test_elastic_jones_reflecting_film():
+    _check_elastic_jones("numpy")
+
+
+@pytest.mark.gpu
+def test_elastic_jones_reflecting_film_cuda():
+    _check_elastic_jones("cupy")

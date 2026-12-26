@@ -17,7 +17,7 @@ from NRSS_XRD import (
 )
 from NRSS_XRD.backends import resolve_backend
 from NRSS_XRD.qualification_runner import FAMILIES
-from check_optical_edits import angular_gram, setup as optical_setup, spin_grid, shaped
+from check_optical_edits import setup as optical_setup, signals, spin_grid, shaped
 from check_p3ht_dwba import fixture, site_response
 from check_pgbttt import checked_audit, rows
 from check_panel_scaling import setup as panel_fixture, PITCHES
@@ -33,6 +33,10 @@ class Comparison:
     oracle: object
     context: dict
     numeric_tolerance: float = 1e-9
+    scope: str | None = None
+    automatic: object = None
+    channels: object = None
+    amplitude_audit: object = None
 
 
 def _sample(result, method, name):
@@ -68,36 +72,45 @@ def _tensors(packet, backend, family, guard):
     polar = np.arange(37)*360/37 + guard*.47
     rolls = 1+.22*np.cos(np.deg2rad(polar)*17)+.34*np.sin(np.deg2rad(polar)*2)
 
-    def tracked(roll_method, method=backend):
+    def tracked(roll_method, method=backend, registry=None, shifted=False):
         return Diffraction(crystal, materials, sites, settings, beam=fields, backend=method,
-                           experiment=Experiment.track_bragg(hkl, roll_zero_uvw=[0, 1, 0], roll_angles_deg=polar,
+                           backend_options={"recipe_registry": registry},
+                           experiment=Experiment.track_bragg(hkl, roll_zero_uvw=[0, 1, 0], roll_angles_deg=polar + (.13 if shifted else 0.),
                                                              roll_weights=rolls, friedel_weight=.72,
                                                              roll_method=roll_method, f0_mode="as_tabulated"))
 
     if family == "R":
-        plans = {name: tracked(name).prepare() for name in ("explicit", "harmonic")}
-        reference = tracked("explicit", "numpy").run().I_signed.values
+        names = ("explicit", "harmonic")
+        reference = tracked("explicit", "numpy").run()
 
-        def run(name):
-            result = plans[name].run().to_xarray()
-            return _sample(result.I_signed.values, result.roll_method_used.item(), "signed tracked/polarization mean")
+        def observe(plan):
+            result = plan.run().to_xarray()
+            return _sample(result.I_analyzed_signed.values, result.roll_method_used.item(),
+                           {"J_sp_mean": result.J_sp_mean.values})
 
-        return Comparison(tuple(plans), run, lambda: reference, dict(energies=e.tolist(), spin=polar.tolist(),
-                                                                     weights=rolls.tolist(), tracked_hkl=hkl.tolist()))
+        def automatic(registry, shifted=False):
+            return observe(tracked("auto", registry=registry, shifted=shifted).prepare())
+
+        scope = json.loads(tracked("auto", registry=Path("/dev/null")).prepare().metadata_json)["roll_recipe_scope"]
+        return Comparison(names, lambda name: observe(tracked(name).prepare()), lambda: reference.I_analyzed_signed.values,
+                          dict(energies=e.tolist(), spin=polar.tolist(), weights=rolls.tolist(), tracked_hkl=hkl.tolist()),
+                          scope=scope, automatic=automatic, channels=lambda: reference.J_sp_mean.values)
 
     extra = np.random.default_rng(9927).integers(-4, 5, (253, 3))
     if guard == 1:
         hkl = np.r_[hkl, extra]
         q = 2*np.pi*hkl @ np.linalg.inv(crystal.cell_A)
-    experiment = Experiment.at_q(q, f0_mode="as_tabulated")
-    plans = {name: Diffraction(crystal, materials, sites, settings, experiment=experiment, beam=fields,
-                              backend=backend, backend_options={"contraction": name}).prepare()
-             for name in ("einsum", "matmul")}
+    def born(name, registry=None, reversed_rays=False):
+        experiment = Experiment.at_q(q[::-1] if reversed_rays else q, f0_mode="as_tabulated")
+        return Diffraction(crystal, materials, sites, settings, experiment=experiment, beam=fields,
+                           backend=backend, backend_options={"contraction": name, "recipe_registry": registry}).prepare()
+
+    names = ("einsum", "matmul")
     phase = np.exp(-1j*q @ crystal.positions_A.T)*crystal.occupancy[None]
     expected = np.einsum("qs,estv->eqtv", phase, site)
 
-    def run(name):
-        result = plans[name].run()
+    def observe(plan):
+        result = plan.run()
         return _sample(result.to_xarray().F_crystal.values, result.provenance["contraction_selected"],
                        "signed tensor amplitude")
 
@@ -108,8 +121,10 @@ def _tensors(packet, backend, family, guard):
             np.testing.assert_allclose(observed.I_signed, reference.I_signed, rtol=2e-10, atol=2e-10)
         return expected
 
-    return Comparison(tuple(plans), run, oracle, dict(energies=e.tolist(), signed_q=q.tolist(),
-                                                      tracked_hkl=hkl.tolist()))
+    scope = json.loads(born("auto", Path("/dev/null")).metadata_json)["recipe_scope"]
+    return Comparison(names, lambda name: observe(born(name)), oracle,
+                      dict(energies=e.tolist(), signed_q=q.tolist(), tracked_hkl=hkl.tolist()), scope=scope,
+                      automatic=lambda registry, shifted=False: observe(born("auto", registry, shifted)))
 
 
 def _ensemble(packet, backend, guard):
@@ -224,17 +239,41 @@ def _optical(packet, backend, family, guard):
                     edited.release()
             return np.array(answers)
 
-        def run(name):
-            if name == "direct_edits":
-                return _sample(direct(), name, "explicit public response edits")
-            gram = angular_gram(plan, contrast, edits, angles, weights, fields)
-            xp = native.xp
-            coeff = xp.asarray(coefficients)
-            power = xp.einsum("ti,rceij,tj->trce", coeff, gram, coeff).real
-            return _sample(native.to_host(power), name, "complex path Gram, includes setup")
+        def run(name, registry=None, shifted=False):
+            result = plan.run_response_sequence(angles + (.015 if shifted else 0.), contrast, edits, coefficients[:, 1:],
+                                                weights=weights, recipe=name, recipe_registry=registry, **fields)
+            return _sample(native.to_host(result.power), result.diagnostics["executed"], result.diagnostics)
+
+        scope = plan.response_sequence_scope(angles, contrast, edits, coefficients[:, 1:], weights=weights, **fields)
+
+        def amplitude_audit():
+            with native.context():
+                xp = native.xp
+                inc, rev = plan._channels(plan.plan, fields.get("fields"), fields.get("coherency"), fields["analyzer_basis"])
+                basis = plan._response_amplitude_basis(plan.with_response(contrast), contrast, edits, angles,
+                                                       dict(weights=weights, **fields), inc, rev)
+                worst, location = -1., None
+                for index, coeff in enumerate(coefficients):
+                    actual = native.to_host(basis @ xp.asarray(coeff))
+                    reference = native.to_host(signals(plan, contrast+coeff[1]*edits[0]+coeff[2]*edits[1],
+                                                       angles, weights, fields))
+                    np.testing.assert_array_equal(np.isfinite(actual), np.isfinite(reference))
+                    error = np.nan_to_num(actual-reference)
+                    peak = np.nanmax(abs(reference), axis=(0, 1))
+                    if np.any((peak == 0.) & np.any(error != 0., axis=(0, 1))):
+                        raise ValueError("linear response basis changed a dark channel")
+                    relative = abs(error)/np.where(peak > 0., peak, 1.)
+                    coord = np.unravel_index(relative.argmax(), relative.shape)
+                    if relative[coord] > worst:
+                        worst = float(relative[coord])
+                        location = dict(edit=index, coordinate=list(map(int, coord)),
+                                        real=float(error[coord].real), imaginary=float(error[coord].imag))
+            return worst, location
 
         return Comparison(("direct_edits", "angular_gram"), run, direct,
-                          dict(energy_eV=energy, rays=rays, repeats=repeats, coefficients=coefficients.tolist()))
+                          dict(energy_eV=energy, rays=rays, repeats=repeats, coefficients=coefficients.tolist()),
+                          scope=scope, automatic=lambda registry, shifted=False: run("auto", registry, shifted),
+                          amplitude_audit=amplitude_audit)
 
     from NRSS_XRD import LayeredScattering
 
@@ -435,11 +474,15 @@ def screen(case, backend, samples):
     for arm, route in enumerate(routes):
         print(case.names[arm], route[0], median(t[0] for t in times[arm]), observations[arm][1], flush=True)
     selected = all(seen == role or seen == [role] for role, (seen, _) in zip(case.names, routes, strict=True))
-    report = dict(backend=backend, boundary=case.context, arms=case.names, observed=routes, paired_ms=list(zip(*times)),
+    data = dict(expected=expected, baseline=observations[0][0], contender=observations[1][0])
+    if case.channels is not None:
+        data.update(expected_J=case.channels(), baseline_J=routes[0][1]["J_sp_mean"], contender_J=routes[1][1]["J_sp_mean"])
+        routes = [(seen, "signed tracked powers and mean Jones") for seen, _ in routes]
+    report = dict(backend=backend, boundary=case.context, public_scope=case.scope, arms=case.names, observed=routes, paired_ms=list(zip(*times)),
                   median_wall_ms=[median(t[0] for t in rows) for rows in times], eligibility_arms_executed=selected,
                   residual=[item[1] for item in observations], tolerance=case.numeric_tolerance,
                   oracle_seconds=oracle_seconds, full_scoring=False)
-    return report, dict(expected=expected, baseline=observations[0][0], contender=observations[1][0])
+    return report, data
 
 
 def main():

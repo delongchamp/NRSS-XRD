@@ -12,6 +12,8 @@ from .layered_scattering import LayeredScattering, ScatteringRegion, _array_iden
 from .lattice_moments import LatticeMomentCache, _contract_short_grid, _short_grid_size, _short_moments
 from .optics import atomic_f0
 from .polarization import analyzer_reference, coherency_matrices, outgoing_analyzers, polarization_vectors
+from .qualification import recipe_scope, stable_digest
+from .qualified_recipes import read_workflow_recipe
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +101,11 @@ class PreparedAzimuth:
         self._v = None if optical_v is None else _nodes(optical_v, "optical_v")
         if self._u is not None and (self._v[0] <= 0 or np.max(self._u**2)+self._v[-1]**2 >= 1):
             raise ValueError("optical directions must lie above the surface in the forward hemisphere")
+        if region._elastic_terms:
+            if elastic_terms is not None or elastic_reference_Ainv is not None:
+                raise ValueError("specify elastic terms on the region or the azimuth plan once")
+            elastic_terms = dict(region._elastic_terms)
+            elastic_reference_Ainv = region._elastic_reference
         self._terms = tuple((key, frozen(real_array(value, "elastic term")))
                             for key, value in (elastic_terms or {}).items())
         if any(value.shape != (region.motif_size,) for _, value in self._terms):
@@ -526,6 +533,107 @@ class PreparedAzimuth:
         return self._run(azimuth_rad, weights=weights, domain=domain, fields=fields, coherency=coherency,
                          analyzer_basis=analyzer_basis, recipe=recipe, tolerance=tolerance, check_rays=check_rays,
                          return_paths=return_paths)
+
+    def response_sequence_scope(self, azimuth_rad, base, edits, coefficients, *,
+                                weights=None, fields=None, coherency=None, analyzer_basis=None):
+        """Fingerprint ordered inputs for an exact finite-population power sequence."""
+        def digest_optional(value):
+            return None if value is None else _array_identity(np.asarray(value))
+
+        angles = real_array(azimuth_rad, "azimuth_rad")
+        with self.backend.context():
+            normalized = _normalize_weights(self.backend.xp, weights, len(self.plan.valid), len(angles))
+            host_weights = self.backend.to_host(normalized)
+        geometry = stable_digest({
+            "plan": self.plan.jones_recipe_scope(self.region), "angles": digest_optional(angles),
+            "weights": digest_optional(host_weights), "fields": digest_optional(fields),
+            "coherency": digest_optional(coherency), "analyzer": digest_optional(analyzer_reference(analyzer_basis)),
+        })
+        response = stable_digest({
+            "base": digest_optional(np.asarray(base, dtype=complex)), "deltas": digest_optional(np.asarray(edits, dtype=complex)),
+            "edits": digest_optional(real_array(coefficients, "coefficients")),
+            "elastic": [(k, _array_identity(w)) for k, w in self._terms], "elastic_reference": self._reference,
+        })
+        return recipe_scope(self.backend.name, {
+            "device": self.backend.device, "precision": "complex128",
+            "workspace_bytes": self.plan.trial_workspace_bytes, "phase_cache": False,
+        }, "azimuth_response_sequence_power", geometry, response)
+
+    def _response_amplitude_basis(self, base_plan, base, edits, angles, options, inc, rev):
+        xp = self.backend.xp
+
+        def amplitudes(plan):
+            paths = plan.run(angles, return_paths=True, **options).paths
+            return xp.einsum("rcb,rmba,eka->rmcek", rev, paths.sum(axis=(-1, -2)), inc)
+
+        constant = amplitudes(base_plan)
+        perturbations = [amplitudes(self.with_response(base+delta))-constant for delta in edits]
+        return xp.stack([constant, *perturbations], axis=-1)
+
+    def run_response_sequence(self, azimuth_rad, base, edits, coefficients, *, weights=None,
+                              fields=None, coherency=None, analyzer_basis=None,
+                              recipe="direct_edits", recipe_registry=None):
+        """Return powers for base plus a real linear combination of local tensor edits.
+
+        Holds the stack, geometry, elastic response, polarization, and finite
+        angular population fixed. The output axes are edit, ray, analyzer and
+        incident state. Explicit angular weights carry no continuum claim.
+        """
+        angles = real_array(azimuth_rad, "azimuth_rad").copy()
+        coefficients = real_array(coefficients, "coefficients").copy()
+        if angles.ndim != 1 or not len(angles) or coefficients.ndim != 2 or not len(coefficients):
+            raise ValueError("supply a nonempty angular vector and a nonempty coefficient matrix")
+        base = np.array(base, dtype=complex, copy=True)
+        edits = np.array(edits, dtype=complex, copy=True)
+        if (edits.shape != (coefficients.shape[1], *base.shape) or not len(edits)
+                or not np.isfinite(base).all() or not np.isfinite(edits).all()):
+            raise ValueError("each finite response edit must have the base tensor shape")
+        if base.ndim == 3 and not np.allclose(edits, edits.swapaxes(-1, -2), rtol=0, atol=1e-13):
+            raise ValueError("each response edit must be symmetric")
+        fields = None if fields is None else np.array(fields, copy=True)
+        coherency = None if coherency is None else np.array(coherency, copy=True)
+        analyzer_basis = analyzer_reference(analyzer_basis)
+        prep = self.with_response(base)
+        with self.backend.context():
+            xp = self.backend.xp
+            weights = None if weights is None else xp.array(weights, copy=True)
+            w = _normalize_weights(xp, weights, len(self.plan.valid), len(angles))
+            inc, rev = self._channels(self.plan, fields, coherency, analyzer_basis)
+            options = dict(weights=weights, fields=fields, coherency=coherency, analyzer_basis=analyzer_basis)
+            if recipe == "auto":
+                scope = self.response_sequence_scope(
+                    angles, base, edits, coefficients, weights=weights, fields=fields,
+                    coherency=coherency, analyzer_basis=analyzer_basis,
+                )
+                recipe = read_workflow_recipe(recipe_registry, scope, allowed={"angular_gram"}, default="direct_edits")
+            if recipe not in ("direct_edits", "angular_gram"):
+                raise ValueError("unknown response sequence recipe")
+            requested = recipe
+            n = len(edits) + 1
+            # Paths, projected basis, and the contraction have separate live arrays.
+            trial_bytes = 16*len(self.plan.valid)*(len(angles)*(48+8*len(inc)*inc.shape[1]*n)
+                                                    + 4*len(inc)*n*n)
+            if recipe == "angular_gram" and self.plan.valid.any() and trial_bytes <= self._workspace():
+                resource = (MemoryError, xp.cuda.memory.OutOfMemoryError) if self.backend.name == "cupy" else MemoryError
+                try:
+                    basis = self._response_amplitude_basis(prep, base, edits, angles, options, inc, rev)
+                    gram = xp.einsum("rmceki,rmcekj,rm->rceij", basis.conj(), basis,
+                                     xp.broadcast_to(w, (len(self.plan.valid), len(angles))), optimize=True)
+                    axis = xp.asarray(np.column_stack([np.ones(len(coefficients)), coefficients]))
+                    power = xp.einsum("ti,rceij,tj->trce", axis, gram, axis, optimize=True)
+                    valid = xp.asarray(self.plan.valid)
+                    peak = float(xp.max(abs(power[:, valid])))
+                    if (float(xp.max(abs(power[:, valid].imag))) <= 1e-11*peak
+                            and float(xp.min(power[:, valid].real)) >= -1e-11*peak):
+                        return AzimuthResult(xp.maximum(power.real, 0.), None,
+                                             {"requested": requested, "executed": recipe, "trial_bytes": trial_bytes})
+                except resource:
+                    pass
+            power = xp.stack([self.with_response(base + np.tensordot(row, edits, axes=1)).run(
+                angles, **options,
+            ).power for row in coefficients])
+            return AzimuthResult(power, None, {"requested": requested, "executed": "direct_edits",
+                                                "trial_bytes": trial_bytes})
 
     def _run(self, azimuth_rad, *, weights=None, domain=None, fields=None, coherency=None, analyzer_basis=None,
              recipe="direct", tolerance=None, check_rays=None, return_paths=False, audit_reference=None):

@@ -14,6 +14,7 @@ from NRSS_XRD.qualification_policy import paired_statistics, score_scope
 from NRSS_XRD.qualification_runner import FAMILIES, SESSION_SEEDS, FrozenCampaign
 from NRSS_XRD.qualified_recipes import publish_qualified_recipe
 from qualify_exact_jones import ARMS, CASES, _case
+from qualify_finite_workflows import FAMILIES as FINITE_WORKFLOWS, ROLES, cases as finite_cases
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -118,7 +119,7 @@ def freeze(args):
             stage(name, f"{name}-screen", "qualification_cases.py",
                   (e, "result", "--backend", backend, "--family", name, "--samples", 3),
                   ["result/screen.json", "result/arrays.npz"])
-    mandatory = [stage["id"] for stage in stages]
+    mandatory = [stage["id"] for stage in stages if stage["family"] == "E"]
     stage("E", "score-replay-E", Path(__file__).name, ("score", args.manifest.resolve()),
           ["result/decision.json", "result/proof.json"], needs=mandatory)
     plan = dict(family="E", scope=scope, revision=revision, build=wheel_sha, backend=backend,
@@ -128,9 +129,45 @@ def freeze(args):
                 boundary="prepared path Jones to synchronized host", baseline=ARMS[0], candidate=ARMS[1],
                 cases={name: row[0] for name, row in CASES.items()}, memory_cap=caps)
     active = job/"qualified"/wheel_sha/backend/"active.json"
+    registry = str(active.relative_to(job))
+    activations = [dict(registry=registry, scope=scope, family="E")]
+    workflows = {}
+    for family in args.qualify_family or []:
+        sample = finite_cases(family, backend, e)
+        names = list(sample)
+        point_scopes = {name: case.scope for name, case in sample.items()}
+        primary_scope = point_scopes[names[0]]
+        baseline, candidate = sample[names[0]].names
+        workflows[family] = {
+            **plan, "family": family, "scope": primary_scope, "point_scopes": point_scopes,
+            "workload": stable_digest(list(point_scopes.items())),
+            "boundary": "complete finite request through synchronized host",
+            "observable": {"B": "signed tensor amplitudes", "R": "signed projected powers and mean Jones",
+                           "H": "ordered finite-population edit powers"}[family],
+            "cases": dict(zip(names, ROLES, strict=True)), "baseline": baseline,
+            "candidate": candidate, "harmonic": family == "R",
+        }
+        activations.append(dict(registry=registry, scope=primary_scope, family=family))
+        cli = (args.manifest.resolve(), "result", "--family", family)
+        dependencies = []
+        for seed in SESSION_SEEDS:
+            sid = f"{family}-session-{seed}"
+            stage(family, sid, "qualify_finite_workflows.py", (*cli, "--seed", seed),
+                  ["result/session.json", *[f"result/{name}.npz" for name in names]])
+            dependencies.append(sid)
+        for name in names:
+            for arm in range(2):
+                mid = f"{family}-memory-{name}-{arm}"
+                options = ("--trace-library", args.trace_library.resolve()) if args.trace_library else ()
+                stage(family, mid, "qualify_finite_workflows.py",
+                      (*cli, "--case", name, "--arm", arm, *options), ["result/memory.json"])
+                dependencies.append(mid)
+        stage(family, f"score-replay-{family}", Path(__file__).name,
+              ("score", args.manifest.resolve(), "--family", family),
+              ["result/decision.json", "result/proof.json"], needs=dependencies)
     put(args.manifest, dict(format=1, implementation=package_code_digest(), interpreter=sys.executable,
                             wheel_sha256=wheel_sha, inputs=[dict(path=str(x), sha256=sha(x)) for x in entries],
-                            stages=stages, activations=[dict(registry=str(active.relative_to(job)), scope=scope)],
+                            stages=stages, activations=activations, workflows=workflows,
                             exact_jones=plan, environment_identity=identity, fc=str(fc), data=str(e),
                             execution="isolated rehearsal" if not args.release_science else "candidate qualification",
                             release_science=None if not args.release_science else str(args.release_science.resolve())))
@@ -140,23 +177,28 @@ def freeze(args):
 
 def score(args):
     manifest = FrozenCampaign(args.manifest)
-    backend = manifest.plan["exact_jones"]["backend"]
-    plan = manifest.plan["exact_jones"]
+    family = args.family
+    plan = manifest.plan["exact_jones"] if family == "E" else manifest.plan["workflows"][family]
+    backend = plan["backend"]
+    labels = [plan["baseline"], plan["candidate"]]
     fc = Path(manifest.plan["fc"])
     policy = fc/"inputs/cv/policy/gates.json"
     here = Path.cwd()/"result"
     here.mkdir()
-    previous = _attempt(manifest.root, "E-science")
-    science = get(previous/"science.json")
-    if any(row["metrics"][-1] for row in science["cases"]):
-        raise ValueError("a required science row failed")
+    if family == "E":
+        previous = _attempt(manifest.root, "E-science")
+        science = get(previous/"science.json")
+        if any(row["metrics"][-1] for row in science["cases"]):
+            raise ValueError("a required science row failed")
     sessions, stats = [], []
     for seed in SESSION_SEEDS:
-        row = get(_attempt(manifest.root, f"E-session-{seed}")/"session.json")
+        row = get(_attempt(manifest.root, f"{family}-session-{seed}")/"session.json")
         for name, case in row["cases"].items():
-            arms = [get(_attempt(manifest.root, f"E-memory-{name}-{arm}")/"memory.json") for arm in range(2)]
-            if [a["arm"] for a in arms] != list(ARMS) or any(a["case"] != name or a["backend"] != backend for a in arms):
+            arms = [get(_attempt(manifest.root, f"{family}-memory-{name}-{arm}")/"memory.json") for arm in range(2)]
+            if [a["arm"] for a in arms] != labels or any(a["case"] != name or a["backend"] != backend for a in arms):
                 raise ValueError("dedicated peak measurement identity drift")
+            case["fallbacks"].extend([["memory", arm["arm"], seen]
+                                      for arm in arms for seen in arm.get("observed", []) if seen != arm["arm"]])
             case["peaks"] = {k: [a["peaks"][k] for a in arms] for k in plan["memory_cap"]}
             med, lower = paired_statistics([r["wall_ms"] for r in case["pairs"]])
             stats.append(dict(seed=seed, case=name, median=med, lower=lower))
@@ -181,7 +223,7 @@ def score(args):
         written = get(gate)
         if written["wheel_sha256"] != plan["build"] or written["scientific_acceptance"] != "passed":
             raise ValueError("publish only a scientifically accepted wheel")
-        activation, = manifest.plan["activations"]
+        activation, = [item for item in manifest.plan["activations"] if item.get("family", "E") == family]
         registry = manifest.root/activation["registry"]
         root_env = os.environ.copy()
         receipts = []
@@ -189,14 +231,24 @@ def score(args):
         def replay(path, token=None):
             output = here/f"replay-{len(receipts):02}"
             env = root_env | ({"NRSS_XRD_QUALIFICATION_READBACK": token} if token is not None else {})
-            command = [sys.executable, str(SCRIPTS/"qualify_exact_jones.py"), manifest.plan["data"], str(output),
-                       str(policy), "--backend", backend, "--replay-case", next(iter(CASES)), "--registry", str(path)]
+            if family == "E":
+                command = [sys.executable, str(SCRIPTS/"qualify_exact_jones.py"), manifest.plan["data"], str(output),
+                           str(policy), "--backend", backend, "--replay-case", next(iter(CASES)), "--registry", str(path)]
+            else:
+                command = [sys.executable, str(SCRIPTS/"qualify_finite_workflows.py"), str(manifest.manifest), str(output),
+                           "--family", family, "--case", next(iter(plan["cases"])), "--registry", str(path)]
             subprocess.run(command, env=env, check=True)
             result = get(output/"replay.json")
+            limits = dict(get(policy)["ceilings"]["exact"])
+            if plan["harmonic"]:
+                limits.update(get(policy)["harmonic_identity"])
+            if result["scientific_errors"].keys() != limits.keys() or any(
+                    value > limits[key] for key, value in result["scientific_errors"].items()):
+                raise ValueError("fresh automatic replay exceeded scientific bounds")
             receipts.append(result)
             return result
 
-        if not registry.exists():
+        if not registry.exists() or plan["scope"] not in get(registry)["active"]:
             report["publication"] = publish_qualified_recipe(registry, scope=plan["scope"], recipe=plan["candidate"],
                     certificate=dict(verified_gates="passed", plan_digest=stable_digest(plan), evidence_digest=sha(target)),
                     verify=replay, verify_published=replay)
@@ -218,8 +270,10 @@ def main():
     af.add_argument("--trace-library", type=Path)
     af.add_argument("--release-science", type=Path)
     af.add_argument("--screen-all", action="store_true")
+    af.add_argument("--qualify-family", action="append", choices=FINITE_WORKFLOWS)
     sa = actions.add_parser("score")
     sa.add_argument("manifest", type=Path)
+    sa.add_argument("--family", choices=("E", *FINITE_WORKFLOWS), default="E")
     args = p.parse_args()
     if args.mode == "freeze":
         if args.backend == "cupy" and not args.trace_library:
