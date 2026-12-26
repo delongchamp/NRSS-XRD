@@ -131,6 +131,13 @@ def _cuda_accounting(total, entry, budget):
     peak = entry["device_peak_bytes"]
     before = entry["execution_baseline_bytes"]
     after = entry["completed_device_used_bytes"]
+    method = entry["measurement_method"]
+    counts = [entry[key] for key in ("lifetime_allocations","lifetime_releases","physical_samples")]
+    if (method not in ("pool-allocation-snapshots","reconciled-lifetimes","retained-device-growth")
+            or any(type(count) is not int or count < 0 for count in counts) or counts[2] < 2
+            or (method != "reconciled-lifetimes" and (counts[0] == 0 or counts[1] != 0))
+            or (method == "retained-device-growth" and peak != after)):
+        raise ValueError("invalid CUDA lifetime measurement")
     if (entry["device_uuid"] != budget["device_uuid"] or exclusive != initial["used"]
             or not exclusive <= min(before, after) <= max(before, after) <= peak <= initial["total"]-initial["reserved"]
             or final["used"] < exclusive or abs(final["used"]-after) > 2**20

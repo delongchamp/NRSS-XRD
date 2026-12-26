@@ -54,12 +54,26 @@ def compute_residency(uuid):
 def trace_charge(trace, initial, final):
     """Charge the full context and peak VRAM growth once against initial free memory."""
     total = trace.get("measured_absolute_cuda_total_bytes")
+    method = "pool-allocation-snapshots"
     if total is None and trace["trace_complete_at_markers"]:
         total = trace.get("absolute_cuda_total_bytes")
-    if total is None:
-        raise ValueError("CUDA lifetime trace could not certify an absolute peak")
+        method = "reconciled-lifetimes"
     baseline = trace["measurements"]["baseline"]["device_used_bytes"]
     completed = trace["measurements"]["completed"]["device_used_bytes"]
+    events = trace["device_lifetimes_after_baseline"]
+    snapshots = [baseline, *(row["device_used_bytes"] for row in trace["device_usage_after_pool_allocations"]), completed]
+    if (total is None and events and all(event[0] == 1 for event in events)
+            and not trace["invalid_or_dropped"] and not trace["pool_hook_errors"]
+            and trace["async_event_count"] == trace["async_pool_reserved_high_bytes"] == 0
+            and trace["device_bytes_at_end"] == trace["known_device_peak_bytes"]
+            and completed == trace["observed_device_peak_bytes"]
+            and all(first <= second for first,second in zip(snapshots,snapshots[1:]))):
+        # CUDA's fully resident driver pages can exceed the individual payload
+        # sizes in the activity stream. With no device releases, the final
+        # synchronized device count includes all preceding growth.
+        total, method = completed, "retained-device-growth"
+    if total is None:
+        raise ValueError("CUDA lifetime trace could not certify an absolute peak")
     if initial["total"] != final["total"] or initial["reserved"] != final["reserved"]:
         raise ValueError("CUDA device capacity changed during peak measurement")
     # CUDA memory counters omit driver-reserved bytes. Account for existing
@@ -72,4 +86,6 @@ def trace_charge(trace, initial, final):
     return dict(cuda_total=charged, accounting=dict(initial=initial, final=final,
                 execution_baseline_bytes=baseline, completed_device_used_bytes=completed,
                 device_peak_bytes=total, preexisting_subtracted_bytes=initial["used"],
-                measured_peak_increment_bytes=total-baseline))
+                measured_peak_increment_bytes=total-baseline,measurement_method=method,
+                lifetime_allocations=sum(event[0] == 1 for event in events),
+                lifetime_releases=sum(event[0] == 2 for event in events),physical_samples=len(snapshots)))

@@ -36,6 +36,8 @@ def test_budget_changes_only_cuda_memory_gates():
                     final=dict(total=1030,reserved=10,free=1000-usage,used=20+usage),
                     initial_compute_residency_mib={"1": 0},final_compute_residency_mib={"1": 0, "2": 0},
                     execution_baseline_bytes=40,completed_device_used_bytes=20+usage,device_peak_bytes=20+usage,
+                    measurement_method="retained-device-growth",lifetime_allocations=1,lifetime_releases=0,
+                    physical_samples=3,
                     preexisting_subtracted_bytes=20,measured_peak_increment_bytes=usage-20)
 
     def case(seed, label):
@@ -62,6 +64,7 @@ def test_budget_changes_only_cuda_memory_gates():
         ("errors", "power_peak", .01),
         ("cuda_accounting", 1, dict(accounting(300),preexisting_subtracted_bytes=0)),
         ("cuda_accounting", 1, dict(accounting(300),final_compute_residency_mib={"1": 1, "2": 0})),
+        ("cuda_accounting", 1, dict(accounting(300),lifetime_releases=1)),
     ):
         faulty = deepcopy(record)
         faulty["sessions"][0]["cases"]["test"][gate][evidence] = challenger

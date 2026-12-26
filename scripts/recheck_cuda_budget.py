@@ -50,6 +50,14 @@ def charge(outside, checked, device, size):
         require(snapshot["reserved"]+snapshot["free"]+snapshot["used"]==snapshot["total"],"counter frame accounting")
     before, after = checked["execution_baseline_bytes"],checked["completed_device_used_bytes"]
     peak = checked["device_peak_bytes"]
+    source = checked["measurement_method"]
+    counts = [checked[k] for k in ("lifetime_allocations","lifetime_releases","physical_samples")]
+    require(all(type(n) is int and n >= 0 for n in counts) and counts[-1]>=2,"total lifetime and sample counters")
+    require(source in {"pool-allocation-snapshots","reconciled-lifetimes","retained-device-growth"},"device peak method")
+    if source in {"pool-allocation-snapshots","retained-device-growth"}:
+        require(counts[0]>0 and counts[1]==0,"persistent device allocations")
+    if source=="retained-device-growth":
+        require(peak==after,"complete retained peak")
     require(checked["device_uuid"]==device["device_uuid"] and outside==t0["used"],"pre-existing occupancy identity")
     require(peak >= max(before,after) and peak <= t0["total"]-t0["reserved"], "absolute device peak")
     require(outside <= min(before,after,t1["used"]) and abs(t1["used"]-after)<=2**20,"device measurement reconciliation")

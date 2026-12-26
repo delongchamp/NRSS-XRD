@@ -43,4 +43,6 @@ The budget applies to each measured CUDA live, reserved and total peak. Total is
 
 A budget-qualified pixel recipe matches one verified physical request and GPU. The automatic route checks then-current CUDA free memory against its measured incremental peak and applies the frozen ray block and workspace. Insufficient free memory or CUDA allocation exhaustion uses the verified compact route. A fresh request is needed to see an activation or an undo.
 
+Cold peak measurements include allocator activity from the first public call. If CUPTI shows only retained device growth, with no asynchronous allocation, releases, dropped records or decrease between physical samples, the synchronized completion counter gives the total peak including driver page residency. A trace with releases must have independently reconciled lifetime and physical counters.
+
 Finite optical response sequences fix the propagation stack, laboratory polarization, motif and angular population. ``PreparedAzimuth.run_response_sequence`` takes a base site contrast, a set of tensor edits and one real coefficient row per response. Its power axes are edit, ray, analyzer and incident state. The direct route solves individual edits. The exact angular Gram route forms coherent amplitudes per grain before averaging their powers. A continuous angular density uses independently resolved quadrature.
