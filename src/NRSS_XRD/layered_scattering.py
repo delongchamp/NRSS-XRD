@@ -205,8 +205,8 @@ def _array_identity(array):
 
 
 def _validate_recipe(recipe, workspace_bytes):
-    if recipe not in ("direct", "incident_reuse", "compact", "translations", "auto"):
-        raise ValueError("recipe must be direct, incident_reuse, compact, translations or auto")
+    if recipe not in ("direct", "incident_reuse", "compact", "compact_fused", "translations", "auto"):
+        raise ValueError("recipe must be direct, incident_reuse, compact, compact_fused, translations or auto")
     if (isinstance(workspace_bytes, (bool, np.bool_))
             or not isinstance(workspace_bytes, (int, np.integer)) or workspace_bytes < 1):
         raise ValueError("trial_workspace_bytes must be a positive integer")
@@ -222,7 +222,9 @@ class LayeredScattering:
     The default recipe is the explicit sitewise solver. The incident_reuse
     trial accepts finite host layers within its workspace budget in bytes.
     The compact recipe factorizes identical repeats, including complex
-    normal momentum. The translations recipe evaluates individual copies.
+    normal momentum. The explicit CUDA compact_fused trial uses a fused
+    complex128 contraction on eligible finite-layer tiles. The translations
+    recipe evaluates individual copies.
     Ineligible incident reuse switches to the sitewise solver. last_recipe records the most recent
     successful Jones evaluation's route. The auto recipe accepts a local
     recipe_registry for exact scopes approved through public Jones replay.
@@ -251,6 +253,8 @@ class LayeredScattering:
         _validate_recipe(recipe, trial_workspace_bytes)
         if recipe_registry is not None and recipe != "auto":
             raise ValueError("recipe_registry requires recipe='auto'")
+        if recipe == "compact_fused" and backend != "cupy":
+            raise ValueError("compact_fused requires the cupy backend")
         if not isinstance(stack, LayerStack):
             raise TypeError("stack must be a LayerStack")
         energy = real_array(energy_eV, "energy_eV")
@@ -276,6 +280,7 @@ class LayeredScattering:
         self.trial_workspace_bytes = int(trial_workspace_bytes)
         self.last_recipe = None
         self.last_stable_regions = 0
+        self.last_fused_tiles = 0
         self.population_recipes = {}
         self.energy_eV = float(energy)
         self.backend = modes_in[0].backend
@@ -345,7 +350,7 @@ class LayeredScattering:
             budget = min(budget, int(0.65 * self.backend.xp.cuda.runtime.memGetInfo()[0]))
         return indices if estimate <= budget else None
 
-    def _reuse_paths(self, layer, sites, index, lateral):
+    def _reuse_paths(self, layer, sites, index, lateral, *, fused=False):
         """Keep both incident fields and paths per site, then contract each exit phase."""
         xp = self.backend.xp
         top, bottom = self.stack.interface_depth_A[index-1:index+1]
@@ -356,8 +361,17 @@ class LayeredScattering:
         reverse = self._reverse_fields(layer, np.array([top, bottom]), paths=True)
         tensor = xp.asarray(contrast) * xp.asarray(occupancy[:, None, None])
         source = xp.einsum("sqp,savp->savq", tensor, incident).reshape(len(depths), 12)
-        position = xp.asarray(position[:, :2])
-        lateral_phase = xp.exp(-1j * (position @ lateral.T)).T
+        plane = position[:, :2]
+        fused = (fused and 64 <= len(plane) <= 4096
+                 and np.max(abs(self.q_lab_Ainv[:, :2]), axis=0) @ np.max(abs(plane), axis=0) <= 128.)
+        position = xp.asarray(plane)
+        lateral_phase = None
+        if fused:
+            from ._cuda_phase import projected_phase
+
+            self.last_fused_tiles += 1
+        else:
+            lateral_phase = xp.exp(-1j * (position @ lateral.T)).T
         paths = xp.empty((len(self.valid), 2, 2, 2, 2), dtype=xp.complex128)
         for polarization, mode in enumerate(self._modes_rev):
             height = mode.depth_wave_number_Ainv[:, index, None]
@@ -365,12 +379,18 @@ class LayeredScattering:
                 # Passive height has a nonnegative imaginary part. Distances
                 # from the corresponding interface are nonnegative, even
                 # in thick or strongly absorbing films.
-                phase = xp.exp(1j * (height * xp.asarray(distance)))
-                phase *= lateral_phase
-                projected = (phase @ source).reshape(len(self.valid), 2, 2, 3)
+                distance = xp.asarray(distance)
+                if fused:
+                    projected = projected_phase(xp, lateral, position, height[:, 0], distance, source)
+                else:
+                    phase = xp.exp(1j * (height * distance))
+                    phase *= lateral_phase
+                    projected = phase @ source
+                    del phase
+                projected = projected.reshape(len(self.valid), 2, 2, 3)
                 exit_vector = reverse[path, :, polarization, path]
                 paths[:, polarization, :, path, :] = xp.einsum("ravq,rq->rav", projected, exit_vector)
-                del phase, projected
+                del projected
         return paths
 
     def _site_limit(self):
@@ -416,7 +436,7 @@ class LayeredScattering:
             shape = shape * anchor * _attenuated_repeat(xp, xp.where(reverse, -z, z), count)
         return shape
 
-    def _compact_jones(self, regions, lateral):
+    def _compact_jones(self, regions, lateral, *, fused=False):
         xp = self.backend.xp
         total = xp.zeros((len(self.valid), 2, 2, 2, 2), dtype=xp.complex128)
         names = tuple(item.name for item in self.stack.layers)
@@ -453,7 +473,7 @@ class LayeredScattering:
                 part = slice(start, start+limit)
                 sites = positions[part], region._contrast[part], region._occupancy[part]
                 if scale is not None:
-                    total += self._reuse_paths(region.layer, sites, index, lateral) * scale
+                    total += self._reuse_paths(region.layer, sites, index, lateral, fused=fused) * scale
                 else:
                     total += self._momentum_block(region.layer, index, sites, lateral, near, far, vectors, counts)
         return total
@@ -507,22 +527,30 @@ class LayeredScattering:
             indices = self._reuse_layers(regions) if recipe == "incident_reuse" else None
             stable, ordinary = [], []
             for region in regions:
-                centered = self._centered_region(region, explicit=recipe != "compact")
+                centered = self._centered_region(region, explicit=recipe not in ("compact", "compact_fused"))
                 if centered is None:
                     ordinary.append(region)
                 else:
                     stable.append((region, centered))
             self.last_stable_regions = len(stable)
+            self.last_fused_tiles = 0
             if indices is not None:
                 indices = tuple(idx for region, idx in zip(regions, indices, strict=True) if region in ordinary)
             regions = ordinary
             self.last_recipe = "direct"
             channels = None
-            if recipe == "compact":
-                channels = self._compact_jones(regions, lateral)
+            if recipe in ("compact", "compact_fused"):
+                fused = recipe == "compact_fused" and self.backend.name == "cupy"
+                if fused:
+                    try:
+                        channels = self._compact_jones(regions, lateral, fused=True)
+                    except xp.cuda.memory.OutOfMemoryError:
+                        self.last_fused_tiles = 0
+                if channels is None:
+                    channels = self._compact_jones(regions, lateral)
                 if not return_paths:
                     channels = channels.sum(axis=(-1, -2))
-                self.last_recipe = recipe
+                self.last_recipe = "compact_fused" if self.last_fused_tiles else "compact"
             elif recipe == "translations":
                 channels = self._sitewise_jones(regions, lateral, return_paths, per_copy=True)
                 self.last_recipe = recipe
@@ -547,7 +575,7 @@ class LayeredScattering:
             for region, (index, near, far, vectors, counts, centered) in stable:
                 values = self._momentum_block(
                     region.layer, index, (region._geometry()[0], region._contrast, region._occupancy),
-                    lateral, near, far, vectors, counts, centered=centered, explicit_repeat=recipe != "compact",
+                    lateral, near, far, vectors, counts, centered=centered, explicit_repeat=recipe not in ("compact", "compact_fused"),
                 )
                 channels += values if return_paths else values.sum(axis=(-1, -2))
             mask = xp.asarray(self.valid).reshape((len(self.valid),) + (1,)*(channels.ndim - 1))

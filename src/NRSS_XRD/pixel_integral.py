@@ -113,6 +113,7 @@ def layered_pixel_integral(
     groups = tuple(tuple(members(float(energy))) for energy in energies) if callable(members) else (tuple(members),) * len(energies)
     medium = resolve_backend(backend, device)
     incident = [None] * len(energies)
+    routes = {}
     attenuation = [straight_attenuation(stack, energy) if propagation == "straight" else None for energy in energies]
     tested_orders = np.unique([o for o in (1, 2, 3, 5, 9, 17, 25, 33, max_order) if o <= max_order])
     for v, u in np.argwhere(geometry.roi.values):
@@ -138,10 +139,13 @@ def layered_pixel_integral(
                             calc = incident[scan]._with_rays(rays[block])
                         value = calc.population(groups[scan], weights=weights, fields=fields, coherency=coherency,
                                                 analyzer_basis=analyzer_basis)
+                        for method, count in calc.population_recipes.items():
+                            routes[method] = routes.get(method, 0)+count
                     else:
                         with medium.context():
                             value = grazing_born_power(medium, stack, energies[scan], beam, rays[block], groups[scan],
                                                        weights, analyzer_basis, attenuation[scan])
+                        routes[propagation] = routes.get(propagation, 0)+1
                     with medium.context():
                         signals[scan] += np.einsum("r,rce->ce", omega[block], medium.to_host(value))
                 if previous is None:
@@ -183,6 +187,7 @@ def layered_pixel_integral(
         I_raw=(dims + ("incident",), mean, {"units": "electron^2", "statistic": "solid-angle weighted mean"}),
     )
     result.attrs["provenance_json"] = json.dumps(dict(solver=propagation, schema_version=1, observable="pixel_integral",
-                                                     recipe=recipe, backend=backend, rtol=relative,
+                                                     recipe=recipe, backend=backend, executed_group_tiles=routes,
+                                                     rtol=relative,
                                                      atol_electron2_sr=absolute, max_order=max_order))
     return result

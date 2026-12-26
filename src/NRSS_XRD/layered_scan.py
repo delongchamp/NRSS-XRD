@@ -91,6 +91,7 @@ class PreparedLayeredScan:
             raise ValueError("ray_block must be a positive integer")
         reporting_roi = np.ones(self.panel.shape, bool) if self.roi is None else self.roi
         readout = ~self.panel.mask & reporting_roi
+        routes = {}
         for flat, ((scan, node), groups) in enumerate(zip(np.ndindex(shape), self.members, strict=True)):
             if self._geometry[flat] is not None:
                 q[scan, node] = self._geometry[flat].q_lab_xyz.values[0]
@@ -132,6 +133,12 @@ class PreparedLayeredScan:
                         )
                         output[pixels] = native.to_host(value)
                 integral[scan, node] = power[scan, node]*omega[..., None, None]
+            if self.propagation == "dwba" or self.pixel_integral:
+                node_routes = json.loads(product.attrs["provenance_json"])["executed_group_tiles"]
+            else:
+                node_routes = {self.propagation: (len(ids)+ray_block-1)//ray_block}
+            for method, count in node_routes.items():
+                routes[method] = routes.get(method, 0)+count
             valid[scan, node] = allowed[0] if self.propagation != "dwba" and not self.pixel_integral else product.valid.values[0]
             angle[scan, node] = omega
             q[scan, node] = product.q_lab_xyz.values[0]
@@ -165,7 +172,7 @@ class PreparedLayeredScan:
             requested_recipe=recipe, missing_policy=self.missing_policy,
             analyzer_basis=self.analyzer_basis.tolist() if isinstance(self.analyzer_basis, np.ndarray) else self.analyzer_basis,
             analyzer_transmission=self.analyzer_weights.tolist(),
-            pixel_measure="footprint integral" if self.pixel_integral else "center times solid angle",
+            executed_group_tiles=routes, pixel_measure="footprint integral" if self.pixel_integral else "center times solid angle",
             population="node-weighted probabilities, absolute valid mass",
         ), sort_keys=True)
         if self._dose is not None:
