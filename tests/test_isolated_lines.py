@@ -109,3 +109,59 @@ def test_signed_lines_and_shared_aperture(tmp_path):
 @pytest.mark.gpu
 def test_signed_lines_and_shared_aperture_cuda(tmp_path):
     check_signed_and_aperture("cupy", tmp_path)
+
+
+def check_admitted_tensor_tail(backend, tmp_path):
+    from scipy.spatial.transform import Rotation
+
+    from NRSS_XRD.conventions import HC_EV_A
+    from test_crystal_scalar import make_cif
+
+    cif = make_cif(tmp_path, "_space_group_name_H-M_alt 'P 1 21 1'", "C1 C 0 0 0 1")
+    crystal = Crystal.from_cif(cif)
+    threshold = HC_EV_A/10
+    beam = Beam((1., 0., 0.), fields=[[0., 1., 0.], [0., 0., 1.]])
+    theta = np.pi-.043
+    ray = np.array([np.cos(theta), np.sin(theta)*.6, np.sin(theta)*.8])
+    g = np.linalg.solve(crystal.cell_A.T, [0., 2*np.pi, 0.])
+    pose = Rotation.align_vectors((ray-beam.k_in)[None], g[None])[0].as_matrix()
+    texture = Texture([pose])
+    width = np.array([.014, .016, .013])
+    lines = IsolatedLines(PeakProfile(width), .045, hkl=[[0, 1, 0], [0, -1, 0]])
+    response = np.eye(3, dtype=complex)
+    response[0, 1] = response[1, 0] = .15-.2j
+
+    def sample(tensor):
+        d = Diffraction(crystal, {1: Material(1, "contrast", OpticalConstants.constant(tensor))},
+                        dict.fromkeys(crystal.site_ids, 1), {"Energies": [.99*threshold, threshold]},
+                        experiment=Experiment.powder_rays([ray], lines=lines, f0_mode="as_tabulated",
+                                                          analyzer_basis=[0., 1., 0.]),
+                        texture=texture, beam=beam, backend=backend)
+        return d.run()
+
+    tensor = sample(response)
+    scalar = sample(1.)
+    sign = np.flatnonzero((tensor.hkl.values == [0, 1, 0]).all(axis=1)).item()
+    assert bool(tensor.line_scalar_absent[sign])
+    np.testing.assert_array_equal(tensor.line_radial_center_accessible[:, sign], [False, False])
+    assert tensor.line_radial_supported[:, sign].all()
+    assert abs(float(tensor.line_pose_ewald_residual[0, 0, sign])) > .01
+    np.testing.assert_allclose(scalar.I_line_analyzed.values, 0., atol=1e-24)
+    F = 2*(response-np.eye(3))
+    projected = tensor.analyzer_basis_xyz.values[0] @ pose @ F @ pose.T @ beam.fields([0.]).T
+    q = 2*np.pi / wavelength_A(.99*threshold) * (ray-beam.k_in)
+    principal = q @ pose-g
+    sigma = width / np.sqrt(8*np.log(2))
+    density = np.prod(np.exp(-.5*(principal/sigma)**2)/(np.sqrt(2*np.pi)*sigma))
+    expected = density*(2*np.pi)**3/np.linalg.det(crystal.cell_A)*abs(projected)**2
+    assert expected.max() > 0.
+    np.testing.assert_allclose(tensor.I_line_analyzed.values[sign, 0, 0], expected, rtol=2e-12, atol=2e-15)
+
+
+def test_admitted_tensor_tail(tmp_path):
+    check_admitted_tensor_tail("numpy", tmp_path)
+
+
+@pytest.mark.gpu
+def test_admitted_tensor_tail_cuda(tmp_path):
+    check_admitted_tensor_tail("cupy", tmp_path)
