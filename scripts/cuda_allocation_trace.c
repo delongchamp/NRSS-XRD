@@ -24,6 +24,13 @@ static void CUPTIAPI complete(CUcontext context, uint32_t stream,
         CUpti_Activity *record = NULL;
         CUptiResult status;
         while ((status = cuptiActivityGetNextRecord(buffer, valid, &record)) == CUPTI_SUCCESS) {
+            if (record->kind == CUPTI_ACTIVITY_KIND_MEMORY_POOL) {
+                const CUpti_ActivityMemoryPool3 *pool = (const CUpti_ActivityMemoryPool3 *)record;
+                fprintf(trace, "# driver_pool,%" PRIu64 ",%u,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u\n",
+                    pool->timestamp, pool->memoryPoolOperationType, pool->deviceId, pool->address,
+                    pool->size, pool->utilizedSize, pool->isManagedPool);
+                continue;
+            }
             if (record->kind != CUPTI_ACTIVITY_KIND_MEMORY2) continue;
             const CUpti_ActivityMemory4 *m = (const CUpti_ActivityMemory4 *)record;
             fprintf(trace, "%" PRIu64 ",%u,%u,%" PRIu64 ",%" PRIu64 ",%u,%u,%u,%u,%u,%u,%s\n",
@@ -48,7 +55,9 @@ int capture_begin(const char *path)
     fputs("ns,operation,kind,address,bytes,pid,device,context,stream,async,correlation,source\n", trace);
     CUptiResult status = cuptiActivityRegisterCallbacks(request, complete);
     if (status != CUPTI_SUCCESS) return (int)status;
-    return (int)cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMORY2);
+    status = cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMORY2);
+    if (status != CUPTI_SUCCESS) return (int)status;
+    return (int)cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMORY_POOL);
 }
 
 int capture_marker(const char *label)
@@ -64,6 +73,8 @@ int capture_marker(const char *label)
 int capture_end(void)
 {
     CUptiResult status = cuptiActivityDisable(CUPTI_ACTIVITY_KIND_MEMORY2);
+    if (status != CUPTI_SUCCESS) return (int)status;
+    status = cuptiActivityDisable(CUPTI_ACTIVITY_KIND_MEMORY_POOL);
     if (status != CUPTI_SUCCESS) return (int)status;
     status = cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
     fflush(trace);
