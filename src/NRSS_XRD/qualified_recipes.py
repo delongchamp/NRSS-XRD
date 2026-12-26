@@ -5,10 +5,11 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from secrets import token_hex
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 _FORMAT = "layered-convergence-1"
-_RECIPES = {"incident_reuse", "compact"}
+_RECIPES = {"incident_reuse", "compact", "compact_fused"}
 
 
 def _canonical(record):
@@ -60,27 +61,73 @@ def _evidence(path, digest):
     return json.loads(content)
 
 
+def _readable_generation(path):
+    journal = _journal(path)
+    if not journal.exists():
+        return True
+    token = os.getenv("NRSS_XRD_QUALIFICATION_READBACK")
+    if not token:
+        return False
+    transaction = json.loads(journal.read_bytes())
+    return (token == transaction.get("readback_token") and str(path.resolve()) == transaction["path"]
+            and _hash(path.read_bytes()) == transaction["after"])
+
+
 def qualified_recipe(path, scope, record):
     """Accept one verified build-bound exact route and its local certificate."""
     from .qualification import package_code_digest
 
     path = Path(path)
-    if _journal(path).exists() or record["format"] != _FORMAT or record["implementation"] != package_code_digest():
+    if not _readable_generation(path) or record["format"] != _FORMAT or record["implementation"] != package_code_digest():
         return "direct"
     entry = record["active"][scope]
     if entry["recipe"] not in _RECIPES:
         return "direct"
     certificate = _evidence(path, entry["proof"])
+    status = certificate["verified_gates"]
+    if status == "provisional":
+        location = os.getenv("NRSS_XRD_QUALIFICATION_STAGE")
+        if (location is None or path.parent.resolve() != Path(location).resolve()
+                or certificate.get("provisional_directory") != str(path.parent.resolve())):
+            return "direct"
+    elif status != "passed":
+        return "direct"
     if (certificate["format"] != _FORMAT or certificate["scope"] != scope
             or certificate["implementation"] != record["implementation"]
-            or certificate["recipe"] != entry["recipe"] or certificate["verified_gates"] != "passed"
+            or certificate["recipe"] != entry["recipe"]
             or not all(_valid_digest(certificate[k]) for k in ("plan_digest", "evidence_digest"))):
         return "direct"
     # A reader may open a pending generation just before crash recovery.
     # Confirm the entry still names the current on-disk generation.
-    if json.loads(path.read_bytes()) != record or _journal(path).exists():
+    if json.loads(path.read_bytes()) != record or not _readable_generation(path):
         return "direct"
     return entry["recipe"]
+
+
+def stage_qualified_recipes(directory, entries, *, plan_digest, evidence_digest):
+    """Create a provisional registry for public dispatch timing in a fresh private directory."""
+    from .qualification import package_code_digest
+
+    if not entries or not all(_valid_digest(scope) and recipe in _RECIPES for scope, recipe in entries.items()):
+        raise ValueError("provisional entries require approved recipes and exact scopes")
+    if not all(_valid_digest(x) for x in (plan_digest, evidence_digest)):
+        raise ValueError("staging requires frozen plan and science digests")
+    directory = Path(directory).resolve()
+    directory.mkdir(mode=0o700)
+    implementation = package_code_digest()
+    active = {}
+    for scope, recipe in entries.items():
+        proof = _canonical({
+            "format": _FORMAT, "scope": scope, "recipe": recipe, "implementation": implementation,
+            "verified_gates": "provisional", "provisional_directory": str(directory),
+            "plan_digest": plan_digest, "evidence_digest": evidence_digest,
+        })
+        digest = _hash(proof)
+        _publish(directory / f"proof-{digest}.json", proof)
+        active[scope] = {"recipe": recipe, "proof": digest}
+    path = directory / "active.json"
+    _publish(path, _canonical({"format": _FORMAT, "implementation": implementation, "active": active, "history": []}))
+    return path
 
 
 def _previous(path):
@@ -112,12 +159,14 @@ def recover_qualified_recipes(path):
         return _recover(path)
 
 
-def publish_qualified_recipe(path, *, scope, recipe, certificate, verify):
+def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify_published=None):
     """Publish a replayed exact scope using verified local harness evidence.
 
     verify must check the supplied staged registry in a fresh interpreter
     and confirm the expected public route. Its return value is a readback
-    receipt. The active path is hidden from dispatch throughout a transaction.
+    receipt. An optional verify_published(path, token) checks the actual path
+    in a fresh interpreter with NRSS_XRD_QUALIFICATION_READBACK set to token.
+    Other readers fail closed while the transaction is in progress.
     """
     from .qualification import _locked, package_code_digest
 
@@ -144,20 +193,31 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify):
         with TemporaryDirectory(dir=path.parent) as tmp:
             stage = Path(tmp) / path.name
             _publish(stage.parent / receipt_name, proof)
+            for other in record["active"].values():
+                other_digest = other["proof"]
+                if other_digest != digest:
+                    _evidence(path, other_digest)
+                    name = f"proof-{other_digest}.json"
+                    _publish(stage.parent / name, (path.parent / name).read_bytes())
             _publish(stage, generation)
             staged = verify(stage)
             if staged.get("observed_recipe") != recipe:
                 raise ValueError("fresh staged replay selected the wrong recipe")
             _publish(path.parent / receipt_name, proof)
             journal = _journal(path)
+            token = token_hex(32)
             _publish(journal, _canonical({"before": None if prior is None else b64encode(prior).decode(),
-                                          "after": _hash(generation)}))
+                                          "after": _hash(generation), "path": str(path.resolve()),
+                                          "readback_token": token}))
             try:
                 _publish(path, generation)
                 if path.read_bytes() != generation:
                     raise ValueError("published registry differs from the replayed generation")
-                _publish(stage, path.read_bytes())
-                confirmed = verify(stage)
+                if verify_published is None:
+                    _publish(stage, path.read_bytes())
+                    confirmed = verify(stage)
+                else:
+                    confirmed = verify_published(path, token)
                 if confirmed.get("observed_recipe") != recipe:
                     raise ValueError("fresh generation readback selected the wrong recipe")
                 _publish(journal, None)

@@ -89,6 +89,9 @@ class FrozenCampaign:
                     or not set(stage["needs"]).issubset(self.stages) or stage["family"] not in FAMILIES
                     or stage["backend"] not in ("numpy", "cupy")):
                 raise ValueError(f"invalid stage, unseen dependency or family for {name}")
+            if (not isinstance(stage["argv"], list) or not stage["argv"]
+                    or not all(type(value) is str for value in stage["argv"])):
+                raise ValueError(f"declare the exact argument list for {name}")
             if not stage["outputs"] or len(set(stage["outputs"])) != len(stage["outputs"]):
                 raise ValueError(f"declare the evidence files for {name}")
             reserved = {"stdout.log", "stderr.log", "receipt.json", "start.json", "running.json"}
@@ -106,8 +109,8 @@ class FrozenCampaign:
             if not path.is_absolute() or _file_digest(path) != item["sha256"]:
                 raise ValueError(f"frozen input changed: {path}")
         wheel = self.plan["wheel_sha256"]
-        if not any(x["sha256"] == wheel and x["path"].endswith(".whl") for x in self.plan["inputs"]):
-            raise ValueError("the installed wheel must be included in frozen inputs")
+        if sum(x["sha256"] == wheel and x["path"].endswith(".whl") for x in self.plan["inputs"]) != 1:
+            raise ValueError("include the one installed wheel in frozen inputs")
 
     def _verify_installed(self):
         wheel = next(x["path"] for x in self.plan["inputs"]
@@ -160,7 +163,7 @@ class FrozenCampaign:
                 records[name] = {"state": state}
         return records
 
-    def _run_stage(self, stage, dependencies):
+    def _run_stage(self, stage, dependencies, lock_fd):
         root = self.journal / stage["id"]
         root.mkdir(parents=True, exist_ok=True)
         attempts = [int(path.name.split("-")[1]) for path in root.glob("attempt-*")]
@@ -180,7 +183,10 @@ class FrozenCampaign:
         }
         _publish(attempt / "start.json", _canonical(identity))
         with (attempt / "stdout.log").open("xb") as output, (attempt / "stderr.log").open("xb") as error:
-            child = subprocess.Popen(command, cwd=attempt, env=environment, stdout=output, stderr=error)
+            # The inherited lock keeps another scheduler from running this
+            # stage while the worker still runs after a coordinator crash.
+            child = subprocess.Popen(command, cwd=attempt, env=environment, stdout=output, stderr=error,
+                                     pass_fds=(lock_fd,))
             _publish(attempt / "running.json", _canonical({"pid": child.pid, "utc_started": started}))
             exit_code = child.wait()
             for stream in (output, error):
@@ -204,14 +210,14 @@ class FrozenCampaign:
 
     def resume(self):
         """Verify all completed stages and execute the earliest eligible new stage."""
-        with _locked(self.root / "campaign"):
+        with _locked(self.root / "campaign") as lock_fd:
             records = {}
             for name, stage in self.stages.items():
                 self.verify_inputs()
                 dependencies = {needed: records[needed] for needed in stage["needs"]}
                 record = self._record(stage, dependencies)
                 if record is None:
-                    record = self._run_stage(stage, dependencies)
+                    record = self._run_stage(stage, dependencies, lock_fd)
                 records[name] = stable_digest(record)
         return self.status()
 
