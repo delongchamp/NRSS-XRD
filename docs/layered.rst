@@ -192,6 +192,24 @@ an error. The labeled result preserves per-node geometry, individual
 analyzer powers, solid-angle integrals and combined powers in chronological
 scan order. Node averaging runs on the host after native scattering.
 
+Pass ``propagation="born"`` for vacuum plane waves or
+``propagation="straight"`` for coherent Beer attenuation in an isotropic
+reflection stack. The latter applies half the summed incident and exit
+optical path in the amplitude exponent at each occupied site. Groups of
+regions keep their complex phase until projection. DWBA already includes
+attenuation and reflection in its fields.
+
+Supply ``dose_options`` to attach the chronological dose ledger. The model
+integral uses illumination probabilities. The exposure integral multiplies
+each physical footprint integral by intercepted illumination at the same
+node. Intercepted illumination already includes the node probability.
+``DetectorResponse`` adds fluorescence to source footprints, distributes
+their signal through an optional PSF, applies node-specific efficiency and
+throughput, accumulates the weighted nodes, and adds scan readout
+background. A PSF uses zero outside the physical panel. Source pixels may
+be outside the reporting ROI and at inactive readout locations. Absolute
+counts require photon and reduced-power detector calibrations.
+
 ``reduce_peak_profile`` consumes a physical signed linecut as an array of
 bin-integrated values. Fixed and predicted-center apertures return clipped
 observed areas. A local Gaussian with affine background returns a separate
@@ -201,6 +219,10 @@ bin integrals and their associated standard deviations preserves centroid,
 FWHM and fit status. Report truncation and overlap flags with the estimated
 areas. Lesson 12 shows the preflight,
 ordered scan and peak fit from an installed wheel.
+``reduce_scan_peak`` reduces one chosen scan and channel of the measured
+detector response along panel columns. Supply physical signed bin edges
+for the linecut and opt into the independent-bin approximation explicitly
+when passing variance for bins correlated by detector response or rebinning.
 
 ``PreparedAzimuth.prepare_quadrature`` freezes the accepted weights and
 shifted audit for a direct continuous average. Its ``run`` method repeats

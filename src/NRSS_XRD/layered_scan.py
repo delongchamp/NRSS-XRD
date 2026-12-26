@@ -5,19 +5,22 @@ import json
 
 import numpy as np
 
+from .backends import resolve_backend
 from .conventions import frozen
 from .detector import DetectorPanel
 from .ensemble import probabilities
 from .illumination import IlluminationSchedule
+from .instrument import DetectorResponse, apply_scan_response
 from .layered_scattering import ScatteringRegion, _layered_center_support, layered_panel
 from .layers import LayerStack
 from .pixel_integral import layered_pixel_integral
 from .polarization import analyzer_reference, analyzer_weights
+from .propagation import grazing_born_power, straight_attenuation
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class PreparedLayeredScan:
-    """A fixed panel and preflighted energy-dependent DWBA population per illumination node."""
+    """A fixed panel and preflighted energy-dependent population per illumination node."""
 
     stack: LayerStack
     illumination: IlluminationSchedule
@@ -33,6 +36,13 @@ class PreparedLayeredScan:
     _status: tuple
     _center_count: np.ndarray
     _footprint_count: np.ndarray
+    propagation: str
+    _attenuation: tuple
+    _solve_panel: DetectorPanel
+    _solve_roi: np.ndarray | None
+    _compute_count: np.ndarray
+    detector_response: DetectorResponse | None
+    _dose: object | None
 
     @property
     def preflight(self):
@@ -55,6 +65,7 @@ class PreparedLayeredScan:
         )
         if self.pixel_integral:
             report["expected_live_pixel_footprints"] = (("scan", "node"), self._footprint_count)
+        report["expected_computed_pixels"] = (("scan", "node"), self._compute_count)
         return report
 
     def run(self, *, backend="numpy", device=None, recipe="direct", ray_block=256, rtol=1e-6, max_order=33):
@@ -74,6 +85,12 @@ class PreparedLayeredScan:
         angle = np.full(valid.shape, np.nan)
         power = np.full((*valid.shape, 2, n_fields), np.nan)
         integral = np.full_like(power, np.nan)
+        if self.propagation != "dwba" and recipe != "direct":
+            raise ValueError("Born and straight paths require the direct recipe")
+        if type(ray_block) is not int or ray_block < 1:
+            raise ValueError("ray_block must be a positive integer")
+        reporting_roi = np.ones(self.panel.shape, bool) if self.roi is None else self.roi
+        readout = ~self.panel.mask & reporting_roi
         for flat, ((scan, node), groups) in enumerate(zip(np.ndindex(shape), self.members, strict=True)):
             if self._geometry[flat] is not None:
                 q[scan, node] = self._geometry[flat].q_lab_xyz.values[0]
@@ -81,36 +98,59 @@ class PreparedLayeredScan:
                 continue
             energy = schedule.nodes_eV[scan, node]
             beam = schedule.beam_at(scan, node)
-            kwargs = dict(weights=self.weights, roi=self.roi, analyzer_weights=self.analyzer_weights,
+            kwargs = dict(weights=self.weights, roi=self._solve_roi, analyzer_weights=self.analyzer_weights,
                           analyzer_basis=self.analyzer_basis, backend=backend, device=device, recipe=recipe,
                           ray_block=ray_block)
             if self.pixel_integral:
-                product = layered_pixel_integral(self.stack, [energy], beam, self.panel, groups,
-                                                 rtol=rtol, max_order=max_order, **kwargs)
+                product = layered_pixel_integral(self.stack, [energy], beam, self._solve_panel, groups,
+                                                 propagation=self.propagation, rtol=rtol, max_order=max_order, **kwargs)
                 if np.any(product.pixel_active & ~product.pixel_resolved):
                     loc = np.argwhere((product.pixel_active & ~product.pixel_resolved).values)[0, 1:]
                     raise ValueError(f"unresolved pixel integral at scan {scan}, node {node}, v/u {loc.tolist()}")
                 omega = product.solid_angle_sr.values
                 integral[scan, node] = product.I_pixel_analyzed.values[0]
                 power[scan, node] = integral[scan, node]/np.where(omega > 0, omega, 1.)[..., None, None]
-            else:
-                product = layered_panel(self.stack, [energy], beam, self.panel, groups, **kwargs)
+            elif self.propagation == "dwba":
+                product = layered_panel(self.stack, [energy], beam, self._solve_panel, groups, **kwargs)
                 omega = product.solid_angle_sr.values
                 power[scan, node] = product.I_analyzed.values[0]
                 integral[scan, node] = power[scan, node]*omega[..., None, None]
-            valid[scan, node] = product.valid.values[0]
+            else:
+                product = self._geometry[flat]
+                omega = product.solid_angle_sr.values
+                _, _, allowed = _layered_center_support(product)
+                output = power[scan, node].reshape(-1, 2, n_fields)
+                rays = product.k_out_unit.values.reshape(-1, 3)
+                ids = np.flatnonzero(allowed)
+                native = resolve_backend(backend, device)
+                with native.context():
+                    for i in range(0, len(ids), ray_block):
+                        pixels = ids[i:i+ray_block]
+                        value = grazing_born_power(
+                            native, self.stack, energy, beam, rays[pixels], groups, self.weights,
+                            self.analyzer_basis, self._attenuation[flat],
+                        )
+                        output[pixels] = native.to_host(value)
+                integral[scan, node] = power[scan, node]*omega[..., None, None]
+            valid[scan, node] = allowed[0] if self.propagation != "dwba" and not self.pixel_integral else product.valid.values[0]
             angle[scan, node] = omega
             q[scan, node] = product.q_lab_xyz.values[0]
-        live = np.broadcast_to(valid[..., None, None], power.shape)
+        reported = valid & readout
+        live = np.broadcast_to(reported[..., None, None], power.shape)
         mean, coverage = schedule.average_intensity(power, valid=live)
         area, _ = schedule.average_intensity(integral, valid=live)
         labels = (*dims, "analyzer", "incident")
         dataset = self.preflight.assign_coords(analyzer=["s", "p"], incident=np.arange(n_fields))
         dataset["q_lab_node_xyz"] = ((*dims, "xyz"), q, {"units": "A^-1"})
         dataset["node_solid_angle_sr"] = (dims, angle, {"units": "sr"})
-        dataset["node_valid"] = (dims, valid)
-        dataset["I_node_analyzed"] = (labels, power, {"units": "electron^2"})
-        dataset["I_node_analyzed_integral"] = (labels, integral, {"units": "electron^2 sr"})
+        dataset["node_valid"] = (dims, reported)
+        dataset["node_computed"] = (dims, valid)
+        dataset["detector_active"] = (("v", "u"), ~self.panel.mask)
+        dataset["reporting_roi"] = (("v", "u"), reporting_roi)
+        dataset["I_node_analyzed"] = (labels, np.where(live, power, np.nan), {"units": "electron^2"})
+        dataset["I_node_analyzed_integral"] = (labels, np.where(live, integral, np.nan), {"units": "electron^2 sr"})
+        if self.detector_response is not None:
+            dataset["I_node_analyzed_integral_computed"] = (labels, integral, {"units": "electron^2 sr"})
         reduced = ("scan", "v", "u", "analyzer", "incident")
         dataset["I_analyzed"] = (reduced, mean, {"units": "electron^2"})
         dataset["I_analyzed_integral"] = (reduced, area, {"units": "electron^2 sr"})
@@ -121,20 +161,32 @@ class PreparedLayeredScan:
         dataset["valid"] = (reduced[:3], coverage[..., 0, 0] > 0)
         dataset["coverage"] = (reduced, coverage)
         dataset.attrs["provenance_json"] = json.dumps(dict(
-            schema_version=1, solver="dwba", observable="layered_illumination_scan", backend=backend,
+            schema_version=1, solver=self.propagation, observable="layered_illumination_scan", backend=backend,
             requested_recipe=recipe, missing_policy=self.missing_policy,
             analyzer_basis=self.analyzer_basis.tolist() if isinstance(self.analyzer_basis, np.ndarray) else self.analyzer_basis,
             analyzer_transmission=self.analyzer_weights.tolist(),
             pixel_measure="footprint integral" if self.pixel_integral else "center times solid angle",
             population="node-weighted probabilities, absolute valid mass",
         ), sort_keys=True)
+        if self._dose is not None:
+            for name in self._dose.data_vars:
+                if name not in dataset:
+                    dataset[name] = self._dose[name].copy(deep=True)
+            weighted = (dataset.I_node_analyzed_integral * self._dose.intercepted_weight).sum(
+                "node", skipna=True, min_count=1,
+            )
+            dataset["I_exposure_analyzed_integral"] = weighted.assign_attrs(
+                units=f"electron^2 sr {self._dose.intercepted_weight.attrs['units']}",
+            )
+        if self.detector_response is not None:
+            apply_scan_response(dataset, self.detector_response, self._dose)
         return dataset
 
 
 def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, roi=None,
                          analyzer_basis=None, analyzer_transmission=(1., 1.), pixel_integral=False,
-                         missing="raise"):
-    """Preflight and freeze a fixed-panel DWBA scan across ordered energy and angle nodes.
+                         missing="raise", propagation="dwba", detector_response=None, dose_options=None):
+    """Preflight and freeze a fixed-panel scan across ordered energy and angle nodes.
 
     Members may be a fixed independent population of ScatteringRegion objects
     (or coherent groups), or a callable of energy returning the same schema.
@@ -143,6 +195,9 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
     Center sampling requires a detector-active, illuminated center in the
     ROI above the horizon. Pixel-integral requests use the clipped physical
     footprint, which may contribute even if its center is below the horizon.
+    Select vacuum Born or straight-path coherent attenuation with propagation.
+    An optional detector response expands the solve to the needed PSF halo.
+    Supply keyword arguments for IlluminationSchedule.dose as dose_options.
     """
     if not isinstance(stack, LayerStack) or not isinstance(illumination, IlluminationSchedule) or not isinstance(panel, DetectorPanel):
         raise TypeError("use a LayerStack, IlluminationSchedule and DetectorPanel")
@@ -155,16 +210,35 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
         if roi.shape != panel.shape or roi.dtype.kind != "b":
             raise ValueError("roi must be a boolean array with the detector shape")
         roi = frozen(roi)
+    if propagation not in ("dwba", "born", "straight"):
+        raise ValueError("propagation must be dwba, born or straight")
+    if detector_response is not None and not isinstance(detector_response, DetectorResponse):
+        raise TypeError("detector_response must be a DetectorResponse")
+    dose = None if dose_options is None else illumination.dose(**dose_options)
+    if (detector_response is not None and detector_response.counts_per_photon_electron2_sr is not None
+            and (dose is None or dose.intercepted_weight.attrs["units"] != "photons")):
+        raise ValueError("absolute counts need an incident photon calibration")
+    solve_panel, solve_roi = panel, roi
+    if detector_response is not None and detector_response.psf is not None:
+        target = ~panel.mask if roi is None else ~panel.mask & roi
+        solve_roi = frozen(detector_response.source_roi(target))
+        solve_panel = DetectorPanel(
+            panel.shape, panel.reference_xyz_mm, panel.pitch_mm, reference_pixel=panel.reference_pixel,
+            u_hat=panel.u_hat, v_hat=panel.v_hat, beamstop_deg=panel.beamstop_deg,
+        )
     basis = analyzer_reference(analyzer_basis)
     transmission = analyzer_weights(analyzer_transmission)
     if weights is not None:
         weights = frozen(weights)
     fixed = None if callable(members) else tuple(members)
-    geometry, status, populations = [], [], []
+    geometry, status, populations, attenuation = [], [], [], []
     center_counts = np.zeros(illumination.weights.shape, dtype=int)
     footprint_counts = np.zeros_like(center_counts)
+    compute_counts = np.zeros_like(center_counts)
+    reporting = ~panel.mask if roi is None else ~panel.mask & roi
     names = tuple(layer.name for layer in stack.layers)
     for scan, node in np.ndindex(illumination.weights.shape):
+        attenuation.append(None)
         if illumination.weights[scan, node] == 0:
             geometry.append(None)
             status.append("zero weight")
@@ -173,25 +247,29 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
         energy = float(illumination.nodes_eV[scan, node])
         beam = illumination.beam_at(scan, node)
         if beam.k_in[2] >= 0:
-            raise ValueError(f"DWBA requires downward incidence at scan {scan}, node {node}")
-        geo = panel.geometry(beam, [energy], roi=roi)
+            raise ValueError(f"grazing propagation requires downward incidence at scan {scan}, node {node}")
+        geo = solve_panel.geometry(beam, [energy], roi=solve_roi)
         geometry.append(geo)
-        _, _, centers = _layered_center_support(geo)
-        center_counts[scan, node] = np.count_nonzero(centers)
+        center_illumination, _, centers = _layered_center_support(geo)
+        center_counts[scan, node] = np.count_nonzero(center_illumination & reporting)
         if pixel_integral:
             margin = .5*(abs(panel.u_hat[2])*panel.pitch_mm[0] + abs(panel.v_hat[2])*panel.pitch_mm[1])
-            support = (geo.detector_active.values & geo.roi.values
-                       & (geo.position_xyz_mm.values[..., 2] + margin > 0))
-            footprint_counts[scan, node] = np.count_nonzero(support)
+            footprint = geo.position_xyz_mm.values[..., 2] + margin > 0
+            support = geo.detector_active.values & geo.roi.values & footprint
+            footprint_counts[scan, node] = np.count_nonzero(footprint & reporting)
         else:
             support = centers
-        if not support.any():
+        compute_counts[scan, node] = np.count_nonzero(support)
+        if not compute_counts[scan, node]:
             status.append("geometric support absent")
             populations.append(None)
             continue
         try:
-            for layer in stack.layers:
-                layer.permittivity(energy)
+            if propagation == "dwba":
+                for layer in stack.layers:
+                    layer.permittivity(energy)
+            elif propagation == "straight":
+                attenuation[-1] = frozen(straight_attenuation(stack, energy))
             rows = tuple(members(energy)) if fixed is None else fixed
         except (KeyError, ValueError) as exc:
             message = f"missing optical donor at scan {scan}, node {node}, {energy:g} eV: {exc}"
@@ -224,4 +302,5 @@ def prepare_layered_scan(stack, illumination, panel, members, *, weights=None, r
         populations.append(groups)
     return PreparedLayeredScan(stack, illumination, panel, tuple(populations), weights, roi, basis, transmission,
                                pixel_integral, missing, tuple(geometry), tuple(status),
-                               frozen(center_counts), frozen(footprint_counts))
+                               frozen(center_counts), frozen(footprint_counts), propagation, tuple(attenuation),
+                               solve_panel, solve_roi, frozen(compute_counts), detector_response, dose)

@@ -28,6 +28,7 @@ from .azimuth import AzimuthResult, PreparedAzimuth
 from .azimuth_convergence import AzimuthConvergenceError, PreparedAzimuthQuadrature
 from .harmonics import PathPower, path_pair_intensity
 from .illumination import IlluminationSchedule
+from .instrument import DetectorResponse, reduce_scan_peak
 from .isolated_lines import IsolatedLines
 from .lattice_moments import LatticeMomentCache
 from .layered_scattering import LayeredScattering, ScatteringRegion, layered_panel
@@ -56,6 +57,7 @@ __all__ = [
     "reduce_panel", "reduce_peak_profile", "straight_path_absorption",
     "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel", "layered_pixel_integral",
     "PreparedLayeredScan", "prepare_layered_scan",
+    "DetectorResponse", "reduce_scan_peak",
     "AzimuthConvergenceError", "AzimuthResult", "PreparedAzimuth", "PreparedAzimuthQuadrature",
     "LatticeMomentCache", "PathPower", "path_pair_intensity",
     "Ensemble", "coherent_sum",

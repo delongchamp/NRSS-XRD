@@ -11,6 +11,7 @@ API reference
    NRSS_XRD.ChemicalFrame
    NRSS_XRD.Crystal
    NRSS_XRD.DetectorPanel
+   NRSS_XRD.DetectorResponse
    NRSS_XRD.Diffraction
    NRSS_XRD.DiffractionResult
    NRSS_XRD.EnergySchedule
@@ -19,6 +20,7 @@ API reference
    NRSS_XRD.FiniteDomain
    NRSS_XRD.GaussianCoherence
    NRSS_XRD.IlluminationSchedule
+   NRSS_XRD.IsolatedLines
    NRSS_XRD.Layer
    NRSS_XRD.LayerModes
    NRSS_XRD.LayerStack
@@ -26,6 +28,7 @@ API reference
    NRSS_XRD.Material
    NRSS_XRD.MolecularFrame
    NRSS_XRD.OpticalConstants
+   NRSS_XRD.PanelAperture
    NRSS_XRD.PathPower
    NRSS_XRD.PeakProfile
    NRSS_XRD.PreparedAzimuth
@@ -65,6 +68,7 @@ API reference
    NRSS_XRD.reciprocal_detector
    NRSS_XRD.reduce_panel
    NRSS_XRD.reduce_peak_profile
+   NRSS_XRD.reduce_scan_peak
    NRSS_XRD.select_energy
    NRSS_XRD.select_reflections
    NRSS_XRD.sensitivity_rank

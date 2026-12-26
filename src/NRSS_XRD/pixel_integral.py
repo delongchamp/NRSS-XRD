@@ -5,12 +5,14 @@ import json
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
+from .backends import resolve_backend
 from .conventions import real_array
 from .detector import DetectorPanel, _directions, _solid_angle
 from .experiments import Beam
 from .layered_scattering import LayeredScattering, _validate_recipe
 from .layers import LayerStack
 from .polarization import analyzer_weights as validate_analyzer
+from .propagation import grazing_born_power, straight_attenuation
 
 
 def _footprint(center, axes, pitch):
@@ -58,8 +60,9 @@ def layered_pixel_integral(
     analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=1e-14,
     max_order=33, backend="numpy", device=None, ray_block=256, recipe="direct",
     trial_workspace_bytes=256 * 2**20,
+    propagation="dwba",
 ):
-    """Integrate exact DWBA power over each selected detector pixel.
+    """Integrate grazing diffraction power over each selected detector pixel.
 
     Use the same laboratory geometry, energies and independent member weights
     as layered_panel. This observable integrates electron² per solid-angle
@@ -80,6 +83,10 @@ def layered_pixel_integral(
     if beam.k_in[2] >= 0 or panel.beamstop_deg != 0:
         raise ValueError("pixel integration requires downward incidence and a zero angular beamstop")
     _validate_recipe(recipe, trial_workspace_bytes)
+    if propagation not in ("dwba", "born", "straight"):
+        raise ValueError("propagation must be dwba, born or straight")
+    if propagation != "dwba" and recipe != "direct":
+        raise ValueError("Born and straight paths require the direct recipe")
     if recipe == "auto":
         raise ValueError("pixel integration requires an explicit exact recipe")
     if type(ray_block) is not int or ray_block < 1:
@@ -104,6 +111,9 @@ def layered_pixel_integral(
     axes = np.stack([panel.u_hat, panel.v_hat])
     distance = np.cross(*axes) @ panel.reference_xyz_mm
     groups = tuple(tuple(members(float(energy))) for energy in energies) if callable(members) else (tuple(members),) * len(energies)
+    medium = resolve_backend(backend, device)
+    incident = [None] * len(energies)
+    attenuation = [straight_attenuation(stack, energy) if propagation == "straight" else None for energy in energies]
     tested_orders = np.unique([o for o in (1, 2, 3, 5, 9, 17, 25, 33, max_order) if o <= max_order])
     for v, u in np.argwhere(geometry.roi.values):
         triangles, fraction[v, u], angle[v, u] = _footprint(geometry.position_xyz_mm.values[v, u], axes, panel.pitch_mm)
@@ -118,11 +128,22 @@ def layered_pixel_integral(
                 orders[scan, v, u] = order
                 for start in range(0, len(omega), ray_block):
                     block = slice(start, start + ray_block)
-                    calc = LayeredScattering(stack, energies[scan], beam.k_in, rays[block], backend=backend,
-                                             device=device, recipe=recipe, trial_workspace_bytes=trial_workspace_bytes)
-                    amplitude = calc.population(groups[scan], weights=weights, fields=fields, coherency=coherency,
-                                                  analyzer_basis=analyzer_basis)
-                    signals[scan] += np.einsum("r,rce->ce", omega[block], calc.backend.to_host(amplitude))
+                    if propagation == "dwba":
+                        if incident[scan] is None:
+                            calc = incident[scan] = LayeredScattering(
+                                stack, energies[scan], beam.k_in, rays[block], backend=backend,
+                                device=device, recipe=recipe, trial_workspace_bytes=trial_workspace_bytes,
+                            )
+                        else:
+                            calc = incident[scan]._with_rays(rays[block])
+                        value = calc.population(groups[scan], weights=weights, fields=fields, coherency=coherency,
+                                                analyzer_basis=analyzer_basis)
+                    else:
+                        with medium.context():
+                            value = grazing_born_power(medium, stack, energies[scan], beam, rays[block], groups[scan],
+                                                       weights, analyzer_basis, attenuation[scan])
+                    with medium.context():
+                        signals[scan] += np.einsum("r,rce->ce", omega[block], medium.to_host(value))
                 if previous is None:
                     continue
                 delta = signals[scan] - previous[scan]
@@ -138,10 +159,11 @@ def layered_pixel_integral(
     illuminated = np.broadcast_to(angle > 0, shape)
     active = illuminated & geometry.detector_active.values & geometry.roi.values
     geometry = geometry.assign_coords(analyzer=["s", "p"], incident=np.arange(states))
-    ambient = np.sqrt(stack.layers[0].permittivity(energies)[..., 0].real)
-    for name in ("q_lab_xyz", "q_lab_corners_xyz", "q_z", "q_parallel"):
-        x = geometry.coords[name]
-        geometry = geometry.assign_coords({name: x.copy(data=x.values * ambient.reshape((-1,) + (1,) * (x.ndim - 1)))})
+    if propagation == "dwba":
+        ambient = np.sqrt(stack.layers[0].permittivity(energies)[..., 0].real)
+        for name in ("q_lab_xyz", "q_lab_corners_xyz", "q_z", "q_parallel"):
+            x = geometry.coords[name]
+            geometry = geometry.assign_coords({name: x.copy(data=x.values * ambient.reshape((-1,) + (1,) * (x.ndim - 1)))})
     dims = ("scan", "v", "u")
     total = np.einsum("...ce,c->...e", power, transmission)
     mean = total / np.where(angle > 0, angle, 1.)[None, :, :, None]
@@ -160,7 +182,7 @@ def layered_pixel_integral(
         I_pixel_solid_angle=(dims + ("incident",), total, {"units": "electron^2 sr"}),
         I_raw=(dims + ("incident",), mean, {"units": "electron^2", "statistic": "solid-angle weighted mean"}),
     )
-    result.attrs["provenance_json"] = json.dumps(dict(solver="dwba", schema_version=1, observable="pixel_integral",
+    result.attrs["provenance_json"] = json.dumps(dict(solver=propagation, schema_version=1, observable="pixel_integral",
                                                      recipe=recipe, backend=backend, rtol=relative,
                                                      atol_electron2_sr=absolute, max_order=max_order))
     return result
