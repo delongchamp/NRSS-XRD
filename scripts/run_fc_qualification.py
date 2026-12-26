@@ -137,6 +137,9 @@ def freeze(args):
     for family in args.qualify_family or []:
         sample = finite_cases(family, backend, e)
         names = list(sample)
+        if family == "B" and args.born_primary_reflections:
+            # The independent 257-reflection scope can qualify separately from the 401-energy screen.
+            names[:2] = reversed(names[:2])
         point_scopes = {name: case.scope for name, case in sample.items()}
         primary_scope = point_scopes[names[0]]
         baseline, candidate = sample[names[0]].names
@@ -283,6 +286,8 @@ def main():
     screen.add_argument("--screen-all", action="store_true")
     screen.add_argument("--screen-family", action="append", choices=[family for family in FAMILIES if family != "E"])
     af.add_argument("--qualify-family", action="append", choices=FINITE_WORKFLOWS)
+    af.add_argument("--born-primary-reflections", action="store_true",
+                    help="place the 257-reflection Born workload first and guard it with the dense energy scan")
     sa = actions.add_parser("score")
     sa.add_argument("manifest", type=Path)
     sa.add_argument("--family", choices=("E", *FINITE_WORKFLOWS), default="E")

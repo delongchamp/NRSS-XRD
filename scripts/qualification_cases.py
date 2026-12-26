@@ -112,7 +112,10 @@ def _tensors(packet, backend, family, guard):
                            backend=backend, backend_options={"contraction": name, "recipe_registry": registry}).prepare()
 
     names = ("einsum", "matmul")
-    phase = np.exp(-1j*q @ crystal.positions_A.T)*crystal.occupancy[None]
+    # The independent sum includes the CIF displacement on each signed ray.
+    projected = (q[None, :, :] @ crystal.displacement_A2).transpose(1, 0, 2)
+    variance = np.sum(projected*q[:, None, :], axis=-1)
+    phase = np.exp(-1j*(q @ crystal.positions_A.T) - .5*variance)*crystal.occupancy[None]
     expected = np.einsum("qs,estv->eqtv", phase, site)
 
     def observe(plan):
@@ -129,7 +132,8 @@ def _tensors(packet, backend, family, guard):
 
     scope = json.loads(born("auto", Path("/dev/null")).metadata_json)["recipe_scope"]
     return Comparison(names, lambda name: observe(born(name)), oracle,
-                      dict(energies=e.tolist(), signed_q=q.tolist(), tracked_hkl=tracked_hkl.tolist()), scope=scope,
+                      dict(energies=e.tolist(), signed_q=q.tolist(), tracked_hkl=tracked_hkl.tolist(),
+                           max_displacement_variance=float(variance.max())), scope=scope,
                       automatic=lambda registry, shifted=False: observe(born("auto", registry, shifted)))
 
 
