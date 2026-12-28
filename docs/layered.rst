@@ -3,7 +3,7 @@ Layered grazing diffraction
 
 ``LayerStack`` represents a lossless ambient, finite films in order of increasing depth, and a semi-infinite substrate. Laboratory Z points out of the sample. Bulk permittivity may be isotropic or uniaxial with its axis normal to the surface. Supply optical constants independently of the atomic response. The ``index_decrement`` quantity represents :math:`\delta+i\beta`, which the solver converts to :math:`n=1-\delta+i\beta` under the :math:`e^{-i\omega t}` convention. Elevations are in degrees measured from the surface. The solver uses the limiting propagation constant when the lossless normal wave number is exactly zero.
 
-``LayeredScattering`` evaluates both incident and reciprocal exit fields. The Jones matrix uses outgoing surface s/p and incident surface s/p. Its four complex paths use a common laboratory origin and add coherently. Group regions in a tuple to keep interfering sites in distinct layers. Site positions must fit their assigned layers. ``ScatteringRegion.from_crystal`` can place compact finite repeats with a rigid rotation and translation. You supply the reduced electron contrast after subtracting the background represented by the bulk optical model.
+``LayeredScattering`` evaluates both incident and reciprocal exit fields. The Jones matrix uses outgoing surface s/p and incident surface s/p. Its four complex paths use a common laboratory origin and add coherently. Group regions in a tuple to keep interfering sites in distinct layers. Site positions must fit their assigned layers. ``ScatteringRegion.from_crystal`` can place compact finite repeats with a rigid rotation and translation. For a discrete contrast you supply the reduced electron contrast after subtracting the background represented by the bulk optical model. Use an explicit ``UniformCell`` to subtract a homogeneous parallelepiped analytically.
 
 Use ``population`` or ``layered_panel`` to average independent grains or center depths after summing each grain's coherent paths and forming its intensity. ``layered_panel`` uses the physical panel rays, masks exits at or below the surface and reports specular reflectivity separately. Its outputs retain analyzed intensity, ``analyzer_basis_xyz`` and the incident field labels. The DWBA result already includes attenuation through the layer fields. Use ``straight_path_absorption`` when evaluating a separate Born model.
 
@@ -33,7 +33,7 @@ The default outgoing axes are the surface azimuthal s axis and :math:`\hat{k}_{o
                                        analyzer_basis="scattering_plane")
    np.testing.assert_allclose(scattering_plane.sum(axis=1), intensity.sum(axis=1))
 
-``scripts/check_layer_fields.py`` compares the sulfur and chlorine point-probe traces with the packet. ``scripts/check_p3ht_dwba.py`` compares Born, absorption and DWBA on the same finite Dudenko P3HT motifs and laboratory rays. Its sulfur factors and bulk optics are reconstructed inputs. The elastic factors are evaluated at (100), and a quadrature of negative contrast supplies the uniform motif background. The domain spans four lamellar repeats. The two tilt offsets and three depth centers are discrete populations in a 100 nm film. The example uses 16 rolls and order 8 per cell axis. Run with ``--rolls 32 --background-order 10 --panel-only`` to produce a finer reference, then pass its archive to ``--reference`` to test the full panel and the 12°–20° exit window. This convergence applies to the supplied fixture. ``scripts/check_p3ht_020.py`` evaluates a separate wide-angle kinematic geometry with finite repeats, sampled optics and explicit detector acceptance.
+``scripts/check_layer_fields.py`` compares the sulfur and chlorine point-probe traces with the packet. ``scripts/check_p3ht_dwba.py`` compares Born, absorption and DWBA on the same finite Dudenko P3HT motifs and laboratory rays. Its sulfur factors and bulk optics are reconstructed inputs. The elastic factors are evaluated at (100). The analytical background accompanies each of the four lamellar repeats. Two tilt offsets and three depth centers form discrete populations in a 100 nm film. Run with ``--background-order 8`` for the discrete cell convergence control, or use ``--rolls 32 --panel-only`` to refine the angular rule while retaining analytical compensation. Pass the refined archive to ``--reference`` to compare the full panel and the 12°–20° exit window. ``scripts/check_p3ht_020.py`` covers a separate wide-angle kinematic geometry with finite repeats, sampled optics and explicit detector acceptance.
 
 Exact incident phase reuse
 --------------------------
@@ -238,7 +238,37 @@ propagation plan when the stack changes.
 Elastic contrast and exact pixel batching
 -----------------------------------------
 
-``ScatteringRegion`` and ``ScatteringRegion.from_crystal`` accept optional ``elastic_terms`` and ``elastic_reference_Ainv``. Each element maps to one real weight per site in the motif. The scalar addition is the site weight times the difference between the elastic form factor at the outgoing transfer magnitude and at the reference transfer. The supplied contrast already includes its reference response and subtracts the optical background. Compensating site weights can carry either sign. The solver combines the resulting amplitudes within each coherent group before forming power.
+Analytical uniform-cell subtraction
+-----------------------------------
+
+Pass ``uniform_cell`` to place the physical, occupied site factors against
+a volume-normalized background of the same total electron tensor. Declare
+the layer's optical mean separately in its permittivity.
+
+.. code-block:: python
+
+   import numpy as np
+   from NRSS_XRD import ScatteringRegion, UniformCell
+
+   # Cartesian coordinates measured from the corner of a local unit cell.
+   edges = np.array([[8., 1., 0.], [0., 6., 0.], [0., 0., 5.]])
+   cell = UniformCell(edges, center_A=edges.sum(axis=1)/2)
+   region = ScatteringRegion(
+       "film", [[1., 2., 3.], [4., 2., 3.]], [6., 16.],
+       origin_A=[0., 0., -250.], occupancy=[1., .65], uniform_cell=cell,
+   )
+
+Each column is a cell edge in Å. The cell center uses the site's local
+frame and both rotate with the region. An independently declared finite
+domain can use different repeat vectors. For centered coordinates, give
+``center_A=(0., 0., 0.)``. Crystal and CIF constructors require the same
+explicit choice. Site counts and materialization refer to the physical
+sites. Each copy of the uniform cell and each site must fit its assigned
+homogeneous layer at every evaluated pose. Each Jones path uses the
+actual complex signed vertical momentum and the same lateral origin.
+The analytical integral uses the least attenuated corner of each path.
+
+``ScatteringRegion`` and ``ScatteringRegion.from_crystal`` accept optional ``elastic_terms`` and ``elastic_reference_Ainv``. Each element maps to one real weight per site in the motif. The scalar addition is the site weight times the difference between the elastic form factor at the outgoing transfer magnitude and at the reference transfer. The supplied contrast includes its reference response. With ``UniformCell`` the dynamic elastic contribution also enters the same occupied uniform mean. Discrete contrasts instead carry any pre-subtracted background in the point factors. Compensating site weights can carry either sign. The solver combines the resulting amplitudes within each coherent group before forming power.
 
 For a pixel request use ``recipe="compact_batch"`` to group the quadrature rays from separate unresolved footprints in one compact DWBA call. Each pixel keeps its own clipped solid angle, integration weights and convergence checks. ``PreparedLayeredScan.run`` applies this exact method before the node-dependent detector response. Pass ``recipe="auto"`` and a private ``recipe_registry`` to select a verified scope. The fallback for an automatic pixel request uses the existing compact integral path.
 

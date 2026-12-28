@@ -6,13 +6,14 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 
 from .backends import resolve_backend
-from .conventions import real_array
+from .conventions import real_array, wavelength_A
 from .cuda_memory import cuda_allocation_failure
 from .detector import DetectorPanel, _directions, _solid_angle
 from .experiments import Beam
 from .layered_scattering import LayeredScattering, _array_identity, _coherent_regions, _validate_recipe
 from .layers import LayerStack
 from .polarization import analyzer_reference, analyzer_weights as validate_analyzer
+from .ensemble import probabilities
 from .propagation import grazing_born_power, straight_attenuation
 from .qualification import recipe_scope, stable_digest
 from .qualified_recipes import read_workflow_recipe
@@ -45,6 +46,7 @@ def _pixel_regions(groups):
             "occupancy": _pixel_digest(region._occupancy), "domain": region._domain_identity(),
             "elastic": [(element, _pixel_digest(weights)) for element, weights in region._elastic_terms],
             "reference_Ainv": region._elastic_reference,
+            **({"uniform_cell": region._cell_identity()} if region.uniform_cell is not None else {}),
         } for region in _coherent_regions(group)]
         for group in groups
     ]
@@ -116,6 +118,108 @@ def _quadrature(triangles, order, distance):
     return (xyz / norm[..., None]).reshape(-1, 3), omega.ravel()
 
 
+def _pixel_phase_model(stack, energy, groups, weights, propagation):
+    """Collect phase spans within each coherent group, then take their envelope."""
+    epsilon = np.asarray([layer.permittivity(energy) for layer in stack.layers])
+    k = 2*np.pi/wavelength_A(energy)
+    mixed = propagation == "dwba" and np.any(epsilon != epsilon[0, 0])
+    if propagation == "dwba":
+        k *= np.sqrt(epsilon[0, 0].real)
+    interfaces = stack.interface_depth_A
+    names = tuple(layer.name for layer in stack.layers)
+    spans, depths = [], np.zeros(len(names))
+    probability, _ = probabilities(weights, len(groups))
+    for group, mass in zip(groups, probability, strict=True):
+        if not mass:
+            continue
+        lower, upper = [], []
+        for region in _coherent_regions(group):
+            positions, vectors, counts = region._geometry()
+            ends = vectors*(np.asarray(counts, dtype=float)-1)
+            lo, hi = positions.min(axis=0), positions.max(axis=0)
+            if region.uniform_cell is not None:
+                _, _, _, _, _, center, edges, _ = region._cell_geometry(stack)
+                half_span = abs(edges).sum(axis=1)/2
+                lo = np.minimum(lo, center-half_span)
+                hi = np.maximum(hi, center+half_span)
+            lo += np.minimum(ends, 0).sum(axis=1)
+            hi += np.maximum(ends, 0).sum(axis=1)
+            lower.append(lo)
+            upper.append(hi)
+            if mixed:
+                layer = names.index(region.layer)
+                top = interfaces[layer-1] if layer else 0.
+                far = max(abs(lo[2]+top), abs(hi[2]+top))
+                depths[layer] = max(depths[layer], far)
+        spans.append(np.max(upper, axis=0) - np.min(lower, axis=0))
+    if mixed:
+        # Round trips in bounded films also contribute to reciprocal fields.
+        depths[1:-1] += np.diff(interfaces)
+    else:
+        epsilon = None
+    return k, np.max(spans, axis=0), depths, epsilon
+
+
+def _pixel_sampling(center, axes, pitch, model, max_order):
+    """Bound along-pixel phase changes and choose a bounded rectangular subdivision."""
+    k, span, depths, epsilon = model
+    radius = np.linalg.norm(center)
+    distance = abs(np.cross(*axes) @ center)
+    variation = min(2., np.hypot(*pitch)/(2*distance))
+    ray = center/radius
+    projected = axes - (axes @ ray)[:, None]*ray
+    # Along each detector axis the normalized direction has derivative
+    # (I - r r^T) axis / |x|. Bound its variation from the center derivative.
+    change = np.minimum(1., abs(projected)+2*variation)*pitch[:, None]/distance
+    phase = k*(change @ span)
+    if epsilon is not None:
+        # The normal mode is a passive square root of an affine function of r_z².
+        # Use a Lipschitz bound away from a critical point and a square-root
+        # bound when the interval can approach a mode threshold.
+        ambient = epsilon[0, 0].real
+        et, ez = epsilon.T
+        intercept = np.stack((et-ambient, (ez-ambient)*et/ez))
+        gradient = ambient*np.stack((np.ones_like(et), et/ez))
+        z_min = max(0., ray[2]-variation)
+        z_max = min(1., max(0., ray[2]+variation))
+        ray_square = (min(z_min, z_max)**2, z_max**2)
+        norm_gradient = abs(gradient)
+        nearest = np.clip(-(intercept*gradient.conj()).real/norm_gradient**2, *ray_square)
+        separation = abs(intercept+gradient*nearest)
+        delta_square = 2*z_max*change[:, 2]
+        delta = norm_gradient[None]*delta_square[:, None, None]
+        nonzero = np.sqrt(separation)[None]
+        linear = np.divide(delta, nonzero, out=np.full_like(delta, np.inf), where=nonzero > 0)
+        sag = np.minimum(linear, np.sqrt(2*delta))
+        phase += 2*(k/np.sqrt(ambient))*(sag.max(axis=1) @ depths)
+    if not np.isfinite(phase).all():
+        return (1, 1), max_order+1
+    target = 8*np.pi
+    needed = np.maximum(1., np.ceil(phase/target))
+    if np.any(needed > max_order) or needed.prod() > max_order:
+        return (1, 1), max_order+1
+    panels = tuple(needed.astype(int))
+    # Only comparisons evaluated after resolving the phase span may converge.
+    # When max_order is small, it must still allow two independent comparisons.
+    minimum = max(1, int(np.ceil(max(phase/needed)/np.pi)))
+    return panels, minimum
+
+
+def _sample_pixel(center, axes, pitch, triangles, order, distance, panels, crossing=None):
+    if crossing is not None:
+        return crossing.quadrature(int(order), subdivisions=panels)
+    if panels != (1, 1):
+        steps = pitch/np.asarray(panels)
+        nodes = [(np.arange(n)+.5)*step-width/2 for n, step, width in zip(panels, steps, pitch, strict=True)]
+        offsets = np.stack(np.meshgrid(*nodes, indexing="ij"), axis=-1).reshape(-1, 2) @ axes
+        triangles = np.concatenate([_footprint(center+offset, axes, steps)[0] for offset in offsets])
+    return _quadrature(triangles, int(order), distance)
+
+
+def _pixel_orders(max_order):
+    return np.unique([order for order in (1, 2, 3, 5, 9, 17, 25, 33, max_order) if order <= max_order])
+
+
 def layered_pixel_integral(
     stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
     analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=1e-14,
@@ -132,7 +236,10 @@ def layered_pixel_integral(
     area fraction, exact valid solid angle, and per-pixel convergence and
     mask fields. The mean can be passed to reduce_panel with its valid solid
     angle. A live pixel needs two successive Gauss order checks on the clipped
-    footprint. At the cap unresolved signals are NaN with pixel_resolved=False.
+    footprint after resolving the estimated phase variation. The order cap also
+    bounds the number of rectangular subpanels. At exhaustion, unresolved
+    signals are NaN with pixel_resolved=False. The footprint-specific sampling
+    orders, subdivision and node counts accompany the signed comparisons.
     rtol and atol_electron2_sr apply to each analyzer and incident state.
 
     The exact compact_batch recipe joins nodes from nearby unresolved pixels
@@ -231,17 +338,30 @@ def layered_pixel_integral(
     fraction = np.zeros(panel.shape)
     angle = np.zeros(panel.shape)
     orders = np.zeros(shape, int)
+    minimum_order = np.zeros(shape, int)
+    nodes_used = np.zeros(shape, int)
+    panels_used = np.zeros((*shape, 2), int)
     resolved = np.zeros(shape, bool)
     axes = np.stack([panel.u_hat, panel.v_hat])
     distance = np.cross(*axes) @ panel.reference_xyz_mm
     groups = [fixed] * len(energies)
+    models = [None] * len(energies)
     incident = [None] * len(energies)
     routes = {}
     attenuation = [straight_attenuation(stack, energy) if propagation == "straight" else None for energy in energies]
-    tested_orders = np.unique([o for o in (1, 2, 3, 5, 9, 17, 25, 33, max_order) if o <= max_order])
+    tested_orders = _pixel_orders(max_order)
+    centers = geometry.position_xyz_mm.values
+
+    def sampling(scan, v, u):
+        if models[scan] is None:
+            if groups[scan] is None:
+                groups[scan] = tuple(_coherent_regions(group) for group in members(float(energies[scan])))
+            models[scan] = _pixel_phase_model(stack, energies[scan], groups[scan], weights, propagation)
+        panels, needed = _pixel_sampling(centers[v, u], axes, panel.pitch_mm, models[scan], max_order)
+        panels_used[scan, v, u] = panels
+        minimum_order[scan, v, u] = needed
+
     def evaluate(scan, rays):
-        if groups[scan] is None:
-            groups[scan] = tuple(_coherent_regions(group) for group in members(float(energies[scan])))
         if propagation == "dwba":
             if incident[scan] is None:
                 calc = incident[scan] = LayeredScattering(
@@ -263,9 +383,12 @@ def layered_pixel_integral(
         with medium.context():
             return medium.to_host(value)
 
-    def rule(pixel, triangles, order):
+    def rule(scan, pixel, triangles, order):
         crossing = None if window is None else window._boundary.get(pixel)
-        return _quadrature(triangles, int(order), distance) if crossing is None else crossing.quadrature(int(order))
+        panels = tuple(panels_used[(scan, *pixel)])
+        value = _sample_pixel(centers[pixel], axes, panel.pitch_mm, triangles, order, distance, panels, crossing)
+        nodes_used[(scan, *pixel)] += len(value[1])
+        return value
 
     footprints = {}
     for v, u in np.argwhere(geometry.roi.values):
@@ -274,44 +397,53 @@ def layered_pixel_integral(
             angle[v, u] = window.accepted_solid_angle_sr[v, u]
         if angle[v, u] == 0 or panel.mask[v, u]:
             continue
+        for scan in range(len(energies)):
+            sampling(scan, v, u)
         if batched:
             footprints[v, u] = triangles
             continue
-        previous = None
-        stable = np.zeros(len(energies), int)
-        for order in tested_orders:
-            rays, omega = rule((v, u), triangles, order)
-            signals = np.zeros((len(energies), 2, states))
-            for scan in np.flatnonzero(~resolved[:, v, u]):
+        sampled = {}
+        for scan in range(len(energies)):
+            previous = None
+            stable = 0
+            for order in tested_orders[tested_orders >= minimum_order[scan, v, u]]:
+                key = (*panels_used[scan, v, u], order)
+                if key not in sampled:
+                    sampled[key] = rule(scan, (v, u), triangles, order)
+                else:
+                    nodes_used[scan, v, u] += len(sampled[key][1])
+                rays, omega = sampled[key]
+                value = np.zeros((2, states))
                 orders[scan, v, u] = order
                 for start in range(0, len(omega), ray_block):
                     block = slice(start, start + ray_block)
-                    signals[scan] += np.einsum("r,rce->ce", omega[block], evaluate(scan, rays[block]))
-                if previous is None:
-                    continue
-                delta = signals[scan] - previous[scan]
-                errors[scan, v, u] = delta
-                threshold = absolute + relative * abs(signals[scan])
-                stable[scan] = stable[scan] + 1 if np.all(abs(delta) <= threshold) else 0
-                if stable[scan] >= 2:
-                    power[scan, v, u] = signals[scan]
+                    value += np.einsum("r,rce->ce", omega[block], evaluate(scan, rays[block]))
+                if previous is not None:
+                    delta = value - previous
+                    errors[scan, v, u] = delta
+                    stable = stable + 1 if np.all(abs(delta) <= absolute+relative*abs(value)) else 0
+                if stable >= 2:
+                    power[scan, v, u] = value
                     resolved[scan, v, u] = True
-            if resolved[:, v, u].all():
-                break
-            previous = signals
+                    break
+                previous = value
     if batched:
         for scan in range(len(energies)):
-            pending = list(footprints)
+            pending = [pixel for pixel in footprints if minimum_order[(scan, *pixel)] <= max_order]
             previous = np.full(power.shape[1:], np.nan)
             stable = np.zeros(panel.shape, dtype=int)
             for order in tested_orders:
                 if not pending:
                     break
-                size = max(1, ray_block//(3*order**2))
-                live = []
-                for start in range(0, len(pending), size):
-                    pixels = pending[start:start+size]
-                    nodes = [rule(pixel, footprints[pixel], order) for pixel in pixels]
+                eligible = [pixel for pixel in pending if minimum_order[(scan, *pixel)] <= order]
+                if not eligible:
+                    continue
+                max_panels = max(int(panels_used[(scan, *pixel)].prod()) for pixel in eligible)
+                size = max(1, ray_block//(3*max_panels*order**2))
+                live = [pixel for pixel in pending if minimum_order[(scan, *pixel)] > order]
+                for start in range(0, len(eligible), size):
+                    pixels = eligible[start:start+size]
+                    nodes = [rule(scan, pixel, footprints[pixel], order) for pixel in pixels]
                     rays = np.concatenate([pair[0] for pair in nodes])
                     signal = np.concatenate([evaluate(scan, rays[i:i+ray_block]) for i in range(0, len(rays), ray_block)])
                     offset = 0
@@ -348,6 +480,12 @@ def layered_pixel_integral(
         pixel_active=(dims, active),
         pixel_resolved=(dims, resolved),
         pixel_order=(dims, orders),
+        pixel_required_order=(dims, minimum_order),
+        pixel_node_count=(dims, nodes_used),
+        pixel_panels_u=(dims, panels_used[..., 0]),
+        pixel_panels_v=(dims, panels_used[..., 1]),
+        pixel_exhaustion=(dims, np.where(active & ~resolved,
+            np.where(minimum_order > max_order, "phase support", "quadrature comparisons"), "")),
         pixel_signed_change=(dims + ("analyzer", "incident"), errors, {"units": "electron^2 sr"}),
         pixel_valid_area_fraction=(("v", "u"), fraction, {"units": "1"}),
         pixel_full_solid_angle_sr=geometry.solid_angle_sr,

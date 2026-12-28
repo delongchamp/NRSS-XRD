@@ -11,7 +11,7 @@ import sys
 from NRSS_XRD import get_backend_info
 from NRSS_XRD.cuda_memory import validate_cuda_envelope
 from NRSS_XRD.qualification import package_code_digest, stable_digest
-from NRSS_XRD.qualification_policy import measured_cuda_envelope, paired_statistics, score_scope
+from NRSS_XRD.qualification_policy import adjudicate_scope, measured_cuda_envelope, paired_statistics, score_scope
 from NRSS_XRD.qualification_runner import FAMILIES, SESSION_SEEDS, FrozenCampaign
 from NRSS_XRD.qualified_recipes import publish_qualified_recipe
 from qualify_exact_jones import ARMS, CASES, _case
@@ -113,6 +113,9 @@ def freeze(args):
         entries.append(args.trace_library.resolve())
     if args.release_science:
         entries.append(args.release_science.resolve())
+    boundary = get(args.mandatory) if args.mandatory else {}
+    if args.mandatory:
+        entries.append(args.mandatory.resolve())
     wheel_sha = sha(wheel)
     primary = next(iter(CASES))
     case_scopes = {}
@@ -167,6 +170,8 @@ def freeze(args):
     activations = ([dict(registry=registry, scope=scope, family="E", point_id="E", score="score-replay-E")]
                    if args.qualify_e else [])
     workflows = {}
+    by_nominee = {}
+    compact_guards = {}
     nominees = [dict(family=family, nominee="default",
                      tuning_screen=args.cuda_budget_screen if family == "I" else None)
                 for family in args.qualify_family or []]
@@ -174,15 +179,23 @@ def freeze(args):
         path = path.resolve()
         entries.append(path)
         nominee = get(path)
-        if (not isinstance(nominee, dict) or not nominee.keys() <= {"family", "nominee", "order", "tuning_screen", "variant"}
+        if (not isinstance(nominee, dict) or not nominee.keys() <= {
+                "family", "nominee", "order", "tuning_screen", "variant", "compact_guard_for", "pole_widths"}
                 or nominee["family"] not in FINITE_WORKFLOWS or type(nominee["nominee"]) is not str
                 or not nominee["nominee"].strip()):
             raise ValueError("invalid contender definition")
         if nominee.get("tuning_screen") is not None:
             nominee["tuning_screen"] = (path.parent/nominee["tuning_screen"]).resolve()
         nominees.append(nominee)
+    nominees.sort(key=lambda row: "compact_guard_for" in row)
     for nominee in nominees:
         family = nominee["family"]
+        parent = None
+        if "compact_guard_for" in nominee:
+            name = nominee["compact_guard_for"]
+            if family != "ET" or name not in by_nominee or name in compact_guards:
+                raise ValueError("a compact guard needs one earlier publishable ET parent")
+            parent = workflows[by_nominee[name]]
         screen_path = nominee.get("tuning_screen")
         if screen_path is not None:
             screen_path = screen_path.resolve()
@@ -191,7 +204,12 @@ def freeze(args):
         variant = nominee.get("variant")
         if variant is not None and (family != "ET" or variant not in ("joint", "small")):
             raise ValueError("variant must identify a supported physical ET point")
-        sample = finite_cases(family, backend, e, cuda_tuning=tuning, hardening=hardening, variant=variant)
+        pole_widths = nominee.get("pole_widths")
+        if pole_widths is not None and (family != "O1" or not isinstance(pole_widths, list) or len(pole_widths) != 2
+                                        or any(type(n) is not int or n <= 0 for n in pole_widths)):
+            raise ValueError("pole_widths must give positive widths for both O1 recipes")
+        sample = finite_cases(family, backend, e, cuda_tuning=tuning, hardening=hardening, variant=variant,
+                              pole_widths=pole_widths)
         names = list(sample)
         if "order" in nominee:
             names = nominee["order"]
@@ -203,15 +221,22 @@ def freeze(args):
         point_scopes = {name: case.scope for name, case in sample.items()}
         primary_scope = point_scopes[names[0]]
         baseline, candidate = sample[names[0]].names
+        if parent is not None:
+            baseline = "compact"
+            if (parent["family"] != family or parent["variant"] != variant or parent["candidate"] != candidate
+                    or parent["point_scopes"] != point_scopes or parent["ordered_cases"] != names
+                    or parent.get("cuda_tuning", {}) != (tuning or {})):
+                raise ValueError("compact guard and parent must use identical requests and candidate settings")
         point_id = f"{backend}.{family}." + stable_digest({
             "scope": primary_scope, "roles": names, "baseline": baseline, "candidate": candidate,
             "contract": "exact", "nominee": nominee["nominee"],
         })
-        if point_id in workflows or any(point["scope"] == primary_scope for point in activations):
+        if point_id in workflows or (parent is None and any(point["scope"] == primary_scope for point in activations)):
             raise ValueError("duplicate contender or overlapping primary scope")
         workflows[point_id] = {
             **plan, "family": family, "scope": primary_scope, "point_scopes": point_scopes,
             "point_id": point_id, "ordered_cases": names, "variant": variant,
+            "nominee": nominee["nominee"],
             "workload": stable_digest(list(point_scopes.items())),
             "boundary": "complete finite request through synchronized host",
             "observable": {"B": "signed tensor amplitudes", "M": "ordered signed species power",
@@ -233,14 +258,37 @@ def freeze(args):
                 raise ValueError("OOP route or role order changed")
             workflows[point_id].update({k: v for k, v in spec.items() if k != "id"})
             workflows[point_id]["harmonic"] = True
+            if pole_widths is not None:
+                workflows[point_id]["pole_widths"] = pole_widths
         if budget:
             provision = dict(budget=budget, family=family, peak_bytes=budget["budget_bytes"],
                              required_free_bytes=budget["budget_bytes"],tuning=tuning)
             validate_cuda_envelope(provision)
             workflows[point_id].update(cuda_memory_budget=budget,cuda_provisional_envelope=provision,
                                      cuda_tuning=tuning)
+        key = parent["nominee"] if parent is not None else nominee["nominee"]
+        if key in boundary:
+            frozen = {k: v for k, v in boundary[key].items() if k not in {"prior_proof_sha256", "compact_guard"}}
+            if parent is not None:
+                if not boundary[key]["compact_guard"]:
+                    raise ValueError(f"{key} has no required compact guard")
+                frozen["baseline"] = "compact"
+            if any(workflows[point_id].get(k) != v for k, v in frozen.items()):
+                raise ValueError(f"the production request changed a pinned field for {key}")
         score_id = f"score-{point_id}"
-        activations.append(dict(registry=registry, scope=primary_scope, family=family, point_id=point_id, score=score_id))
+        if parent is None:
+            if family == "ET":
+                if nominee["nominee"] in by_nominee:
+                    raise ValueError("each ET parent requires a distinct nominee name")
+                by_nominee[nominee["nominee"]] = point_id
+            activations.append(dict(registry=registry, scope=primary_scope, family=family, point_id=point_id, score=score_id))
+        else:
+            compact_guards[parent["nominee"]] = point_id
+            workflows[point_id]["guard_for"] = parent["point_id"]
+            parent["compact_guard_point_id"] = point_id
+            publishable, = [item for item in activations if item["point_id"] == parent["point_id"]]
+            publishable["guard"] = point_id
+            publishable["guard_score"] = score_id
         cli = (args.manifest.resolve(), "result", "--family", family, "--point", point_id)
         dependencies = []
         for seed in SESSION_SEEDS:
@@ -262,11 +310,14 @@ def freeze(args):
               ("score", args.manifest.resolve(), "--family", family, "--point", point_id),
               ["result/decision.json", "result/proof.json"], needs=dependencies)
     if args.release_science:
+        for nominee in by_nominee:
+            if boundary.get(nominee, {}).get("compact_guard") and nominee not in compact_guards:
+                raise ValueError(f"{nominee} needs its frozen compact guard")
         for item in activations:
             item["activation"] = f"activate-{item['point_id']}"
             stage(item["family"], item["activation"], Path(__file__).name,
                   ("activate", args.manifest.resolve(), "--family", item["family"], "--point", item["point_id"]),
-                  ["result/publication.json"], needs=[item["score"]])
+                  ["result/publication.json"], needs=[item["score"], *([item["guard_score"]] if "guard_score" in item else [])])
     put(args.manifest, dict(format=1, implementation=package_code_digest(), interpreter=sys.executable,
                             revision=revision, tree=tree,
                             wheel_sha256=wheel_sha, inputs=[dict(path=str(x), sha256=sha(x)) for x in dict.fromkeys(entries)],
@@ -299,10 +350,16 @@ def score(args):
         if any(row["metrics"][-1] for row in science["cases"]):
             raise ValueError("a required science row failed")
     sessions, stats = [], []
-    raw_traces = {}
+    raw_traces, output_arrays = {}, []
     for seed in SESSION_SEEDS:
-        row = get(_attempt(manifest.root, f"{point_id}-session-{seed}")/"session.json")
+        session_dir = _attempt(manifest.root, f"{point_id}-session-{seed}")
+        row = get(session_dir/"session.json")
         for name, case in row["cases"].items():
+            if family != "E":
+                array_file = session_dir/f"{name}.npz"
+                case["output_array_sha256"] = sha(array_file)
+                output_arrays.append(dict(seed=seed, case=name, path=str(array_file),
+                                          sha256=case["output_array_sha256"]))
             arm_dirs = [_attempt(manifest.root, f"{point_id}-memory-{name}-{arm}") for arm in range(2)]
             arms = [get(directory/"memory.json") for directory in arm_dirs]
             if [a["arm"] for a in arms] != labels or any(a["case"] != name or a["backend"] != backend for a in arms):
@@ -335,16 +392,20 @@ def score(args):
             record["cuda_memory_envelope"] = measured_cuda_envelope(plan, record)
         except (ArithmeticError, KeyError, TypeError, ValueError):
             pass  # The adjudicators retain invalid measurement records with their evidence.
-    proof = dict(plan=plan, record=record)
+    proof = dict(plan=plan, record=record, frozen_policy=get(policy))
     target = here/"proof.json"
     put(target, proof)
-    production = score_scope(plan, record, get(policy))
-    checker = [str(SCRIPTS/"recheck_cuda_budget.py"),str(target),str(policy)] if budget or args.point else [
-        str(fc/"policy/recheck.py"),str(target),
-    ]
+    if family == "E":
+        production = score_scope(plan, record, get(policy))
+        checker = [str(fc/"policy/recheck.py"), str(target)]
+    else:
+        put(here/"output-arrays.json", output_arrays)
+        production = adjudicate_scope(plan, record, get(policy))
+        checker = independent_command(target, policy)
     independent = get_independent(checker)
     if (production["decision"] != independent["decision"]
-            or production.get("stats") != independent.get("stats")):
+            or production.get("stats") != independent.get("stats")
+            or production.get("gates") != independent.get("gates")):
         raise RuntimeError("independent policy disagrees with the installed scorer")
     report = dict(production=production, independent=independent, all_pair_statistics=stats,
                   scope=plan["scope"], execution=manifest.plan["execution"])
@@ -359,6 +420,11 @@ def get_independent(command):
     return json.loads(completed.stdout)
 
 
+def independent_command(proof, policy):
+    return [str(SCRIPTS/"recheck_cuda_budget.py"), str(proof), str(policy), "--all-gates",
+            "--arrays", str(proof.parent/"output-arrays.json")]
+
+
 def activate(args):
     manifest = FrozenCampaign(args.manifest)
     family, point_id = args.family, args.point
@@ -367,9 +433,6 @@ def activate(args):
     report = get(results/"decision.json")
     here = Path.cwd()/"result"
     here.mkdir()
-    if report["production"]["decision"] != "numeric_pass":
-        put(here/"publication.json", dict(state="incumbent retained", **report))
-        return
     target = results/"proof.json"
     proof = get(target)
     plan = manifest.plan["exact_jones"] if family == "E" else manifest.plan["workflows"][point_id]
@@ -379,13 +442,33 @@ def activate(args):
     budget, backend = plan.get("cuda_memory_budget"), plan["backend"]
     fc = Path(manifest.plan["fc"])
     policy = fc/"inputs/cv/policy/gates.json"
-    audited = score_scope(plan, record, get(policy))
-    checker = ([str(SCRIPTS/"recheck_cuda_budget.py"), str(target), str(policy)] if family != "E"
-               else [str(fc/"policy/recheck.py"), str(target)])
+    audited = (score_scope if family == "E" else adjudicate_scope)(plan, record, get(policy))
+    checker = (independent_command(target, policy) if family != "E" else [str(fc/"policy/recheck.py"), str(target)])
     checked = get_independent(checker)
-    if (audited != report["production"] or checked != report["independent"]
-            or audited["decision"] != "numeric_pass" or checked["decision"] != "numeric_pass"):
+    if audited != report["production"] or checked != report["independent"] or audited["decision"] != checked["decision"]:
         raise ValueError("activation requires two consistent adjudications of the exact proof")
+    guard_bytes = None
+    guard_passed = True
+    if "guard" in activation:
+        control = _attempt(manifest.root, activation["guard_score"])
+        guard_file = control/"proof.json"
+        guard_bytes = guard_file.read_bytes()
+        guard = json.loads(guard_bytes)
+        guard_plan = manifest.plan["workflows"][activation["guard"]]
+        guard_report = get(control/"decision.json")
+        if guard["plan"] != guard_plan or guard_plan.get("guard_for") != point_id:
+            raise ValueError("compact guard no longer identifies its frozen parent")
+        guard_review = adjudicate_scope(guard_plan, guard["record"], get(policy))
+        guard_check = get_independent(independent_command(guard_file, policy))
+        if (guard_review != guard_report["production"] or guard_check != guard_report["independent"]
+                or guard_review["decision"] != guard_check["decision"]):
+            raise ValueError("compact guard adjudication disagrees")
+        guard_passed = guard_review["decision"] == "numeric_pass"
+        report["compact_guard"] = {"proof_sha256": sha(guard_file), "decision": guard_review["decision"]}
+        report["joint_eligibility"] = {
+            "runner": audited["decision"] == "numeric_pass" and guard_passed,
+            "independent": checked["decision"] == guard_check["decision"] == "numeric_pass",
+        }
     gate = Path(manifest.plan["release_science"])
     written = get(gate)
     if written["wheel_sha256"] != plan["build"] or written["scientific_acceptance"] != "passed":
@@ -397,7 +480,7 @@ def activate(args):
     primary_case, = [name for name, role in plan["cases"].items() if role == "primary"]
     primary_cases = [row["cases"][primary_case] for row in record["sessions"]]
 
-    def replay(path, token=None):
+    def replay(path, token=None, *, retained=False):
         output = here/f"replay-{len(receipts):02}"
         env = root_env | ({"NRSS_XRD_QUALIFICATION_READBACK": token} if token is not None else {})
         if family == "E":
@@ -405,8 +488,12 @@ def activate(args):
                        str(policy), "--backend", backend, "--replay-case", next(iter(CASES)), "--registry", str(path)]
         else:
             command = [sys.executable, str(SCRIPTS/"qualify_finite_workflows.py"), str(manifest.manifest), str(output),
-                       "--family", family, "--point", point_id, "--case", primary_case, "--registry", str(path)]
-            if budget and family in ("I", "W"):
+                       "--family", family, "--point", point_id, "--case", primary_case]
+            if path is not None:
+                command.extend(("--registry", str(path)))
+            if retained:
+                command.append("--retained")
+            if budget and family in ("I", "W") and not retained:
                 limits = [max(case["peaks"]["cuda_reserved"][i] for case in primary_cases) for i in (0, 1)]
                 if limits[0]*2 < limits[1]:
                     command.extend(("--fallback-pool-limit", str(2*limits[0])))
@@ -416,12 +503,18 @@ def activate(args):
         if plan["harmonic"]:
             limits.update(get(policy)["harmonic_identity"])
         if result["scientific_errors"].keys() != limits.keys() or any(
-                value > limits[key] for key, value in result["scientific_errors"].items()):
+                not 0 <= value <= limits[key] for key, value in result["scientific_errors"].items()):
             raise ValueError("fresh automatic replay exceeded scientific bounds")
         receipts.append(result)
         return result
 
     active = get(registry)["active"].get(plan["scope"]) if registry.exists() else None
+    if audited["decision"] != "numeric_pass" or not guard_passed:
+        if active is not None:
+            raise ValueError("ineligible scope present in the private registry")
+        retained = None if family == "E" else replay(registry if registry.exists() else None, retained=True)
+        put(here/"publication.json", dict(state="incumbent retained", fresh_active_readback=retained, **report))
+        return
     if active is None:
         certificate = dict(verified_gates="passed",plan_digest=stable_digest(plan),evidence_digest=sha(target))
         if budget:
@@ -430,12 +523,13 @@ def activate(args):
             certificate["cuda_memory"] = report["cuda_memory_envelope"] = envelope
         report["publication"] = publish_qualified_recipe(registry, scope=plan["scope"], recipe=plan["candidate"],
                 certificate=certificate,
-                verify=replay, verify_published=replay, evidence=target.read_bytes())
+                verify=replay, verify_published=replay, evidence=target.read_bytes(), guard_evidence=guard_bytes)
     else:
         proof_path = registry.parent/f"proof-{active['proof']}.json"
         evidence = get(proof_path)
         if (sha(proof_path) != active["proof"] or evidence["plan_digest"] != stable_digest(plan)
-                or evidence["evidence_digest"] != sha(target) or active["recipe"] != plan["candidate"]):
+                or evidence["evidence_digest"] != sha(target) or active["recipe"] != plan["candidate"]
+                or evidence.get("guard_digest") != report.get("compact_guard", {}).get("proof_sha256")):
             raise ValueError("existing activation differs from the verified proof")
         if budget:
             report["cuda_memory_envelope"] = evidence["cuda_memory"]
@@ -455,6 +549,7 @@ def main():
     af.add_argument("--trace-library", type=Path)
     af.add_argument("--hardening", type=Path)
     af.add_argument("--release-science", type=Path)
+    af.add_argument("--mandatory", type=Path, help="verify the canonical public workload definitions")
     screen = af.add_mutually_exclusive_group()
     screen.add_argument("--screen-all", action="store_true")
     screen.add_argument("--screen-family", action="append", choices=SCREEN_FAMILIES)

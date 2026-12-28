@@ -7,7 +7,7 @@ import numpy as np
 from .conventions import wavelength_A
 from .ensemble import probabilities
 from .layers import _solve_modes
-from .layered_scattering import _attenuated_repeat, _coherent_regions, _complex_expm1, _surface_basis
+from .layered_scattering import _attenuated_repeat, _coherent_regions, _complex_expm1, _surface_basis, _uniform_phase
 from .optics import atomic_f0
 from .polarization import analyzer_reference, outgoing_analyzers, surface_azimuth
 
@@ -36,8 +36,10 @@ class SpectralBatch:
             raise IncompatibleSpectralPopulation("spectral rows must have the same independent population count")
         self.members = tuple(tuple(_coherent_regions(group) if mass > 0. else ()
                                    for group, mass in zip(row, self.mass, strict=True)) for row in groups)
-        self.layouts = [[tuple((region.layer, region.motif_size) for region in group) for group in row]
-                        for row in self.members]
+        self.layouts = [
+            [tuple((region.layer, region.motif_size, region.uniform_cell is not None) for region in group)
+             for group in row] for row in self.members
+        ]
         if any(layout != self.layouts[0] for layout in self.layouts[1:]):
             raise IncompatibleSpectralPopulation("spectral rows must preserve coherent region layout")
         self.pose_block = pose_block
@@ -91,7 +93,8 @@ class SpectralBatch:
         self.trace = dict(native_mode_shape=[len(self.energies), self.r, len(stack.layers)],
                           distinct_energies=len(unique), propagation_solves=4,
                           incident_mode_rows=2*len(self.energies), reciprocal_mode_rows=2*len(self.energies)*self.r,
-                          permittivity_upload_bytes=epsilon.nbytes, phase_shapes=[], pose_blocks=0)
+                          permittivity_upload_bytes=epsilon.nbytes, phase_shapes=[], pose_blocks=0,
+                          uniform_cell_blocks=0)
 
     def _layer_fields(self, name):
         """Return the two physical interface anchors and their signed slopes."""
@@ -126,6 +129,12 @@ class SpectralBatch:
         endpoints = -vectors[..., 2, :]*(counts-1)
         near = -positions[..., 2].max(axis=-1)+np.minimum(endpoints, 0).sum(axis=-1)
         far = -positions[..., 2].min(axis=-1)+np.maximum(endpoints, 0).sum(axis=-1)
+        compensated = rows[0][0].uniform_cell is not None
+        if compensated:
+            cells = [[region._cell_geometry(self.stack) for region in row] for row in rows]
+            near = np.asarray([[entry[1] for entry in row] for row in cells])
+            far = np.asarray([[entry[2] for entry in row] for row in cells])
+            self.trace["uniform_cell_blocks"] += 1
         name = rows[0][0].layer
         index = self.names.index(name)
         if (not np.all(np.isfinite(near)) or not np.all(np.isfinite(far))
@@ -161,14 +170,22 @@ class SpectralBatch:
         in_distance = xp.where(path == 0, anchor-top, bottom-anchor)
         out_distance = xp.where(path[:, None] == 0, anchor-top, bottom-anchor)
         optical_phase = xp.exp(1j*(inc_rate*in_distance+rev_rate*out_distance))
-        minimum = 16*e*self.r*a*16*4
+        minimum = 16*e*self.r*a*16*(8 if compensated else 4)
         site_limit = max(1, self.workspace_bytes//minimum)
         channels = xp.zeros((e, self.r, a, 2, 2, 2, 2), dtype=xp.complex128)
         tensors = np.asarray([[region._contrast*region._occupancy[:, None, None]
                                for region in row] for row in rows])
         # Translating to the first local site keeps nearly cancelling motif phases small.
-        base = positions[..., 0, :]
-        offsets = np.asarray([[region._offsets-region._offsets[0] for region in row] for row in rows])
+        if compensated:
+            base = np.asarray([[entry[5] for entry in row] for row in cells])
+            offsets = np.asarray([[entry[7] for entry in row] for row in cells])
+            edges = xp.asarray([[entry[6] for entry in row] for row in cells])
+            cell_xy = xp.einsum("erj,eajk->erak", self.lateral, edges[..., :2, :])
+            edge_xy = cell_xy[:, :, :, None, None, None, None, :]
+            edge_depth = -edges[:, None, :, None, None, None, None, 2, :]
+        else:
+            base = positions[..., 0, :]
+            offsets = np.asarray([[region._offsets-region._offsets[0] for region in row] for row in rows])
         base_phase = xp.einsum("erj,eaj->era", self.lateral, xp.asarray(base[..., :2]))
         common = 1j*(slope*(-xp.asarray(base[..., 2])[:, None, :, None, None, None, None]
                             + depth_shift-anchor)-base_phase[..., None, None, None, None]-lateral_shift)
@@ -176,13 +193,17 @@ class SpectralBatch:
             part = slice(first, first+site_limit)
             local = xp.asarray(offsets[..., part, :])
             lateral = xp.einsum("erj,easj->eras", self.lateral, local[..., :2])
-            delta = 1j*(-slope[..., None]*local[:, None, :, None, None, None, None, :, 2]
-                        - lateral[:, :, :, None, None, None, None, :])
-            stable = abs(delta).max(axis=-1) < .05
-            # The small-phase branch sums the constant amplitude before phase corrections.
-            phase = xp.exp(common[..., None]+delta)
+            site_xy = lateral[:, :, :, None, None, None, None, :]
+            site_depth = -local[:, None, :, None, None, None, None, :, 2]
+            if compensated:
+                phase = _uniform_phase(xp, slope, common, edge_xy, edge_depth, site_xy, site_depth)
+            else:
+                delta = 1j*(slope[..., None]*site_depth - site_xy)
+                phase = xp.exp(common[..., None]+delta)
             form = xp.einsum("erabcuvs,easij->erabcuvij", phase, xp.asarray(tensors[..., part, :, :]))
-            if s <= 32:
+            if not compensated and s <= 32:
+                stable = abs(delta).max(axis=-1) < .05
+                # Sum the constant amplitude before adding small phase corrections.
                 total = np.sum(tensors[..., part, :, :], axis=-3, dtype=np.clongdouble).astype(np.complex128)
                 correction = xp.einsum("erabcuvs,easij->erabcuvij", _complex_expm1(xp, delta),
                                        xp.asarray(tensors[..., part, :, :]))
@@ -227,7 +248,7 @@ class SpectralBatch:
                     for region_index, layout in enumerate(self.layouts[0][group]):
                         # Repeated regions of one type must retain their coherent order.
                         buckets[(region_index, *layout)].append((local, group))
-                for (region_index, name, _), columns in buckets.items():
+                for (region_index, name, _, _), columns in buckets.items():
                     if name not in fields:
                         fields[name] = self._layer_fields(name)
                     rows = [[row[group][region_index] for _, group in columns] for row in self.members]
@@ -264,7 +285,7 @@ def execute_tiles(medium, scan, slots, rays, settings, traces):
 def run_spectral_scan(scan, medium, *, ray_block, energy_block, pose_block, workspace_bytes,
                       relative, max_order, broadcast_optics, tile_order):
     """Keep coverage, pixel convergence and reporting order separate for every node."""
-    from .pixel_integral import _footprint, _quadrature
+    from .pixel_integral import _footprint, _pixel_orders, _pixel_phase_model, _pixel_sampling, _sample_pixel
 
     if (type(energy_block) is not int or not 1 <= energy_block <= 32
             or type(pose_block) is not int or pose_block <= 0):
@@ -340,7 +361,10 @@ def run_spectral_scan(scan, medium, *, ray_block, energy_block, pose_block, work
     panel = scan._solve_panel
     axes = np.stack([panel.u_hat, panel.v_hat])
     distance = np.cross(*axes) @ panel.reference_xyz_mm
-    orders = np.unique([o for o in (1, 2, 3, 5, 9, 17, 25, 33, max_order) if o <= max_order])
+    orders = _pixel_orders(max_order)
+    phase_models = {slot: _pixel_phase_model(
+        scan.stack, scan.illumination.nodes_eV[slot], scan.members[np.ravel_multi_index(slot, slot_shape)],
+        scan.weights, "dwba") for slot in slots}
     footprints = {}
     for pixel in np.flatnonzero(geometry.roi.values):
         v, u = np.unravel_index(pixel, panel.shape)
@@ -355,33 +379,46 @@ def run_spectral_scan(scan, medium, *, ray_block, energy_block, pose_block, work
             for slot in slots:
                 support[(*slot, v, u)] = False
             continue
-        previous = {}
-        stable = {}
+        previous, stable = {}, {}
         live = [slot for slot in slots if support[(*slot, v, u)]]
+        sampling = {slot: _pixel_sampling(positions[pixel], axes, panel.pitch_mm, phase_models[slot], max_order)
+                    for slot in live}
         for order in orders:
-            directions, weights = _quadrature(triangles, int(order), distance)
-            remaining = []
-            for first in range(0, len(live), energy_block):
-                block = live[first:first+energy_block]
-                signal = np.zeros((len(block), 2, states))
-                for start in range(0, len(directions), rays_per_tile):
-                    part = slice(start, start+rays_per_tile)
-                    values, _ = execute_tiles(medium, scan, block, directions[part], settings, traces)
-                    signal += np.einsum("r,erci->eci", weights[part], values)
-                for slot, value in zip(block, signal, strict=True):
-                    stable[slot] = stable.get(slot, 0)+1 if (
-                        slot in previous and np.all(abs(value-previous[slot]) <= 1e-14+relative*abs(value))) else 0
-                    previous[slot] = value
-                    if stable[slot] < 2:
-                        remaining.append(slot)
-                        continue
-                    cell = (*slot, v, u)
-                    integral[cell] = value
-                    solid_angle[cell] = angle
-                    power[cell] = value/angle
+            remaining = [slot for slot in live if sampling[slot][1] > order]
+            eligible = defaultdict(list)
+            for slot in live:
+                panels, minimum = sampling[slot]
+                if minimum <= order:
+                    eligible[panels].append(slot)
+            for panels, group in eligible.items():
+                directions, weights = _sample_pixel(positions[pixel], axes, panel.pitch_mm, triangles,
+                                                     order, distance, panels)
+                for first in range(0, len(group), energy_block):
+                    block = group[first:first+energy_block]
+                    signal = np.zeros((len(block), 2, states))
+                    for start in range(0, len(directions), rays_per_tile):
+                        part = slice(start, start+rays_per_tile)
+                        values, _ = execute_tiles(medium, scan, block, directions[part], settings, traces)
+                        signal += np.einsum("r,erci->eci", weights[part], values)
+                    for slot, value in zip(block, signal, strict=True):
+                        stable[slot] = stable.get(slot, 0)+1 if (
+                            slot in previous and np.all(abs(value-previous[slot]) <= 1e-14+relative*abs(value))) else 0
+                        previous[slot] = value
+                        if stable[slot] < 2:
+                            remaining.append(slot)
+                            continue
+                        cell = (*slot, v, u)
+                        integral[cell] = value
+                        solid_angle[cell] = angle
+                        power[cell] = value/angle
+                        traces[-1].setdefault("resolved_pixel_orders", []).append(
+                            [*slot, int(v), int(u), int(order), *map(int, panels), len(weights)])
             live = remaining
             if not live:
                 break
         if live:
-            raise ValueError(f"unresolved pixel integral at scan {live[0][0]}, node {live[0][1]}, v/u {[v, u]}")
+            slot = live[0]
+            panels, minimum = sampling[slot]
+            raise ValueError(f"unresolved pixel integral at scan {slot[0]}, node {slot[1]}, v/u {[v, u]}; "
+                             f"phase order {minimum}, order cap {max_order}, panels {panels}")
     return power, integral, solid_angle, q, support, traces

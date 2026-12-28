@@ -42,7 +42,7 @@ def angular_gram(plan, base, edits, angles, weights, common):
 def setup(packet, backend, energy, rays_count, repeats, cache):
     _, crystal, _, _, _, _, _, _ = fixture(packet)
     stack, _, _ = layer_optics(packet, energy)
-    grain, contrast, q0, elastic = tensor_setup(packet, crystal, energy, 8)
+    grain, contrast, q0, elastic = tensor_setup(packet, crystal, energy)
     beam = Beam.grazing(1.6, "s")
     s, p = beam.polarization, np.cross(beam.k_in, beam.polarization)
     outgoing_parameter = np.linspace(.251, .352, rays_count)

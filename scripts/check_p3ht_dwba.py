@@ -11,7 +11,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from NRSS_XRD import (
-    Beam, Crystal, DetectorPanel, FiniteDomain, Layer, LayerStack, LayeredScattering, ScatteringRegion, atomic_f0,
+    Beam, Crystal, DetectorPanel, FiniteDomain, Layer, LayerStack, LayeredScattering, ScatteringRegion, UniformCell, atomic_f0,
 )
 from NRSS_XRD.conventions import wavelength_A
 from check_layer_fields import data, layer
@@ -31,9 +31,16 @@ def site_response(crystal, energy, optical, elastic_q):
     return np.stack([factors[element] for element in crystal.elements])
 
 
-def motif(crystal, energy, optical, order):
+def motif(crystal, energy, optical, order=None):
+    """Prepare physical site factors or an explicitly selected quadrature control."""
     q100 = 2 * np.pi * np.linalg.norm(np.linalg.inv(crystal.cell_A)[0])
-    sites = site_response(crystal, energy, optical, q100) * crystal.occupancy[:, None, None]
+    center = crystal.cell_A.sum(axis=1) / 2
+    sites = site_response(crystal, energy, optical, q100)
+    if order is None:
+        grain = Crystal(crystal.positions_A - center, site_ids=crystal.site_ids, elements=crystal.elements,
+                        occupancy=crystal.occupancy, cell=crystal.cell_A)
+        return grain, sites, q100
+    sites *= crystal.occupancy[:, None, None]
     g, w = np.polynomial.legendre.leggauss(order)
     layout = np.array(list(product(range(order), repeat=3)))
     weights = (w[layout] / 2).prod(axis=1)
@@ -41,7 +48,12 @@ def motif(crystal, energy, optical, order):
     positions = np.vstack([crystal.positions_A, ((1 + g[layout]) / 2) @ crystal.cell_A.T])
     contrast = np.concatenate([sites, background])
     np.testing.assert_allclose(contrast.sum(axis=0), 0, atol=2e-12)
-    return Crystal(positions - crystal.cell_A.sum(axis=1) / 2), contrast, q100
+    return Crystal(positions - center), contrast, q100
+
+
+def motif_cell(grain):
+    """Select exact compensation for the physical motif returned above."""
+    return None if grain.cell_A is None else UniformCell(grain.cell_A, center_A=(0., 0., 0.))
 
 
 def population(q100, energy, grain, contrast, domain, rolls, *, depths=(240., 500., 760.), roll_origin_deg=0.):
@@ -58,7 +70,7 @@ def population(q100, energy, grain, contrast, domain, rolls, *, depths=(240., 50
         around_normal = Rotation.from_rotvec([roll, 0, 0])
         rotation = (fixed * around_normal).as_matrix()
         poses.append((depth, ScatteringRegion.from_crystal("P3HT", grain, contrast, origin_A=[0, 0, -depth],
-                                                          rotation=rotation, domain=domain)))
+                                                          rotation=rotation, domain=domain, uniform_cell=motif_cell(grain))))
     return poses
 
 
@@ -186,7 +198,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--backend", choices=("numpy", "cupy"), default="numpy")
     parser.add_argument("--rolls", type=int, default=16)
-    parser.add_argument("--background-order", type=int, default=8)
+    parser.add_argument("--background-order", type=int, help="explicit discrete cell quadrature per axis")
     parser.add_argument("--roll-origin-deg", type=float, default=0.)
     parser.add_argument("--ray-block", type=int, default=64)
     parser.add_argument("--panel-only", action="store_true")
@@ -194,7 +206,8 @@ def main():
     parser.add_argument("--expect-underresolved", action="store_true")
     parser.add_argument("--plot", action="store_true")
     args = parser.parse_args()
-    if min(args.rolls, args.background_order, args.ray_block) < 1 or not np.isfinite(args.roll_origin_deg):
+    if (min(args.rolls, args.ray_block) < 1 or args.background_order is not None and args.background_order < 1
+            or not np.isfinite(args.roll_origin_deg)):
         parser.error("node counts and ray block must be positive, and roll origin must be finite")
     if args.expect_underresolved and args.reference is None:
         parser.error("--expect-underresolved requires --reference")
@@ -233,6 +246,7 @@ def main():
     np.savez_compressed(args.output / "p3ht-dwba.npz", **arrays)
     (args.output / "sampling.json").write_text(json.dumps({
         "rolls": args.rolls, "roll_origin_deg": args.roll_origin_deg, "cell_background_order_per_axis": args.background_order,
+        "cell_background": "analytical" if args.background_order is None else "discrete quadrature",
         "discrete_grain_depths_nm": [24, 50, 76], "discrete_tilt_offsets_deg": [-2.5, 2.5],
         "domain_repeats": [4, 1, 1], "film_thickness_nm": 100, "energy_eV": energy, "beta_plane_normal": beta,
         "backend": args.backend, "ray_block": args.ray_block, "panel_solve_s": timings,

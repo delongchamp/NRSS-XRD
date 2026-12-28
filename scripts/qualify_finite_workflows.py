@@ -1,10 +1,12 @@
 """Frozen installed finite-workflow timing, memory and dispatch replay."""
 
 import argparse
+from dataclasses import replace as with_fields
 import json
 import os
 from pathlib import Path
 from time import perf_counter
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 
@@ -22,9 +24,9 @@ FAMILIES = ("B", "M", "R", "H", "I", "W", "O1", "O2", "O3", "ET")
 ROLES = ("primary", "held_out", "sentinel")
 
 
-def cases(family, backend, packet, cuda_tuning=None, hardening=None, variant=None):
+def cases(family, backend, packet, cuda_tuning=None, hardening=None, variant=None, pole_widths=None):
     return {f"{family}-{role}": comparison(family, backend, packet, index, cuda_tuning=cuda_tuning,
-                                          hardening=hardening, variant=variant)
+                                          hardening=hardening, variant=variant, pole_widths=pole_widths)
             for index, role in enumerate(ROLES)}
 
 
@@ -52,9 +54,11 @@ def measure(case, medium, name, registry=None):
 
 def audit(observed, reference, channels, *, harmonic, preserve=0):
     seen, _, diagnostic = observed
-    if seen.shape != reference.shape:
-        raise ValueError("output shape changed")
-    np.testing.assert_array_equal(np.isfinite(seen), np.isfinite(reference))
+    if seen.shape != reference.shape or seen.dtype != reference.dtype:
+        raise ValueError("output shape or dtype changed")
+    active = np.isfinite(reference)
+    np.testing.assert_array_equal(np.isfinite(seen), active)
+    np.testing.assert_array_equal(seen[~active], reference[~active])
     scores = {}
     locations = {}
 
@@ -67,7 +71,6 @@ def audit(observed, reference, channels, *, harmonic, preserve=0):
         locations[name] = dict(index=list(map(int, index)), real=float(np.real(residual[index])),
                                imaginary=float(np.imag(residual[index])))
 
-    active = np.isfinite(reference)
     x, y = np.where(active, seen, 0.), np.where(active, reference, 0.)
     reduce = tuple(range(preserve, reference.ndim-2))
     if reference.dtype.kind == "c":
@@ -112,10 +115,15 @@ def run_session(args, campaign, plan, comparisons):
         pairs = []
         samples = {"expected": expected}
         workflow_details = {}
+        outputs = output/f"{name}.npz"
+        with ZipFile(outputs, "x", compression=ZIP_DEFLATED):
+            pass
         if channels is not None:
             samples["expected_J"] = channels
         for index, order in enumerate(("AB", "BA", "AB", *paired_order(args.seed, name)), start=-3):
             ordered = [None, None]
+            imaginary = [None, None]
+            current_arrays = {}
             for arm in (0, 1) if order == "AB" else (1, 0):
                 current = measure(case, medium, case.names[arm], stage if arm else None)
                 signal, actual, diagnostics = current[0]
@@ -126,7 +134,9 @@ def run_session(args, campaign, plan, comparisons):
                 if index == 0:
                     samples[f"observed_arm_{arm}"] = signal
                     if plan["family"] in {"I", "W", "O1", "O2", "O3", "ET"}:
-                        workflow_details[case.names[arm]] = diagnostics
+                        workflow_details[case.names[arm]] = {
+                            key: value for key, value in diagnostics.items() if key != "response"
+                        }
                     if channels is not None:
                         samples[f"observed_J_arm_{arm}"] = diagnostics["J_sp_mean"]
                 metrics, locations = audit(current[0], expected, channels, harmonic=plan["harmonic"], preserve=2 if plan["family"].startswith("O") else 0)
@@ -135,14 +145,27 @@ def run_session(args, campaign, plan, comparisons):
                         errors[metric] = value
                         signed[metric] = dict(locations.get(metric, {}), pair=index, arm=arm)
                 ordered[arm] = [actual, current[1], current[2]]
+                if plan["harmonic"]:
+                    imaginary[arm] = diagnostics["imaginary_peak"]
+                current_arrays[f"pair_{index:02d}_arm_{arm}"] = np.array(signal, copy=True)
+                if channels is not None:
+                    current_arrays[f"pair_{index:02d}_jones_{arm}"] = np.array(diagnostics["J_sp_mean"], copy=True)
             if index >= 0:
+                with ZipFile(outputs, "a", compression=ZIP_DEFLATED) as arrays:
+                    for key, array in current_arrays.items():
+                        with arrays.open(key+".npy", "w") as stream:
+                            np.save(stream, array, allow_pickle=False)
                 pairs.append(dict(id=f"{namespace}{args.seed}/{name}/{index}", order=order,
                                   observed=[item[0] for item in ordered], wall_ms=[item[1] for item in ordered],
-                                  event_ms=[item[2] for item in ordered], synchronized=backend == "cupy"))
+                                  event_ms=[item[2] for item in ordered], synchronized=backend == "cupy",
+                                  imaginary_peak=imaginary))
                 raw.append([item[1] for item in ordered])
         if case.amplitude_audit is not None:
             errors["amplitude_scaled"], signed["amplitude_scaled"] = case.amplitude_audit()
-        np.savez_compressed(output/f"{name}.npz", **samples)
+        with ZipFile(outputs, "a", compression=ZIP_DEFLATED) as arrays:
+            for key, array in samples.items():
+                with arrays.open(key+".npy", "w") as stream:
+                    np.save(stream, array, allow_pickle=False)
         receipt["cases"][name] = dict(warmups=[3, 3], pairs=pairs, skips=[], failures=[],
                                        fallbacks=fallbacks, errors=errors, signed_errors=signed,
                                        workflow_details=workflow_details)
@@ -214,7 +237,10 @@ def memory(args, campaign, plan, case, initial=None, before_processes=None):
     put(args.output/"memory.json",receipt)
 
 
-def replay(args, plan, case):
+def replay(args, plan, case, policy):
+    limits = dict(policy["ceilings"][plan["contract"]])
+    if plan["harmonic"]:
+        limits.update(policy["harmonic_identity"])
     expected = case.oracle()
     channels = None if case.channels is None else case.channels()
     result = case.automatic(args.registry)
@@ -226,18 +252,24 @@ def replay(args, plan, case):
     different = case.automatic(args.registry, True)
     explicit = case.run(case.names[0])
     no_proof = case.automatic(None)
-    assert result[1] == case.names[1] and different[1] == explicit[1] == no_proof[1] == case.names[0]
+    expected_recipe = case.names[0] if args.retained else case.names[1]
+    assert result[1] == expected_recipe and different[1] == explicit[1] == no_proof[1] == case.names[0]
+    if metrics.keys() != limits.keys() or not all(0 <= value <= limits[key] for key, value in metrics.items()):
+        raise ValueError(f"installed {expected_recipe} readback exceeded the scientific gates")
     counters = result[2].get("executed_group_tiles") if isinstance(result[2], dict) else None
     fallback = {}
-    if "cuda_memory_budget" in plan:
-        fallback = verify_cuda_fallback(case, args.registry, plan, explicit, args.fallback_pool_limit)
+    if "cuda_memory_budget" in plan and not args.retained:
+        fallback = verify_cuda_fallback(case, args.registry, plan, explicit, expected, channels,
+                                        limits, args.fallback_pool_limit)
     put(args.output/"replay.json", dict(observed_recipe=result[1], reversed_or_shifted_route=different[1],
+                                        executed=result[1], shifted_or_changed_scope=different[1],
                                         explicit_route=explicit[1], no_registry=no_proof[1],
                                         executed_group_tiles=counters, scientific_errors=metrics, signed_errors=signed,
+                                        preparation=result[2].get("preparation"), retained=args.retained,
                                         **fallback))
 
 
-def verify_cuda_fallback(case, registry, plan, incumbent, pool_limit):
+def verify_cuda_fallback(case, registry, plan, incumbent, expected, channels, limits, pool_limit):
     from unittest.mock import patch
 
     import cupy as cp
@@ -253,20 +285,41 @@ def verify_cuda_fallback(case, registry, plan, incumbent, pool_limit):
     with patch.object(cp.cuda.runtime,"memGetInfo",return_value=(threshold-1,capacity)) as available:
         low = case.automatic(registry)
     assert available.called
-    outputs = [low]
+    outputs = {"below_threshold": low}
+    verified = {}
+
+    def assess(output, reference, angles):
+        if case.science_check is not None:
+            case.science_check(output)
+        scores, locations = audit(output, reference, angles, harmonic=plan["harmonic"],
+                                 preserve=2 if plan["family"].startswith("O") else 0)
+        if not all(0 <= value <= limits[key] for key, value in scores.items()):
+            raise ValueError(f"automatic replay exceeded the numerical gates: {scores}")
+        return dict(errors=scores, locations=locations)
+
     at_and_above = []
     for free in (threshold, threshold+1):
         reads = iter([(free, capacity)])
         with patch.object(cp.cuda.runtime, "memGetInfo", side_effect=lambda: next(reads, None) or original()):
             eligible = case.automatic(registry)
         assert eligible[1] == case.names[1]
-        np.testing.assert_allclose(eligible[0], incumbent[0], rtol=1e-9, atol=1e-12)
+        verified[f"eligible_{free}"] = assess(eligible, expected, channels)
         at_and_above.append(eligible[1])
     original_props = cp.cuda.runtime.getDeviceProperties
     wrong_props = original_props(cp.cuda.Device().id) | {"uuid": bytes(16)}
     with patch.object(cp.cuda.runtime, "getDeviceProperties", return_value=wrong_props):
         wrong = case.automatic(registry)
-    outputs.append(wrong)
+    outputs["wrong_device"] = wrong
+    remaining_failure = iter([True])
+
+    def query():
+        if next(remaining_failure, False):
+            raise OSError("simulated failed CUDA memory query")
+        return original()
+
+    with patch.object(cp.cuda.runtime, "memGetInfo", side_effect=query) as unavailable:
+        outputs["query_failed"] = case.automatic(registry)
+    assert unavailable.called
     if pool_limit is not None:
         cp.cuda.get_current_stream().synchronize()
         pool.free_all_blocks()
@@ -279,17 +332,20 @@ def verify_cuda_fallback(case, registry, plan, incumbent, pool_limit):
             assert oom.call_count == 1 and isinstance(oom.call_args.args[1], cp.cuda.memory.OutOfMemoryError)
         finally:
             pool.set_limit(size=prior_limit)
-        outputs.append(capped)
-    for output in outputs:
+        outputs["constrained_pool"] = capped
+    incumbent_jones = incumbent[2]["J_sp_mean"] if channels is not None else None
+    for name, output in outputs.items():
         assert output[1] == incumbent[1]
-        np.testing.assert_array_equal(output[0],incumbent[0])
+        verified[name] = dict(oracle=assess(output, expected, channels),
+                              incumbent=assess(output, incumbent[0], incumbent_jones),
+                              bitwise_equal=bool(np.array_equal(output[0], incumbent[0], equal_nan=True)))
     assert registry.read_bytes() == before
     return dict(cuda_fallback=dict(required_free_bytes=threshold,below_threshold_bytes=threshold-1,
                 ineligible_route=low[1], wrong_device_route=wrong[1], at_threshold_bytes=threshold,
                 above_threshold_bytes=threshold+1, at_and_above_routes=at_and_above,
-                real_pool_oom_route=outputs[-1][1] if pool_limit is not None else None,
+                real_pool_oom_route=outputs["constrained_pool"][1] if pool_limit is not None else None,
                 pool_limit_bytes=pool_limit,
-                matches_compact_exactly=True,registry_bytes_preserved=True))
+                scientific_readbacks=verified, registry_bytes_preserved=True))
 
 
 def main():
@@ -303,6 +359,7 @@ def main():
     parser.add_argument("--arm", type=int, choices=(0, 1))
     parser.add_argument("--trace-library", type=Path)
     parser.add_argument("--registry", type=Path)
+    parser.add_argument("--retained", action="store_true")
     parser.add_argument("--fallback-pool-limit", type=int)
     args = parser.parse_args()
     campaign = FrozenCampaign(args.manifest)
@@ -315,7 +372,10 @@ def main():
     initial = device_memory(uuid) if uuid else None
     hardening = campaign.plan.get("hardening")
     recipe_cases = cases(args.family, plan["backend"], Path(campaign.plan["data"]), cuda_tuning=plan.get("cuda_tuning"),
-                         hardening=None if hardening is None else Path(hardening), variant=plan.get("variant"))
+                         hardening=None if hardening is None else Path(hardening), variant=plan.get("variant"),
+                         pole_widths=plan.get("pole_widths"))
+    if "guard_for" in plan:
+        recipe_cases = {name: with_fields(case, names=("compact", case.names[1])) for name, case in recipe_cases.items()}
     for name, case in recipe_cases.items():
         if plan["point_scopes"][name] != case.scope or (plan["baseline"], plan["candidate"]) != case.names:
             raise ValueError(f"physical input or recipe definitions changed for {name}")
@@ -323,8 +383,9 @@ def main():
     if args.seed:
         ordered_cases = {name: recipe_cases[name] for name in plan.get("ordered_cases", plan["cases"])}
         run_session(args, campaign, plan, ordered_cases)
-    elif args.registry:
-        replay(args, plan, recipe_cases[args.case])
+    elif args.registry or args.retained:
+        policy = json.loads((Path(campaign.plan["fc"])/"inputs/cv/policy/gates.json").read_text())
+        replay(args, plan, recipe_cases[args.case], policy)
     else:
         memory(args, campaign, plan, recipe_cases[args.case], initial, before_processes)
 

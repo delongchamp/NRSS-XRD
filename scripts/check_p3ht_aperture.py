@@ -103,7 +103,7 @@ def run(packet, output, backend, pitches):
         for scan, e in enumerate(ENERGIES):
             started = perf_counter()
             stack, _, _ = layer_optics(packet, e)
-            grain, contrast, _, elastic = tensor_setup(packet, crystal, e, 8)
+            grain, contrast, _, elastic = tensor_setup(packet, crystal, e)
             geometry, valid, rays, q, omega, _ = observer(panel, e, beam)
             k = 2*np.pi/wavelength_A(e)
             moving_mask = abs(np.linalg.norm(q, axis=-1)-q0) <= .047

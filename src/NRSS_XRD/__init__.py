@@ -31,7 +31,7 @@ from .illumination import IlluminationSchedule
 from .instrument import DetectorResponse, reduce_scan_peak
 from .isolated_lines import IsolatedLines
 from .lattice_moments import LatticeMomentCache
-from .layered_scattering import LayeredScattering, ScatteringRegion, layered_panel
+from .layered_scattering import LayeredScattering, ScatteringRegion, UniformCell, layered_panel
 from .layered_scan import PreparedLayeredScan, prepare_layered_scan
 from .layers import Layer, LayerModes, LayerStack
 from .pixel_integral import layered_pixel_integral
@@ -57,7 +57,7 @@ __all__ = [
     "combine_tensors", "dipole_moment", "moment_from_Q", "uniaxial_Q",
     "DetectorPanel", "FiniteDomain", "PeakProfile", "IsolatedLines", "PanelAperture", "reciprocal_detector", "powder_debye",
     "reduce_panel", "reduce_peak_profile", "straight_path_absorption",
-    "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "layered_panel", "layered_pixel_integral",
+    "Layer", "LayerModes", "LayerStack", "LayeredScattering", "ScatteringRegion", "UniformCell", "layered_panel", "layered_pixel_integral",
     "PreparedLayeredScan", "prepare_layered_scan",
     "DetectorResponse", "reduce_scan_peak",
     "LayeredPowder", "OOPConvergence", "OOPConvergenceError", "OOPResult", "OOPRule", "PreparedContinuousOOP",

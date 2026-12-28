@@ -46,6 +46,7 @@ API reference
    NRSS_XRD.RadialAperture
    NRSS_XRD.ReflectionTable
    NRSS_XRD.ScatteringRegion
+   NRSS_XRD.UniformCell
    NRSS_XRD.SiteMap
    NRSS_XRD.Texture
    NRSS_XRD.atomic_f0

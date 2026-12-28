@@ -94,3 +94,65 @@ def test_raw_evidence_and_reverse_selective_restore(tmp_path):
         restore_qualified_recipe(registry, scope, expected_proof=saved[scope]["proof_sha256"])
     assert selected_layered_recipe(registry, unrelated) == "compact"
     assert not set(json.loads(registry.read_bytes())["active"]) & {first, last}
+
+
+def test_compact_guard_loss_and_tamper_cannot_publish(tmp_path, monkeypatch):
+    from NRSS_XRD import qualification
+    from NRSS_XRD.qualification_runner import SESSION_SEEDS, paired_order
+    from NRSS_XRD.qualified_recipes import read_workflow_recipe
+
+    monkeypatch.setattr(qualification, "installed_wheel_digest", lambda: "a"*64)
+    rules = dict(precision="complex128", ceilings={"exact": {"power_peak": 1e-9}},
+                 peak_byte_ratio_max=1.1, all_lower_min=.98, primary_median_min=1.05,
+                 primary_lower_strict=1.02, held_out_median_min=1.)
+    identities = dict(scope=SCOPE, runtime="runtime", build="a"*64, workload="workload",
+                      boundary="ordered host arrays", baseline="direct", candidate="spectral_batch")
+    roles = dict(primary="primary", held_out="held_out", sentinel="sentinel")
+    parent = dict(identities, family="ET", variant="joint", backend="numpy", point_id="parent",
+                  compact_guard_point_id="guard", order_seeds=list(SESSION_SEEDS), cases=roles,
+                  precision="complex128", contract="exact", harmonic=False, explicit_sampling=False,
+                  memory_cap={"host_rss": 2**31}, policy=qualification.stable_digest(rules))
+    guard = {key: value for key, value in parent.items() if key != "compact_guard_point_id"}
+    guard.update(point_id="guard", guard_for="parent", baseline="compact")
+
+    def proof(plan, ratio):
+        def cases(seed):
+            return {label: dict(warmups=[3, 3], skips=[], failures=[], fallbacks=[],
+                                errors={"power_peak": 0.}, peaks={"host_rss": [10, 10]},
+                                pairs=[dict(id=f"numpy/ET/{SCOPE}/{plan['point_id']}/{seed}/{label}/{index}",
+                                            order=order, observed=[plan["baseline"], plan["candidate"]],
+                                            wall_ms=[ratio, 1.])
+                                       for index, order in enumerate(paired_order(seed, label))])
+                    for label in roles}
+
+        record = {key: plan[key] for key in identities}
+        record.update(plan=qualification.stable_digest(plan), executed_backend="numpy",
+                      sessions=[dict(id=str(seed), seed=seed, cases=cases(seed)) for seed in SESSION_SEEDS])
+        return _canonical(dict(plan=plan, record=record, frozen_policy=rules))
+
+    active = tmp_path/"active.json"
+    parent_bytes = proof(parent, 1.5)
+    cert = dict(verified_gates="passed", plan_digest=qualification.stable_digest(parent),
+                evidence_digest=_hash(parent_bytes))
+
+    def select(path):
+        return read_workflow_recipe(path, SCOPE, allowed={"spectral_batch"}, default="direct")
+
+    def install(guard_bytes):
+        return publish_qualified_recipe(active, scope=SCOPE, recipe="spectral_batch", certificate=cert,
+                                        verify=lambda p: {"observed_recipe": select(p)},
+                                        evidence=parent_bytes, guard_evidence=guard_bytes)
+
+    with pytest.raises(ValueError, match="compact guard failed"):
+        install(proof(guard, .9))
+    assert not active.exists()
+    accepted = proof(guard, 1.4)
+    install(accepted)
+    assert select(active) == "spectral_batch"
+    path = active.parent/f"guard-{_hash(accepted)}.json"
+    path.write_bytes(proof(guard, .9))
+    assert select(active) == "direct"
+    path.write_bytes(accepted)
+    assert select(active) == "spectral_batch"
+    restore_qualified_recipe(active, SCOPE)
+    assert not active.exists()

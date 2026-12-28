@@ -34,7 +34,7 @@ def paired_order(seed, case_id):
     return order
 
 
-def validate_sessions(sessions, cases, backend, namespace=""):
+def validate_sessions(sessions, cases, backend, namespace="", *, check_peaks=True):
     """Require clean sessions, exact case order and all recorded resource peaks."""
     if len(sessions) != len(SESSION_SEEDS) or {case["role"] for case in cases} != ROLES:
         raise ValueError("qualification requires two sessions with all roles")
@@ -50,16 +50,17 @@ def validate_sessions(sessions, cases, backend, namespace=""):
                 raise ValueError(f"paired order changed for {name}")
             if len(case["warmups"]) != 2 or any(type(n) is not int or n < 3 for n in case["warmups"]):
                 raise ValueError(f"fewer than three warmups per arm for {name}")
-            categories = ["host_rss"] if backend == "numpy" else ["host_rss", "cuda_live", "cuda_reserved", "cuda_total"]
-            for category in categories:
-                peaks = case["peaks"].get(category)
-                if not isinstance(peaks, list) or len(peaks) != 2 or any(type(n) is not int or n <= 0 for n in peaks):
-                    raise ValueError(f"missing or invalid {category} peaks for {name}")
-            if backend == "cupy":
-                peaks = case["peaks"]
-                for live, reserved, total in zip(peaks["cuda_live"], peaks["cuda_reserved"], peaks["cuda_total"], strict=True):
-                    if not live <= reserved <= total:
-                        raise ValueError(f"invalid CUDA peak hierarchy for {name}")
+            if check_peaks:
+                categories = ["host_rss"] if backend == "numpy" else ["host_rss", "cuda_live", "cuda_reserved", "cuda_total"]
+                for category in categories:
+                    peaks = case["peaks"].get(category)
+                    if not isinstance(peaks, list) or len(peaks) != 2 or any(type(n) is not int or n <= 0 for n in peaks):
+                        raise ValueError(f"missing or invalid {category} peaks for {name}")
+                if backend == "cupy":
+                    peaks = case["peaks"]
+                    for live, reserved, total in zip(peaks["cuda_live"], peaks["cuda_reserved"], peaks["cuda_total"], strict=True):
+                        if not live <= reserved <= total:
+                            raise ValueError(f"invalid CUDA peak hierarchy for {name}")
             for index, pair in enumerate(case["pairs"]):
                 identifier = pair["id"]
                 if identifier != f"{namespace}{seed}/{name}/{index}" or identifier in seen_pairs:

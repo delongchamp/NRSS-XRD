@@ -51,15 +51,15 @@ def paths_at_center(modes, layer, top, bottom, depth):
     return kz[layer]*np.array([1., -1.]), field[layer]*phase[:, None]
 
 
-def compensated_form(q, xyz, axes, tensor):
+def compensated_form(q, xyz, axes, tensor, volume=None):
     """Centered point sum minus the analytic complex rectangular-cell average."""
     # A bilinear dot keeps the sign and imaginary part of the depth rate.
-    uniform = np.prod(np.sinc((q @ axes)/(2*np.pi)), axis=-1)
+    uniform = np.prod(np.sinc((q @ axes)/(2*np.pi)), axis=-1) if volume is None else volume(q)
     point = np.exp(-1j*q @ xyz.T)
     return (point - uniform[..., None]) @ tensor.reshape(len(tensor), 9)
 
 
-def independent_paths(stack, energy, beam, rays, crystal, site_tensor, region):
+def independent_paths(stack, energy, beam, rays, crystal, site_tensor, region, *, order=None, fault=None):
     layer = [item.name for item in stack.layers].index(region.layer)
     top, bottom = stack.interface_depth_A[layer-1:layer+1]
     axes = region.rotation @ crystal.cell_A
@@ -69,6 +69,17 @@ def independent_paths(stack, energy, beam, rays, crystal, site_tensor, region):
     offsets = (np.array(list(product(*map(range, domain.repeats)))) @ domain.repeat_vectors_A.T
                + domain.origin_A) @ region.rotation.T
     centers = region.origin_A + offsets
+    if fault == "missing_repeat_phase":
+        centers = np.broadcast_to(region.origin_A, centers.shape)
+    volume = None
+    if order is not None:
+        nodes, weights = np.polynomial.legendre.leggauss(order)
+        cube = np.array(list(product(range(order), repeat=3)))
+        cell = nodes[cube]/2 @ axes.T
+        mass = (weights[cube]/2).prod(axis=1)
+
+        def volume(q):
+            return np.exp(-1j*q @ cell.T) @ mass
     incident = [boundary_modes(stack, energy, beam.k_in, name) for name in "sp"]
     reciprocal = [[boundary_modes(stack, energy, -ray, name) for name in "sp"] for ray in rays]
     k = 2*np.pi/wavelength_A(energy)
@@ -86,9 +97,79 @@ def independent_paths(stack, energy, beam, rays, crystal, site_tensor, region):
                     q = np.empty((2, 2, 3), dtype=complex)
                     q[..., :2] = qxy[ray]
                     q[..., 2] = kr[:, None] + ki[None, :]
-                    form = compensated_form(q, xyz, axes, tensor).reshape(2, 2, 3, 3)
+                    if fault == "conjugate_depth_rate":
+                        q[..., 2] = q[..., 2].conj()
+                    if fault == "double_subtraction":
+                        volume = lambda v: 2*np.prod(np.sinc((v @ axes)/(2*np.pi)), axis=-1)
+                    form = compensated_form(q, xyz, axes, tensor, volume).reshape(2, 2, 3, 3)
                     result[ray, a, b] += shift*np.einsum("ui,uvij,vj->uv", reverse, form, forward)
     return result
+
+
+def signed_error(seen, reference):
+    residual = seen-reference
+    worst = np.unravel_index(abs(residual).argmax(), residual.shape)
+    return dict(relative=float(abs(residual[worst]) / (abs(reference).max() or 1.)),
+                index=list(map(int, worst)), real=float(residual[worst].real), imag=float(residual[worst].imag))
+
+
+def candidate_audit(packet, backend):
+    energy, crystal, optics, domain, vacuum, absorbing, *_ = fixture(packet)
+    grain, site_factors, q100 = motif(crystal, energy, optics)
+    site_tensor = site_factors*crystal.occupancy[:, None, None]
+    axes = crystal.cell_A
+    xyz = crystal.positions_A-axes.sum(axis=1)/2
+    centered = compensated_form(np.zeros((1, 3)), xyz, axes, site_tensor)
+    np.testing.assert_array_equal(centered, 0.)
+    tiny = np.array([1e-10, -3e-11, 1.3e-10])
+    first_order = (-1j*tiny @ xyz.T) @ site_tensor.reshape(len(xyz), -1)
+    np.testing.assert_allclose(compensated_form(tiny[None], xyz, axes, site_tensor)[0],
+                               first_order, atol=1e-15, rtol=1e-7)
+    records = []
+    for hkl in ([1, 0, 0], [0, 2, 0]):
+        reciprocal = np.linalg.solve(axes.T, 2*np.pi*np.asarray(hkl))
+        for sign in (-1, 1):
+            q = sign*reciprocal
+            np.testing.assert_allclose(compensated_form(q[None], xyz, axes, site_tensor)[0],
+                                       np.exp(-1j*q @ xyz.T) @ site_tensor.reshape(len(xyz), -1),
+                                       atol=2e-12, rtol=2e-13)
+            incidence = 1.6 if sign > 0 else .8
+            beam = Beam.grazing(incidence, "p")
+            elevation = 2*np.arcsin(np.linalg.norm(q)*wavelength_A(energy)/(4*np.pi))-np.deg2rad(incidence)
+            rays = np.array([[np.cos(elevation), -.003, np.sin(elevation)],
+                             [np.cos(elevation+.002), .012, np.sin(elevation+.002)],
+                             [1., -.002, .0098]])
+            rays /= np.linalg.norm(rays, axis=-1, keepdims=True)
+            _, region = population(q100, energy, grain, site_factors, domain, 4, roll_origin_deg=13.)[
+                0 if sign < 0 else 15
+            ]
+            for label, stack in (("vacuum", vacuum), ("absorbing", absorbing)):
+                reference = independent_paths(stack, energy, beam, rays, crystal, site_tensor, region)
+                ladder = []
+                for order in (3, 5, 7, 9, 11, 13, 17, 21, 25, 29):
+                    integrated = independent_paths(stack, energy, beam, rays, crystal, site_tensor, region,
+                                                   order=order)
+                    ladder.append(dict(order=order, **signed_error(integrated, reference)))
+                    if len(ladder) > 2 and max(item["relative"] for item in ladder[-3:]) <= 5e-12:
+                        break
+                else:
+                    raise ArithmeticError(f"real-space cell refinements exhausted for {hkl}, {sign}, {label}")
+                ratios = {}
+                for recipe in ("direct", "compact"):
+                    solver = LayeredScattering(stack, energy, beam.k_in, rays, backend=backend, recipe=recipe)
+                    observed = solver.backend.to_host(solver.jones(region, return_paths=True))
+                    ratios[recipe] = signed_error(observed, integrated)
+                    assert ratios[recipe]["relative"] < 1e-10, ratios[recipe]
+                faults = {}
+                for fault in ("double_subtraction", "conjugate_depth_rate", "missing_repeat_phase"):
+                    if label == "vacuum" and fault == "conjugate_depth_rate":
+                        continue
+                    mutated = independent_paths(stack, energy, beam, rays, crystal, site_tensor, region, fault=fault)
+                    faults[fault] = signed_error(mutated, reference)
+                    assert faults[fault]["relative"] > 1e-10, (label, fault, faults)
+                records.append(dict(hkl=hkl, sign=sign, incidence_deg=incidence, propagation=label, quadrature=ladder,
+                                    path_errors=ratios, detected_mutations=faults))
+    return records
 
 
 def main():
@@ -96,8 +177,14 @@ def main():
     parser.add_argument("packet", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--backend", choices=("numpy", "cupy"), default="numpy")
+    parser.add_argument("--candidate", action="store_true", help="check exact public paths and independent refinements")
     args = parser.parse_args()
     args.output.mkdir()
+    if args.candidate:
+        evidence = candidate_audit(args.packet, args.backend)
+        (args.output/"comparison.json").write_text(json.dumps(evidence, indent=2, allow_nan=False)+"\n")
+        print("Independent cell path cases", len(evidence))
+        return
     energy, crystal, optics, domain, vacuum, stack, _, panel = fixture(args.packet)
     q100 = 2*np.pi*np.linalg.norm(np.linalg.inv(crystal.cell_A)[0])
     site_tensor = site_response(crystal, energy, optics, q100)*crystal.occupancy[:, None, None]

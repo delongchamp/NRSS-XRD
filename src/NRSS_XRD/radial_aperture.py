@@ -113,9 +113,12 @@ class _Crossing:
             if p[2] > 0 and self.bounds[0] <= q <= self.bounds[1]:
                 yield point, v0, v1
 
-    def _u_nodes(self, order):
+    def _u_nodes(self, order, subdivisions=1):
         nodes, weights = _gauss(order)
-        for u0, u1 in self.parts:
+        parts = [edge for a, b in self.parts
+                 for edge in zip(np.linspace(a, b, subdivisions+1)[:-1],
+                                 np.linspace(a, b, subdivisions+1)[1:], strict=True)]
+        for u0, u1 in parts:
             # The sine map also smooths a square-root tangent at either endpoint.
             phase = np.pi*nodes/2
             mid = (u0+u1)/2
@@ -134,10 +137,15 @@ class _Crossing:
             answer += weight*(primitive[1]-primitive[0])
         return answer
 
-    def quadrature(self, order):
+    def quadrature(self, order, *, subdivisions=(1, 1)):
         nodes, weights = _gauss(order)
+        parts_u, parts_v = subdivisions
+        if parts_v > 1:
+            offsets = (2*np.arange(parts_v)+1-parts_v)/parts_v
+            nodes = (offsets[:, None]+nodes/parts_v).ravel()
+            weights = np.tile(weights/parts_v, parts_v)
         rays, mass = [], []
-        for p, low, high, weight in self._u_nodes(order):
+        for p, low, high, weight in self._u_nodes(order, parts_u):
             span = (high-low)/2
             v = (high+low)/2+span*nodes
             xyz = p+v[:, None]*self.axes[1]

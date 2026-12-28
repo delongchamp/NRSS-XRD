@@ -75,7 +75,43 @@ def _verify_raw_proof(path, digest, identity):
     plan = proof["plan"]
     if proof["record"]["plan"] != stable_digest(plan):
         raise ValueError("raw evidence records a different plan")
-    return stable_digest(plan), plan["scope"], plan["candidate"], plan.get("build")
+    if "frozen_policy" in proof:
+        from .qualification_policy import score_scope
+
+        if score_scope(plan, proof["record"], proof["frozen_policy"])["decision"] != "numeric_pass":
+            raise ValueError("raw qualification evidence failed its frozen policy")
+    return stable_digest(plan), plan["scope"], plan["candidate"], plan.get("build"), plan.get("compact_guard_point_id")
+
+
+@lru_cache(maxsize=256)
+def _verify_compact_guard(path, digest, identity, parent_path, parent_digest):
+    from .qualification import stable_digest
+
+    payload = path.read_bytes()
+    if _hash(payload) != digest:
+        raise ValueError("compact guard proof digest mismatch")
+    recorded = json.loads(payload)
+    guard = recorded["plan"]
+    full = parent_path.read_bytes()
+    if _hash(full) != parent_digest:
+        raise ValueError("parent proof changed during guard lookup")
+    parent_proof = json.loads(full)
+    parent = parent_proof["plan"]
+    shared = ("revision", "tree", "scope", "backend", "build", "policy", "runtime", "workload",
+              "ordered_cases", "cases", "point_scopes", "cuda_memory_budget", "cuda_tuning",
+              "family", "variant", "observable", "boundary", "contract", "precision", "candidate")
+    if (parent["family"] != "ET" or parent["baseline"] != "direct" or guard["baseline"] != "compact"
+            or guard["point_id"] != parent["compact_guard_point_id"] or guard["guard_for"] != parent["point_id"]
+            or recorded["record"]["plan"] != stable_digest(guard)
+            or any(guard.get(key) != parent.get(key) for key in shared)):
+        raise ValueError("compact guard does not identify the parent scientific request")
+    if "frozen_policy" in parent_proof:
+        from .qualification_policy import score_scope
+
+        rules = parent_proof["frozen_policy"]
+        if (recorded.get("frozen_policy") != rules
+                or score_scope(guard, recorded["record"], rules)["decision"] != "numeric_pass"):
+            raise ValueError("compact guard failed its frozen policy")
 
 
 def _check_raw_proof(path, certificate):
@@ -88,6 +124,14 @@ def _check_raw_proof(path, certificate):
     if (actual[:3] != (certificate["plan_digest"], certificate["scope"], certificate["recipe"])
             or actual[3] is not None and actual[3] != installed_wheel_digest()):
         raise ValueError("raw qualification evidence does not match its certificate")
+    guard = certificate.get("guard_digest")
+    if actual[4] is not None or guard is not None:
+        if actual[4] is None or not _valid_digest(guard):
+            raise ValueError("published ET selection requires its compact guard evidence")
+        path = path.parent/f"guard-{guard}.json"
+        stat = path.stat()
+        identity = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        _verify_compact_guard(path, guard, identity, location, certificate["evidence_digest"])
 
 
 def _readable_generation(path):
@@ -223,7 +267,8 @@ def recover_qualified_recipes(path):
         return _recover(path)
 
 
-def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify_published=None, evidence=None):
+def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify_published=None, evidence=None,
+                             guard_evidence=None):
     """Publish a replayed exact scope using verified local harness evidence.
 
     verify must check the supplied staged registry in a fresh interpreter
@@ -231,6 +276,7 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify
     receipt. An optional verify_published(path, token) checks the actual path
     in a fresh interpreter with NRSS_XRD_QUALIFICATION_READBACK set to token.
     Other readers fail closed while the transaction is in progress.
+    Guarded selections also require their frozen compact comparison.
     """
     from .qualification import _locked, package_code_digest
 
@@ -246,6 +292,10 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify
         if _hash(evidence) != certificate["evidence_digest"]:
             raise ValueError("publication evidence digest mismatch")
         certificate = {**certificate, "raw_evidence": True}
+    if guard_evidence is not None:
+        if evidence is None:
+            raise ValueError("a guard requires the parent raw proof")
+        certificate = {**certificate, "guard_digest": _hash(guard_evidence)}
     implementation = package_code_digest()
     proof = _canonical({**certificate, "format": _FORMAT, "scope": scope,
                         "recipe": recipe, "implementation": implementation})
@@ -268,6 +318,8 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify
             if evidence is not None:
                 name = f"evidence-{certificate['evidence_digest']}.json"
                 _publish(stage.parent / name, evidence)
+                if guard_evidence is not None:
+                    _publish(stage.parent / f"guard-{certificate['guard_digest']}.json", guard_evidence)
                 _check_raw_proof(stage, json.loads(proof))
             for other in record["active"].values():
                 other_digest = other["proof"]
@@ -278,6 +330,9 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify
                     if other_certificate.get("raw_evidence") is True:
                         name = f"evidence-{other_certificate['evidence_digest']}.json"
                         _publish(stage.parent / name, (path.parent / name).read_bytes())
+                    if "guard_digest" in other_certificate:
+                        name = f"guard-{other_certificate['guard_digest']}.json"
+                        _publish(stage.parent / name, (path.parent / name).read_bytes())
             _publish(stage, generation)
             staged = verify(stage)
             if staged.get("observed_recipe") != recipe:
@@ -285,6 +340,8 @@ def publish_qualified_recipe(path, *, scope, recipe, certificate, verify, verify
             _publish(path.parent / receipt_name, proof)
             if evidence is not None:
                 _publish(path.parent / f"evidence-{certificate['evidence_digest']}.json", evidence)
+            if guard_evidence is not None:
+                _publish(path.parent / f"guard-{certificate['guard_digest']}.json", guard_evidence)
             journal = _journal(path)
             token = token_hex(32)
             _publish(journal, _canonical({"before": None if prior is None else b64encode(prior).decode(),

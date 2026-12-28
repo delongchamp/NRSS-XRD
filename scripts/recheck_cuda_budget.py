@@ -159,36 +159,42 @@ def device_bound_from_log(contents, process, declared):
             "recomputed CUDA lifetimes and high water")
 
 
-def score(plan, record, rules):
+def score(plan, record, rules, *, only=None):
+    def checking(gate):
+        return only is None or only == gate
+
     backend = plan["backend"]
     cuda = backend == "cupy"
-    require(backend in ("numpy", "cupy") and record["executed_backend"] == backend
-            and plan["precision"] == rules["precision"], "actual backend and precision")
-    require(plan["policy"]==fingerprint(rules) and record["plan"]==fingerprint(plan),"immutable policy and plan")
-    for key in ("scope","runtime","build","workload","boundary","baseline","candidate"):
-        require(isinstance(plan[key],str) and plan[key] and plan[key]==record[key],"identity "+key)
-    if "physical_inputs_sha256" in plan:
-        require(re.fullmatch("[a-f0-9]{64}", plan["physical_inputs_sha256"])
-                and record["physical_inputs_sha256"] == plan["physical_inputs_sha256"], "OOP physical input fingerprint")
-    contract=plan["contract"]
-    require(contract in ("exact","sampled") and plan["explicit_sampling"] is (contract=="sampled"),"sampling consent")
-    require(type(plan["harmonic"]) is bool and plan["candidate"]!=plan["baseline"],"distinct comparison")
+    contract = plan["contract"]
+    if checking("identity"):
+        require(backend in ("numpy", "cupy") and record["executed_backend"] == backend
+                and plan["precision"] == rules["precision"], "actual backend and precision")
+        require(plan["policy"]==fingerprint(rules) and record["plan"]==fingerprint(plan),"immutable policy and plan")
+        for key in ("scope","runtime","build","workload","boundary","baseline","candidate"):
+            require(isinstance(plan[key],str) and plan[key] and plan[key]==record[key],"identity "+key)
+        if "physical_inputs_sha256" in plan:
+            require(re.fullmatch("[a-f0-9]{64}", plan["physical_inputs_sha256"])
+                    and record["physical_inputs_sha256"] == plan["physical_inputs_sha256"], "OOP physical input fingerprint")
+        require(contract in ("exact","sampled") and plan["explicit_sampling"] is (contract=="sampled"),"sampling consent")
+        require(type(plan["harmonic"]) is bool and plan["candidate"]!=plan["baseline"],"distinct comparison")
     caps=plan["memory_cap"]
     policy = plan.get("cuda_memory_budget")
-    if cuda:
-        check_budget(policy, caps)
-    else:
-        require(policy is None and caps == {"host_rss": 2*2**30}, "CPU host limits")
-    v2 = cuda and policy["format"] == "cuda-initial-free-v2"
+    if checking("memory"):
+        if cuda:
+            check_budget(policy, caps)
+        else:
+            require(policy is None and caps == {"host_rss": 2*2**30}, "CPU host limits")
+    v2 = cuda and policy is not None and policy["format"] == "cuda-initial-free-v2"
     family = plan["family"]
     roles = plan["cases"]
-    families = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3", "ET") if v2 or not cuda else ("I", "W")
-    require(family in families and len(roles) == 3 and set(roles.values()) == {"primary", "held_out", "sentinel"},
-            "workflow coverage")
     ordered = plan.get("ordered_cases", list(roles))
-    require(len(ordered) == len(roles) and set(ordered) == set(roles), "distinct ordered roles")
+    if checking("identity"):
+        families = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3", "ET") if v2 or not cuda else ("I", "W")
+        require(family in families and len(roles) == 3 and set(roles.values()) == {"primary", "held_out", "sentinel"},
+                "workflow coverage")
+        require(len(ordered) == len(roles) and set(ordered) == set(roles), "distinct ordered roles")
     namespace = f"{backend}/{family}/{plan['scope']}/{plan['point_id']}/" if "point_id" in plan else ""
-    if cuda:
+    if checking("memory") and cuda:
         cap = policy["budget_bytes"]
         tuning = plan["cuda_tuning"]
         expected = dict(budget=policy, peak_bytes=cap, required_free_bytes=cap, tuning=tuning)
@@ -203,7 +209,10 @@ def score(plan, record, rules):
                     and all(type(value) is int and value >= 1 for value in tuning.values())
                     and tuning["trial_workspace_bytes"] <= cap, "bounded batch tuning")
         require(plan["cuda_provisional_envelope"] == expected, "frozen provisional envelope")
-    require(plan["order_seeds"]==[672413,913987] and len(record["sessions"])==rules["min_sessions"],"two fresh seeded sessions")
+    if checking("identity"):
+        require(plan["order_seeds"] == [672413,913987], "frozen seeds")
+    if checking("execution"):
+        require(len(record["sessions"]) == rules["min_sessions"], "two fresh seeded sessions")
     ceilings=dict(rules["ceilings"][contract])
     if plan["harmonic"]:
         ceilings.update(rules["harmonic_identity"])
@@ -212,49 +221,55 @@ def score(plan, record, rules):
     cold, incremental = 0, 1
     for seed, session in zip(plan["order_seeds"],record["sessions"],strict=True):
         name=session["id"]
-        require(type(name) is str and name and name not in seen and session["seed"]==seed,"unique fresh session")
-        seen.add(name)
-        require(list(session["cases"]) == ordered, "frozen role order")
+        if checking("execution"):
+            require(type(name) is str and name and name not in seen and session["seed"]==seed,"unique fresh session")
+            seen.add(name)
+            require(list(session["cases"]) == ordered, "frozen role order")
         for label in ordered:
             role = roles[label]
             case=session["cases"][label]
-            require(not any(case[name]!=[] for name in ("skips","failures","fallbacks")),"both public recipes")
-            require(len(case["warmups"])==2 and all(type(n) is int and n>=rules["warmups_each"] for n in case["warmups"]),
-                    "warmups")
-            require(set(case["peaks"])==set(caps),"required resource evidence")
-            peaks=case["peaks"]
-            for field, values in peaks.items():
-                require(len(values)==2 and all(type(value) is int and 0<value<=caps[field] for value in values),
-                        "absolute peak "+field)
-                if field=="host_rss":
-                    require(values[1]<=rules["peak_byte_ratio_max"]*values[0],"host relative peak")
-            if cuda:
-                for arm, (live,reserved,total,account) in enumerate(zip(peaks["cuda_live"],peaks["cuda_reserved"],
-                        peaks["cuda_total"],case["cuda_accounting"],strict=True)):
-                    require(live<=reserved<=total,"device high-water hierarchy")
-                    charge(account["preexisting_subtracted_bytes"],account,policy,total)
-                    if v2:
-                        independently_replay_trace(case, arm, record["cuda_peak_traces"], account)
-                if role == "primary":
-                    cold = max(cold, peaks["cuda_total"][1])
-                    incremental = max(incremental, case["cuda_accounting"][1]["measured_peak_increment_bytes"])
-            require(set(case["errors"])==set(ceilings),"all scientific channels")
-            for key, value in case["errors"].items():
-                require(number(value)<=ceilings[key],"scientific discrepancy "+key)
-            order=["AB"]*8+["BA"]*8
-            random.Random(f"{seed}|{label}").shuffle(order)
-            pairs=case["pairs"]
-            require(len(pairs)==rules["pairs"] and [p["order"] for p in pairs]==order,"balanced seeded pairs")
-            ratios=[]
-            for index, pair in enumerate(pairs):
-                require(pair["id"]==f"{namespace}{seed}/{label}/{index}" and pair["observed"]==[plan["baseline"],plan["candidate"]],
-                        "unique pair and executed method")
+            if checking("execution"):
+                require(not any(case[name]!=[] for name in ("skips","failures","fallbacks")),"both public recipes")
+                require(len(case["warmups"])==2 and all(type(n) is int and n>=rules["warmups_each"] for n in case["warmups"]),
+                        "warmups")
+            if checking("memory"):
+                require(set(case["peaks"])==set(caps),"required resource evidence")
+                peaks=case["peaks"]
+                for field, values in peaks.items():
+                    require(len(values)==2 and all(type(value) is int and 0<value<=caps[field] for value in values),
+                            "absolute peak "+field)
+                    if field=="host_rss":
+                        require(values[1]<=rules["peak_byte_ratio_max"]*values[0],"host relative peak")
                 if cuda:
-                    require(pair["synchronized"] is True and len(pair["event_ms"])==2,"CUDA timing synchronization")
-                    for elapsed in pair["event_ms"]:
-                        number(elapsed,strict=True)
-                incumbent, candidate=pair["wall_ms"]
-                ratios.append(number(incumbent,strict=True)/number(candidate,strict=True))
+                    for arm, (live,reserved,total,account) in enumerate(zip(peaks["cuda_live"],peaks["cuda_reserved"],
+                            peaks["cuda_total"],case["cuda_accounting"],strict=True)):
+                        require(live<=reserved<=total,"device high-water hierarchy")
+                        charge(account["preexisting_subtracted_bytes"],account,policy,total)
+                        if v2:
+                            independently_replay_trace(case, arm, record["cuda_peak_traces"], account)
+                    if role == "primary":
+                        cold = max(cold, peaks["cuda_total"][1])
+                        incremental = max(incremental, case["cuda_accounting"][1]["measured_peak_increment_bytes"])
+            if checking("science"):
+                require(set(case["errors"])==set(ceilings),"all scientific channels")
+                for key, value in case["errors"].items():
+                    require(number(value)<=ceilings[key],"scientific discrepancy "+key)
+            pairs = case["pairs"]
+            if checking("execution"):
+                order=["AB"]*8+["BA"]*8
+                random.Random(f"{seed}|{label}").shuffle(order)
+                require(len(pairs)==rules["pairs"] and [p["order"] for p in pairs]==order,"balanced seeded pairs")
+                for index, pair in enumerate(pairs):
+                    require(pair["id"]==f"{namespace}{seed}/{label}/{index}" and pair["observed"]==[plan["baseline"],plan["candidate"]],
+                            "unique pair and executed method")
+                    if cuda:
+                        require(pair["synchronized"] is True and len(pair["event_ms"])==2,"CUDA timing synchronization")
+                        for elapsed in pair["event_ms"]:
+                            number(elapsed,strict=True)
+            if not checking("timing"):
+                continue
+            require(len(pairs) == rules["pairs"], "required number of timing pairs")
+            ratios = [number(a, strict=True)/number(b, strict=True) for a, b in (p["wall_ms"] for p in pairs)]
             bs=rules["bootstrap"]
             rng=random.Random(bs["seed"])
             lower=sorted(median(rng.choices(ratios,k=len(ratios))) for _ in range(bs["draws"]))[bs["sorted_index_zero_based"]]
@@ -265,7 +280,7 @@ def score(plan, record, rules):
             elif role=="held_out":
                 require(middle>=rules["held_out_median_min"],"held-out speed "+label)
             results.append(dict(session=name,case=label,median=middle,lower=lower))
-    if v2:
+    if checking("memory") and v2:
         require(record["cuda_memory_envelope"] == expected | dict(peak_bytes=cold, required_free_bytes=incremental),
                 "envelope from all primary peaks")
     return results
@@ -278,13 +293,116 @@ def evaluate(plan, record, rules):
         return dict(decision="retain",reason=str(error))
 
 
+def adjudicate(plan, record, rules):
+    checks, reasons, statistics = {}, {}, []
+    for key in ("identity", "execution", "science", "memory", "timing"):
+        try:
+            result = score(plan, record, rules, only=key)
+        except (ValueError, KeyError, TypeError, ArithmeticError, IndexError, AttributeError) as error:
+            checks[key] = False
+            reasons[key] = str(error)
+        else:
+            checks[key] = True
+            if key == "timing":
+                statistics = result
+    return dict(decision="numeric_pass" if all(checks.values()) else "retain",
+                gates=checks, reasons=reasons, stats=statistics)
+
+
+def verify_signals(plan, record, rules, ledger):
+    """Check stored paired arrays against their frozen references and limits."""
+    import numpy as np
+
+    files = {(row["seed"], row["case"]): row for row in ledger}
+    count = sum(len(session["cases"]) for session in record["sessions"])
+    require(len(files) == len(ledger) == count, "complete output array ledger")
+    limits = rules["ceilings"][plan["contract"]]
+    preserve = 2 if plan["family"].startswith("O") else 0
+
+    def visible(value, expected):
+        require(value.shape == expected.shape and value.dtype == expected.dtype, "exact shape and dtype")
+        support = np.isfinite(expected)
+        require(np.array_equal(np.isfinite(value), support)
+                and np.array_equal(value[~support], expected[~support], equal_nan=True),
+                "exact nonfinite support")
+        return np.where(support, value, 0), np.where(support, expected, 0), support
+
+    def bound(error, scale, test, mask=True):
+        divided = np.divide(error, scale, out=error.copy(), where=np.asarray(scale) != 0.)
+        require(not np.any(mask & (scale == 0.) & (error != 0.)), "exact dark channel "+test)
+        maximum = float(np.max(np.where(mask, divided, 0.)))
+        require(maximum <= limits[test], f"paired output {test} at {maximum:.8g}")
+        return maximum
+
+    reports = []
+    for session in record["sessions"]:
+        for name, case in session["cases"].items():
+            row = files[session["seed"], name]
+            path = Path(row["path"])
+            with path.open("rb") as stream:
+                require(hashlib.file_digest(stream, "sha256").hexdigest() == row["sha256"] == case["output_array_sha256"],
+                        "output archive hash")
+            maxima = {}
+            with np.load(path, allow_pickle=False) as store:
+                expected = store["expected"]
+                axis = tuple(range(preserve, expected.ndim-2))
+                for i, pair in enumerate(case["pairs"]):
+                    for arm in range(2):
+                        x, y, support = visible(store[f"pair_{i:02d}_arm_{arm}"], expected)
+                        scores = {}
+                        if np.iscomplexobj(expected):
+                            scores["amplitude_scaled"] = bound(abs(x-y), abs(y).max(axis=axis), "amplitude_scaled")
+                            x, y = abs(x)**2, abs(y)**2
+                        if "expected_J" in store:
+                            v, w, _ = visible(store[f"pair_{i:02d}_jones_{arm}"], store["expected_J"])
+                            scores["amplitude_scaled"] = bound(abs(v-w), abs(w).max(axis=axis), "amplitude_scaled")
+                        signed = x-y
+                        error = abs(signed)
+                        peak = abs(y).max(axis=axis, keepdims=True)
+                        weak = support & (abs(y) <= rules["weak_below_power_fraction"]*peak)
+                        scores["power_peak"] = bound(error, peak, "power_peak")
+                        scores["weak_scaled"] = bound(error, peak, "weak_scaled", weak)
+                        scores["weak_absolute_e2"] = bound(error, np.asarray(1.), "weak_absolute_e2", weak)
+                        scores["resolved_relative"] = bound(error, abs(y), "resolved_relative", support & ~weak)
+                        scores["integrated_relative"] = bound(abs(signed.sum(axis=axis)), abs(y.sum(axis=axis)),
+                                                             "integrated_relative")
+                        if plan["harmonic"]:
+                            imaginary = number(pair["imaginary_peak"][arm])
+                            require(imaginary <= rules["harmonic_identity"]["imaginary_peak"]
+                                    and scores["power_peak"] <= rules["harmonic_identity"]["same_interpolant_power_peak"],
+                                    "raw harmonic identity")
+                            scores["imaginary_peak"] = imaginary
+                        for key, val in scores.items():
+                            if val >= maxima.get(key, {}).get("value", -1.):
+                                at = np.unravel_index(error.argmax(), error.shape)
+                                maxima[key] = dict(value=val, pair=i, arm=arm, max_absolute_power_index=list(map(int, at)),
+                                                   signed_power_error=float(signed[at]))
+            reports.append(dict(seed=session["seed"], case=name, sha256=row["sha256"], maxima=maxima))
+    return reports
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("proof",type=Path)
     p.add_argument("rules",type=Path)
+    p.add_argument("--all-gates", action="store_true")
+    p.add_argument("--arrays", type=Path)
     args=p.parse_args()
     data=json.loads(args.proof.read_text())
-    decision=evaluate(data["plan"],data["record"],json.loads(args.rules.read_text()))
+    scorer = adjudicate if args.all_gates else evaluate
+    rules = json.loads(args.rules.read_text())
+    decision = scorer(data["plan"], data["record"], rules)
+    if args.arrays:
+        if not args.all_gates:
+            p.error("--arrays requires --all-gates")
+        try:
+            decision["paired_signal_audit"] = verify_signals(
+                data["plan"], data["record"], rules, json.loads(args.arrays.read_text()),
+            )
+        except (OSError, ValueError, ArithmeticError, KeyError, TypeError, IndexError) as error:
+            decision["decision"] = "retain"
+            decision["gates"]["science"] = False
+            decision["reasons"]["science"] = str(error)
     print(json.dumps(decision,indent=2,allow_nan=False))
     if decision["decision"]!="numeric_pass":
         raise SystemExit(2)

@@ -35,7 +35,7 @@ def grazing_born_power(backend, stack, energy, beam, rays, groups, weights, anal
     layer_ids = {layer.name: i for i, layer in enumerate(stack.layers)}
     sites_per_block = max(1, min(8192, (16*2**20)//max(1, 48*len(rays))))
     power = 0.
-    from .layered_scattering import _coherent_regions
+    from .layered_scattering import _attenuated_repeat, _coherent_regions, _uniform_phase
 
     for group, mass in zip(groups, probability, strict=True):
         if mass <= 0:
@@ -46,6 +46,36 @@ def grazing_born_power(backend, stack, energy, beam, rays, groups, weights, anal
             start = stack.interface_depth_A[layer-1] if layer else 0.
             for term, coefficient in region._response_terms(q_length):
                 multiplier = 1 if coefficient is None else xp.asarray(coefficient)[:, None]
+                if term.uniform_cell is not None:
+                    _, near, _, vectors, counts, center, edges, offsets = term._cell_geometry(stack)
+                    slope = q[:, 2]
+                    common_loss = 0.
+                    if attenuation is not None:
+                        slope = slope + 1j*(path*attenuation[layer])
+                        common_loss = path*(above[layer]+max(0., near-start)*attenuation[layer])
+                    lateral = q[:, :2]
+                    delta = common_loss
+                    copies = 1.
+                    for axis, count in enumerate(counts):
+                        if count == 1:
+                            continue
+                        step = vectors[:, axis]
+                        z = -1j*(lateral @ xp.asarray(step[:2]) + slope*step[2])
+                        flip = z.real > 0
+                        delta = delta - xp.where(flip, (count-1)*z, 0.)
+                        copies *= _attenuated_repeat(xp, xp.where(flip, -z, z), count)
+                    common = (1j*(slope*(-center[2]-near) + q[:, 2]*near - lateral @ xp.asarray(center[:2]))
+                              - delta)
+                    edge_xy = lateral @ xp.asarray(edges[:2])
+                    source = xp.asarray((term._contrast*term._occupancy[:, None, None]).reshape(-1, 9))
+                    for first in range(0, len(offsets), sites_per_block):
+                        part = slice(first, first+sites_per_block)
+                        xyz = xp.asarray(offsets[part])
+                        phase = _uniform_phase(xp, slope, common, edge_xy, -xp.asarray(edges[2]),
+                                               lateral @ xyz[:, :2].T, -xyz[:, 2])
+                        values = xp.asarray(copies).reshape(-1, 1) * (phase @ source[part])
+                        amplitude += (values * multiplier).reshape(amplitude.shape)
+                    continue
                 for positions, contrast, occupancy in term._blocks(sites_per_block):
                     center = positions[0]
                     local = xp.asarray(positions - center)

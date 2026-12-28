@@ -141,6 +141,7 @@ class PreparedAzimuth:
         region = ScatteringRegion(
             self.region.layer, self.region._offsets @ self.region.rotation, contrast,
             origin_A=self.region.origin_A, rotation=self.region.rotation, occupancy=self.region._occupancy,
+            uniform_cell=self.region.uniform_cell,
         )
         # Preserve the original rounded placement and local coordinates.
         object.__setattr__(region, "_offsets", self.region._offsets)
@@ -308,6 +309,19 @@ class PreparedAzimuth:
         # Use independently anchored compact solves when local phases would be
         # poorly scaled or the motif anchor is outside the host.
         xp = self.backend.xp
+        if self.region.uniform_cell is not None:
+            region = self.region
+            local = region._offsets @ region.rotation
+            tensors = region.rotation.T @ self._contrast @ region.rotation
+            from .oop import _blocked_paths
+
+            placed = ScatteringRegion(
+                region.layer, local, tensors, origin_A=region.origin_A, rotation=region.rotation,
+                occupancy=region._occupancy, elastic_terms=dict(self._terms),
+                elastic_reference_Ainv=self._reference, uniform_cell=region.uniform_cell,
+            )
+            object.__setattr__(placed, "domain", domain)
+            return _blocked_paths(p, (placed,), np.eye(3)[None], angles, harmonic=False)[0].swapaxes(0, 1)
         dynamic = self._f0(p)
         if dynamic is not None:
             weights = np.column_stack([weight for _, weight in self._terms])
@@ -356,7 +370,7 @@ class PreparedAzimuth:
     def _exact(self,p,angles,w,domain,channels,return_paths):
         xp = self.backend.xp
         inc, rev = channels
-        stable = self._check_depths(p,domain)
+        stable = self.region.uniform_cell is None and self._check_depths(p,domain)
         resident = 0 if self._table is None else self._table.nbytes
         per_spin = self._form_bytes()
         available = self._workspace()-resident
@@ -441,7 +455,7 @@ class PreparedAzimuth:
     def _evaluate(self, p, angles, w, domain, channels, recipe, return_paths=False):
         xp = self.backend.xp
         inc, rev = channels
-        if recipe == "direct" or not self._check_depths(p,domain):
+        if recipe == "direct" or self.region.uniform_cell is not None or not self._check_depths(p,domain):
             return self._exact(p,angles,w,domain,channels,return_paths)
         sampled = self._interpolate(p)
         n = self._spins
@@ -727,6 +741,9 @@ class PreparedAzimuth:
             if audit_reference is not None and len(valid):
                 audit_host = np.asarray(audit_reference)
                 audit_peak = xp.asarray(abs(audit_host[valid]).max(axis=0))
+            if use != "direct" and self.region.uniform_cell is not None:
+                use = "direct"
+                reasons["uniform cell uses exact spin-dependent paths"] = len(valid)
             if use != "direct" and len(valid) and self._u is None:
                 use = "direct"
                 reasons["no optical directions"] = len(valid)

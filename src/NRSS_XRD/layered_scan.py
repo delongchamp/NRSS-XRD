@@ -243,7 +243,8 @@ class PreparedLayeredScan:
                                                  aperture=self.aperture, **kwargs)
                 if np.any(product.pixel_active & ~product.pixel_resolved):
                     loc = np.argwhere((product.pixel_active & ~product.pixel_resolved).values)[0, 1:]
-                    raise ValueError(f"unresolved pixel integral at scan {scan}, node {node}, v/u {loc.tolist()}")
+                    reason = product.pixel_exhaustion.values[(0, *loc)]
+                    raise ValueError(f"unresolved pixel integral at scan {scan}, node {node}, v/u {loc.tolist()}; {reason}")
                 omega = product.solid_angle_sr.values
                 integral[scan, node] = product.I_pixel_analyzed.values[0]
                 power[scan, node] = integral[scan, node]/np.where(omega > 0, omega, 1.)[..., None, None]

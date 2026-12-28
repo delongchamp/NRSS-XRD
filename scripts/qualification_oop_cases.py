@@ -87,7 +87,7 @@ def _model(settings, row):
     return stack, energies, regions
 
 
-def make_comparison(family, backend, hardening, guard):
+def make_comparison(family, backend, hardening, guard, *, pole_widths=None, development=False):
     from qualification_cases import Comparison
 
     path = hardening/"plans"/"oop-inputs"/f"{family}.json"
@@ -102,7 +102,7 @@ def make_comparison(family, backend, hardening, guard):
     role = ("primary", "held_out", "sentinel")[guard]
     row = settings["roles"][role]
     stack, energies, regions = _model(settings, row)
-    beam = Beam.grazing(row["incidence_deg"], "p")
+    beam = Beam.grazing(row["incidence_deg"]+(.027 if development else 0.), "p")
     rays = np.asarray(row["outgoing_xyz"])
     parameters = np.array([[d[k] for k in ("sigma_deg", "cos_2gamma", "sin_2gamma")]
                            for d in row["pole_distributions"]])
@@ -114,8 +114,11 @@ def make_comparison(family, backend, hardening, guard):
                                  gamma_shift=.317+guard*.27, spin_shift=.173+guard*.39)
     names = spec["baseline"], spec["candidate"]
     shape = tuple(row["power_shape"])
+    nested, blocked = (8, 8) if pole_widths is None else pole_widths
+
     def new_request(method=backend):
-        return LayeredPowder(stack, energies, beam, rays, regions.__getitem__, backend=method, pole_block=8)
+        return LayeredPowder(stack, energies, beam, rays, regions.__getitem__, backend=method,
+                            pole_block=nested, blocked_pole_block=blocked)
 
     request = new_request()
     scope = request.continuous_scope(family, convergence, parameters, request._incident(None, rho_lab))
@@ -181,6 +184,6 @@ def make_comparison(family, backend, hardening, guard):
 
     return Comparison(names, run, oracle,
                       dict(physical_inputs_sha256=digest, role=role, convergence_orders=convergence.orders,
-                           physical_output_shape=shape, prep_in_timer=family == "O1"),
+                           physical_output_shape=shape, prep_in_timer=family == "O1", pole_widths=[nested, blocked]),
                       scope=scope, automatic=lambda registry, shifted=False: run("auto", registry, shifted),
                       amplitude_audit=path_audit, prepare=prepare)

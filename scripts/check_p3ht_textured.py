@@ -10,7 +10,7 @@ from scipy.spatial.transform import Rotation
 
 from NRSS_XRD import Beam, DetectorPanel, LayeredScattering, ScatteringRegion, atomic_f0, layered_pixel_integral
 from NRSS_XRD.conventions import wavelength_A
-from check_p3ht_dwba import fixture, layer_optics, motif
+from check_p3ht_dwba import fixture, layer_optics, motif, motif_cell
 from check_layer_fields import data
 
 
@@ -31,15 +31,18 @@ def spin_grid(count, shift, density):
 
 def region_at(grain, contrast, domain, rotation, depth):
     return ScatteringRegion.from_crystal("P3HT", grain, contrast, domain=domain,
-                                        origin_A=[0, 0, -depth], rotation=rotation)
+                                        origin_A=[0, 0, -depth], rotation=rotation, uniform_cell=motif_cell(grain))
 
 
-def tensor_setup(packet, crystal, energy, order):
+def tensor_setup(packet, crystal, energy, order=None):
     table = data(packet/"reference/gi/S_anomalous.csv")
     matches = np.flatnonzero(abs(table["energy_eV"]-energy) < 1e-10)
     if len(matches) != 1:
         raise ValueError(f"expected one native sulfur row at {energy} eV")
     grain, contrast, q0 = motif(crystal, energy, table[matches[0]], order)
+    if order is None:
+        elastic = {element: (np.asarray(crystal.elements) == element).astype(float) for element in ("C", "H", "S")}
+        return grain, contrast, q0, elastic
     _, raw = np.polynomial.legendre.leggauss(order)
     volume_mass = np.einsum("i,j,k->ijk", raw/2, raw/2, raw/2).ravel()
     elastic = {}
@@ -161,7 +164,7 @@ def run(packet, backend, output, run_pixels):
     archive = {}
     for slot, energy in enumerate(ENERGIES):
         stack, _, _ = layer_optics(packet, energy)
-        grain, contrast, qref, elastic = tensor_setup(packet, crystal, energy, 8)
+        grain, contrast, qref, elastic = tensor_setup(packet, crystal, energy)
         for panel, label in ((peak, "peak"), (critical, "critical")):
             geom, live, rays, q, omega, ids = observer(panel, energy, beam)
             _, _, _, nominal_q, _, _ = observer(panel, e0, beam)
@@ -238,7 +241,7 @@ def run(packet, backend, output, run_pixels):
     ), indent=2, allow_nan=False)+"\n")
     if run_pixels:
         stack, _, _ = layer_optics(packet, e0)
-        grain, contrast, qref, elastic = tensor_setup(packet, crystal, e0, 8)
+        grain, contrast, qref, elastic = tensor_setup(packet, crystal, e0)
         pixels(stack, grain, contrast, qref, elastic, domain, base, beam, e0, peak, backend, output)
 
 

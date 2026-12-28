@@ -23,7 +23,7 @@ from NRSS_XRD.qualification_runner import FAMILIES
 from NRSS_XRD.conventions import wavelength_A
 from check_layer_fields import data
 from check_optical_edits import setup as optical_setup, signals, spin_grid, shaped
-from check_p3ht_dwba import fixture, motif, site_response
+from check_p3ht_dwba import fixture, motif, motif_cell, site_response
 from check_pgbttt import checked_audit, rows
 from check_panel_scaling import measure as panel_full, setup as panel_fixture, PITCHES
 from qualify_exact_jones import CASES, _case, _oracle
@@ -444,22 +444,17 @@ def _footprint(packet, backend, family, guard, cuda_tuning=None):
             Layer("P3HT", OpticalConstants(bulk["E_eV"], film, scope="bulk", quantity="index_decrement"),
                   thickness_nm=100.),
         ], Layer("Si", OpticalConstants(bulk["E_eV"], silicon, scope="bulk", quantity="index_decrement")))
-        _, gauss = np.polynomial.legendre.leggauss(8)
-        volume = np.einsum("i,j,k->ijk", gauss/2, gauss/2, gauss/2).ravel()
-        elastic = {}
-        for element in ("C", "H", "S"):
-            sites = (np.asarray(crystal.elements) == element)*crystal.occupancy
-            elastic[element] = np.r_[sites, -sites.sum()*volume]
+        elastic = {element: (np.asarray(crystal.elements) == element).astype(float) for element in ("C", "H", "S")}
 
         def donors(node_energy):
             axis = sulfur["energy_eV"]
             if node_energy < axis[0] or node_energy > axis[-1]:
                 raise ValueError("fixed sulfur response coverage")
             donor = {name: np.interp(node_energy, axis, sulfur[name]) for name in sulfur.dtype.names[1:]}
-            grain, contrast, reference = motif(crystal, node_energy, donor, 8)
+            grain, contrast, reference = motif(crystal, node_energy, donor)
             return [ScatteringRegion.from_crystal(
                 "P3HT", grain, contrast, domain=repeat, origin_A=geometry_in[0], rotation=geometry_in[1],
-                elastic_terms=elastic, elastic_reference_Ainv=reference,
+                elastic_terms=elastic, elastic_reference_Ainv=reference, uniform_cell=motif_cell(grain),
             )]
 
         region = donors(energy)[0]
@@ -494,7 +489,7 @@ def _footprint(packet, backend, family, guard, cuda_tuning=None):
 
         def verify_response(observed):
             measured, _, diagnostic = observed
-            dataset, row = diagnostic.pop("response")
+            dataset, row = diagnostic["response"]
             n = dataset.I_node_analyzed_integral_computed.values[:, :, 0] + .00024
             v = np.nan_to_num(n, nan=0.)
             expected = .78*v+.10*np.pad(v[:, :, :-1], ((0,0),(0,0),(1,0),(0,0),(0,0)))+.07*np.pad(v[:, :, 1:], ((0,0),(0,0),(0,1),(0,0),(0,0)))
@@ -569,11 +564,11 @@ def _spectral_comparison(packet, backend, guard, variant):
         "small": ((1,1,5,.172,0.), (4,3,7,.075,-.073), (1,1,3,.075,.061)),
     }
     slots, poses, ray_count, pitch, offset = configurations[variant][guard]
-    plan = setup(packet, pitch, ray_count, poses, slots, order=3, shaped_density=poses > 1, offset=offset)
+    plan = setup(packet, pitch, ray_count, poses, slots, shaped_density=poses > 1, offset=offset)
     options = dict(ray_block=64, energy_block=4, pose_block=4, trial_workspace_bytes=64*2**20)
 
     def run(name, registry=None, shifted=False):
-        used = plan if not shifted else setup(packet, pitch, ray_count, poses, slots, order=3,
+        used = plan if not shifted else setup(packet, pitch, ray_count, poses, slots,
                                               shaped_density=poses > 1, offset=offset+.019)
         report = used.run(recipe=name, backend=backend, recipe_registry=registry, **options)
         details = json.loads(report.attrs["provenance_json"])
@@ -624,7 +619,7 @@ def _spectral_comparison(packet, backend, guard, variant):
                       amplitude_audit=parity)
 
 
-def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None, variant=None):
+def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None, variant=None, pole_widths=None):
     if family == "ET":
         return _spectral_comparison(packet, backend, guard, variant or "joint")
     if family in ("O1", "O2", "O3"):
@@ -632,7 +627,7 @@ def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None,
 
         if hardening is None:
             raise ValueError("OOP needs the verified hardening manifests")
-        return make_comparison(family, backend, hardening, guard)
+        return make_comparison(family, backend, hardening, guard, pole_widths=pole_widths)
     if family in ("B", "R"):
         return _tensors(packet, backend, family, guard)
     if family == "M":

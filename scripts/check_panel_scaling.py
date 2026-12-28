@@ -13,7 +13,7 @@ import numpy as np
 import xarray as xr
 
 from NRSS_XRD import Beam, DetectorPanel, FiniteDomain, ScatteringRegion, layered_panel
-from check_p3ht_dwba import fixture, motif
+from check_p3ht_dwba import fixture, motif, motif_cell
 
 
 PITCHES = {172: (529, 552, 289872), 75: (1213, 1266, 1529493)}
@@ -24,7 +24,7 @@ def setup(packet, pitch):
     from scipy.spatial.transform import Rotation
 
     energy, crystal, optical, domain, _, stack, _, _ = fixture(packet)
-    crystal, contrast, q = motif(crystal, energy, optical, 8)
+    crystal, contrast, q = motif(crystal, energy, optical)
     base = Beam.grazing(1.6, "p")
     a = np.deg2rad(1.6)
     from NRSS_XRD.conventions import wavelength_A
@@ -36,7 +36,7 @@ def setup(packet, pitch):
     beam = Beam(base.k_in, fields=[p, .6*p + .8j*np.cross(base.k_in, p)])
     repeat = FiniteDomain((24, 1, 1), domain.repeat_vectors_A, origin_A=-11.5*domain.repeat_vectors_A[:, 0])
     region = ScatteringRegion.from_crystal("P3HT", crystal, contrast, domain=repeat,
-                                           origin_A=[0, 0, -500], rotation=pose)
+                                           origin_A=[0, 0, -500], rotation=pose, uniform_cell=motif_cell(crystal))
     nv, nu, _ = PITCHES[pitch]
     step = pitch/1000
     u, v = np.arange(nu), np.arange(nv)

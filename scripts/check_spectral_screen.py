@@ -17,12 +17,12 @@ from NRSS_XRD import (
 from NRSS_XRD.backends import resolve_backend
 from NRSS_XRD.conventions import wavelength_A
 from check_layer_fields import data
-from check_p3ht_dwba import fixture, motif
+from check_p3ht_dwba import fixture, motif, motif_cell
 from check_p3ht_textured import DEPTHS, ENERGIES, shaped
 from qualify_cv import host_peak_rss
 
 
-def setup(packet, pitch, rays, poses, slots, *, order=8, shaped_density=False, pixels=False, offset=0.):
+def setup(packet, pitch, rays, poses, slots, *, order=None, shaped_density=False, pixels=False, offset=0.):
     e0, crystal, _, domain, *_ = fixture(packet)
     q0 = 2*np.pi*np.linalg.norm(np.linalg.inv(crystal.cell_A)[0])
     sv = Beam.grazing(1.6+offset, "s")
@@ -57,12 +57,12 @@ def setup(packet, pitch, rays, poses, slots, *, order=8, shaped_density=False, p
     def optical(factors):
         return OpticalConstants(bulk["E_eV"], factors, scope="bulk", quantity="index_decrement")
     stack = LayerStack(Layer("air"), [Layer("P3HT", optical(film), thickness_nm=100.)], Layer("Si", optical(silicon)))
-    _, g = np.polynomial.legendre.leggauss(order)
-    volume = np.einsum("i,j,k->ijk", g/2, g/2, g/2).ravel()
-    elastic = {}
-    for element in ("C", "H", "S"):
-        terms = (np.asarray(crystal.elements) == element)*crystal.occupancy
-        elastic[element] = np.r_[terms, -terms.sum()*volume]
+    elastic = {element: (np.asarray(crystal.elements) == element).astype(float) for element in ("C", "H", "S")}
+    if order is not None:
+        _, g = np.polynomial.legendre.leggauss(order)
+        volume = np.einsum("i,j,k->ijk", g/2, g/2, g/2).ravel()
+        occupied = {element: term*crystal.occupancy for element, term in elastic.items()}
+        elastic = {element: np.r_[term, -term.sum()*volume] for element, term in occupied.items()}
 
     angles = 2*np.pi*(np.arange(poses)+.43)/poses
     spins = Rotation.from_rotvec(angles[:, None]*np.array([0., 0., 1.])).as_matrix()
@@ -76,7 +76,7 @@ def setup(packet, pitch, rays, poses, slots, *, order=8, shaped_density=False, p
         values = {name: np.interp(energy, axis, sulfur[name]) for name in sulfur.dtype.names[1:]}
         grain, contrast, ref = motif(crystal, energy, values, order)
         return [ScatteringRegion.from_crystal("P3HT", grain, contrast, domain=domain, origin_A=(0,0,-depth),
-                    rotation=rotation, elastic_terms=elastic, elastic_reference_Ainv=ref)
+                    rotation=rotation, elastic_terms=elastic, elastic_reference_Ainv=ref, uniform_cell=motif_cell(grain))
                 for rotation, depth in zip(rotations, depths, strict=True)]
 
     cols = min(rays, 17)
@@ -92,14 +92,14 @@ def setup(packet, pitch, rays, poses, slots, *, order=8, shaped_density=False, p
                                 pixel_integral=pixels, detector_response=detector if slots == 4 else None)
 
 
-def stage(backend, plan, options, pairs):
+def stage(backend, plan, options, pairs, baseline="compact"):
     medium = resolve_backend(backend)
     observations = [None, None]
     durations = []
     for i in range(-2, pairs):
         row = [None, None]
         for arm in ((0, 1) if i % 2 == 0 else (1, 0)):
-            kwargs = dict(recipe="compact") if arm == 0 else dict(recipe="spectral_batch", **options)
+            kwargs = dict(recipe=baseline) if arm == 0 else dict(recipe="spectral_batch", **options)
             medium.synchronize()
             events = (medium.xp.cuda.Event(), medium.xp.cuda.Event()) if backend == "cupy" else None
             if events:
@@ -130,7 +130,7 @@ def stage(backend, plan, options, pairs):
         delta = np.where(np.isfinite(y), x-y, 0.)
         at = np.unravel_index(np.argmax(abs(delta)), delta.shape)
         signed[key] = dict(index=list(map(int, at)), difference=float(delta[at]), expected=float(np.nan_to_num(y[at])))
-    return dict(options=options, signed_residuals=signed, times=durations,
+    return dict(options=options, baseline=baseline, signed_residuals=signed, times=durations,
                 ratio=median(a[0]/b[0] for a,b in durations), host_peak_rss=host_peak_rss(),
                 native_trace=json.loads(candidate.attrs["provenance_json"])["spectral_batch_trace"])
 
@@ -138,7 +138,7 @@ def stage(backend, plan, options, pairs):
 def compute(args):
     stages = {
         "quick": [(1,1,5), (4,4,5), (4,16,33), (4,37,65)],
-        "sizes": [(1,1,5), (1,4,33), (1,16,65), (1,65,221), (1,129,513), (4,37,65),
+        "sizes": [(1,1,5), (1,4,33), (1,16,65), (1,65,221), (1,129,513), (4,37,33), (4,37,65),
                   (9,65,221), (9,65,513), (17,129,65), (4,37,2049)],
         "width": [(33,4,65)],
         "pixels": [(4,4,5), (4,4,11)],
@@ -164,12 +164,13 @@ def compute(args):
             for e, a, broadcast in configs:
                 options = dict(energy_block=e, pose_block=a, broadcast_optics=broadcast, ray_block=64,
                                trial_workspace_bytes=64*2**20)
-                row = dict(energies=plan.illumination.nodes_eV.tolist(), rays=rays, poses=poses, pitch=pitch,
-                           motif_order=args.motif_order, preparation_seconds=cold,
-                           **stage(args.backend, plan, options, args.pairs))
-                columns["measurements"].append(row)
-                args.output.write_text(json.dumps(columns, indent=2, allow_nan=False)+"\n")
-                print(args.backend, slots, poses, rays, pitch, e, a, broadcast, row["ratio"], flush=True)
+                for baseline in args.baseline:
+                    row = dict(energies=plan.illumination.nodes_eV.tolist(), rays=rays, poses=poses, pitch=pitch,
+                               motif_order=args.motif_order, preparation_seconds=cold,
+                               **stage(args.backend, plan, options, args.pairs, baseline))
+                    columns["measurements"].append(row)
+                    args.output.write_text(json.dumps(columns, indent=2, allow_nan=False)+"\n")
+                    print(args.backend, slots, poses, rays, pitch, e, a, broadcast, baseline, row["ratio"], flush=True)
 
 
 if __name__ == "__main__":
@@ -178,9 +179,11 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--backend", choices=("numpy", "cupy"), required=True)
     parser.add_argument("--series", choices=("quick", "sizes", "width", "pixels", "strip"), default="quick")
-    parser.add_argument("--motif-order", type=int, default=8)
+    parser.add_argument("--motif-order", type=int, help="use the discrete uniform-cell control at this order")
     parser.add_argument("--pairs", type=int, default=6)
+    parser.add_argument("--baseline", choices=("direct", "compact"), action="append")
     parser.add_argument("--pitch", type=float, choices=(.172, .075), action="append")
     args = parser.parse_args()
     args.pitch = args.pitch or [.172, .075]
+    args.baseline = args.baseline or ["compact"]
     compute(args)

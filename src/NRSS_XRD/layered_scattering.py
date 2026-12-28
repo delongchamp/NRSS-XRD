@@ -21,14 +21,43 @@ from .texture import Texture
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
+class UniformCell:
+    """A volume-normalized parallelepiped in the region's local Cartesian frame.
+
+    `edges_A` has three edge vectors as columns. `center_A` is measured
+    from the same local origin as the sites. Both rotate with the region.
+    Declare the optical layer's mean independently in its permittivity.
+    """
+
+    edges_A: np.ndarray
+    center_A: np.ndarray
+
+    def __init__(self, edges_A, *, center_A):
+        edges = real_array(edges_A, "uniform cell edges_A")
+        center = real_array(center_A, "uniform cell center_A")
+        if edges.shape != (3, 3) or center.shape != (3,):
+            raise ValueError("uniform cell needs three Cartesian edge columns and a Cartesian center")
+        scale = abs(edges).max()
+        if not scale or np.linalg.matrix_rank(edges / scale) != 3:
+            raise ValueError("uniform cell edges must span a volume")
+        object.__setattr__(self, "edges_A", frozen(edges))
+        object.__setattr__(self, "center_A", frozen(center))
+
+    def _identity(self):
+        return ("uniform-cell-v1", _array_identity(self.edges_A), _array_identity(self.center_A))
+
+
+@dataclass(frozen=True, slots=True, eq=False, init=False)
 class ScatteringRegion:
     """Explicit coherent sites in one host layer, with pre-subtracted electron contrast.
 
     ``origin_A`` is in laboratory XYZ. Positions and contrast tensors are in
     local Cartesian coordinates and can be placed by a proper rotation.
     Each response is a scalar or complex symmetric tensor in reduced electron
-    units. The optical mean used for propagation must already be excluded.
-    Elastic terms are element-to-site weights multiplying
+    units. For discrete contrasts the input must already exclude the optical
+    mean. With `uniform_cell`, input the physical site factors and this
+    solver subtracts their occupied mean uniformly inside each cell. Set
+    the host's optical permittivity independently. Elastic terms are element-to-site weights multiplying
     ``f0(|q|) - f0(elastic_reference_Ainv)`` in the isotropic tensor component.
     """
 
@@ -44,9 +73,12 @@ class ScatteringRegion:
     crystal: Crystal | None
     domain: FiniteDomain | None
     motif_contrast: np.ndarray | None
+    uniform_cell: UniformCell | None
 
     def __init__(self, layer, positions_A, contrast, *, origin_A=(0, 0, 0), rotation=None, occupancy=None,
-                 elastic_terms=None, elastic_reference_Ainv=None):
+                 elastic_terms=None, elastic_reference_Ainv=None, uniform_cell=None):
+        if uniform_cell is not None and not isinstance(uniform_cell, UniformCell):
+            raise TypeError("uniform_cell must be a UniformCell")
         if not isinstance(layer, str) or not layer:
             raise ValueError("layer must name the optical host")
         p = real_array(positions_A, "positions_A")
@@ -88,10 +120,11 @@ class ScatteringRegion:
         object.__setattr__(self, "crystal", None)
         object.__setattr__(self, "domain", None)
         object.__setattr__(self, "motif_contrast", None)
+        object.__setattr__(self, "uniform_cell", uniform_cell)
 
     @classmethod
     def from_crystal(cls, layer, crystal, contrast, *, domain=None, origin_A=(0, 0, 0), rotation=None,
-                     elastic_terms=None, elastic_reference_Ainv=None):
+                     elastic_terms=None, elastic_reference_Ainv=None, uniform_cell=None):
         """Place a motif and any finite repeats as one coherent object in a layer.
 
         The domain origin and repeat vectors rotate with the crystal. Each
@@ -106,7 +139,7 @@ class ScatteringRegion:
             raise TypeError("domain must be a FiniteDomain")
         region = cls(layer, crystal.positions_A, factors, origin_A=origin_A,
                      rotation=rotation, occupancy=crystal.occupancy, elastic_terms=elastic_terms,
-                     elastic_reference_Ainv=elastic_reference_Ainv)
+                     elastic_reference_Ainv=elastic_reference_Ainv, uniform_cell=uniform_cell)
         object.__setattr__(region, "crystal", crystal)
         object.__setattr__(region, "domain", domain)
         object.__setattr__(region, "motif_contrast", frozen(factors))
@@ -149,6 +182,31 @@ class ScatteringRegion:
             self.rotation @ self.domain.repeat_vectors_A, tuple(map(int, self.domain.repeats)),
         )
 
+    def _cell_geometry(self, stack):
+        cell = self.uniform_cell
+        positions, vectors, counts = self._geometry()
+        shift = 0. if self.domain is None else self.rotation @ self.domain.origin_A
+        local_center = self.rotation @ cell.center_A
+        center = self.origin_A + shift + local_center
+        edges = self.rotation @ cell.edges_A
+        offsets = self._offsets - local_center
+        extent = abs(edges[2]).sum() / 2
+        ends = -vectors[2] * (np.asarray(counts, dtype=float) - 1)
+        near = min(-positions[:, 2].max(), -center[2] - extent) + np.minimum(ends, 0).sum()
+        far = max(-positions[:, 2].min(), -center[2] + extent) + np.maximum(ends, 0).sum()
+        names = tuple(layer.name for layer in stack.layers)
+        if self.layer not in names:
+            raise ValueError(f"unknown optical layer {self.layer!r}")
+        index = names.index(self.layer)
+        interfaces = stack.interface_depth_A
+        if (not np.isfinite([near, far]).all() or (index > 0 and near < interfaces[index-1])
+                or (index < len(names)-1 and far > interfaces[index])):
+            raise ValueError(f"uniform cell or sites extend outside optical layer {self.layer!r}")
+        return index, near, far, vectors, counts, center, edges, offsets
+
+    def _cell_identity(self):
+        return None if self.uniform_cell is None else (self.uniform_cell._identity(), _array_identity(self.rotation))
+
     def _blocks(self, limit):
         if self.domain is None and self.site_count <= limit:
             yield self._positions, self._contrast, self._occupancy
@@ -168,7 +226,9 @@ class ScatteringRegion:
     def materialize(self, *, max_bytes=256 * 2**20):
         """Return read-only lab positions, contrast and occupations for all sites.
 
-        Explicit arrays require bounded host storage. Use the named compact
+        Uniform-cell subtraction is stored as geometry and contributes no
+        sites to these arrays. Explicit arrays require bounded host storage.
+        Use the named compact
         solver for large repeated motifs without materializing them.
         """
         if (type(max_bytes) is not int or max_bytes < 1):
@@ -222,6 +282,30 @@ def _complex_expm1(xp, z):
     sine = xp.sin(z.imag / 2)
     scale = xp.exp(z.real)
     return (xp.expm1(z.real) - 2 * scale * sine**2) + 1j * scale * xp.sin(z.imag)
+
+
+def _uniform_phase(xp, slope, common, edge_xy, edge_depth, site_xy, site_depth):
+    """Difference of site and volume phases about the least attenuated corner."""
+    exponent = 1j * (slope[..., None] * edge_depth - edge_xy)
+    increment = xp.where(exponent.real > 0, -exponent, exponent)
+    corner = -.5 * increment.sum(axis=-1)
+    small_edge = abs(increment) < .025
+    z = xp.where(small_edge, increment, 0.)
+    # (exp(z)-1)/z - 1, evaluated without losing the leading z/2 term.
+    correction = z*(.5 + z*(1/6 + z*(1/24 + z*(1/120 + z*(1/720
+                        + z*(1/5040 + z*(1/40320 + z/362880)))))))
+    mean = _complex_expm1(xp, increment) / xp.where(small_edge, 1., increment)
+    mean = xp.where(small_edge, 1.+correction, mean)
+    cell_phase = xp.exp(common + corner)
+    delta = 1j*(slope[..., None]*site_depth - site_xy)
+    direct = xp.exp(common[..., None] + delta) - (cell_phase*mean.prod(axis=-1))[..., None]
+    local = delta - corner[..., None]
+    small = small_edge.all(axis=-1)[..., None] & (abs(local) < .125)
+    a, b, c = (correction[..., i] for i in range(3))
+    ab = a + b + a*b
+    mean_correction = ab + c + ab*c
+    near = _complex_expm1(xp, xp.where(small, local, 0.)) - mean_correction[..., None]
+    return xp.where(small, cell_phase[..., None]*near, direct)
 
 
 def _attenuated_repeat(xp, z, count):
@@ -319,6 +403,7 @@ class LayeredScattering:
         self.recipe_registry = recipe_registry
         self.trial_workspace_bytes = int(trial_workspace_bytes)
         self.last_recipe = None
+        self.last_cell_regions = 0
         self.last_stable_regions = 0
         self.last_fused_tiles = 0
         self.population_recipes = {}
@@ -365,6 +450,8 @@ class LayeredScattering:
             "layers": tuple((layer.name, layer.thickness_nm) for layer in self.stack.layers),
             "positions": tuple((_array_identity(region._positions), _array_identity(region._offsets), region._domain_identity()) for region in regions),
             "host_layers": tuple(region.layer for region in regions),
+            **({"uniform_cells": tuple(region._cell_identity() for region in regions)}
+               if any(region.uniform_cell is not None for region in regions) else {}),
         })
         response = stable_digest({
             "permittivity": tuple(_array_identity(layer.permittivity(self.energy_eV)) for layer in self.stack.layers),
@@ -576,6 +663,7 @@ class LayeredScattering:
                 result = self._jones_static(static, recipe, return_paths)
                 routes = {self.last_recipe}
                 stable, fused = self.last_stable_regions, self.last_fused_tiles
+                cells = self.last_cell_regions
                 for term, coefficient in elastic:
                     values = self._jones_static((term,), recipe, return_paths)
                     multiplier = xp.asarray(coefficient).reshape((len(transfer),) + (1,)*(values.ndim-1))
@@ -583,6 +671,8 @@ class LayeredScattering:
                     routes.add(self.last_recipe)
                     stable += self.last_stable_regions
                     fused += self.last_fused_tiles
+                    cells += self.last_cell_regions
+                self.last_cell_regions = cells
                 self.last_recipe = routes.pop() if len(routes) == 1 else "mixed"
                 self.last_stable_regions, self.last_fused_tiles = stable, fused
                 return result
@@ -592,7 +682,10 @@ class LayeredScattering:
         with self.backend.context():
             xp = self.backend.xp
             lateral = xp.asarray(self.q_lab_Ainv[:, :2])
-            indices = self._reuse_layers(regions) if recipe == "incident_reuse" else None
+            cells = [region for region in regions if region.uniform_cell is not None]
+            regions = [region for region in regions if region.uniform_cell is None]
+            self.last_cell_regions = len(cells)
+            indices = self._reuse_layers(regions) if recipe == "incident_reuse" and regions else None
             stable, ordinary = [], []
             for region in regions:
                 centered = self._centered_region(region, explicit=recipe not in ("compact", "compact_fused"))
@@ -646,6 +739,16 @@ class LayeredScattering:
                     lateral, near, far, vectors, counts, centered=centered, explicit_repeat=recipe not in ("compact", "compact_fused"),
                 )
                 channels += values if return_paths else values.sum(axis=(-1, -2))
+            if cells:
+                explicit = recipe not in ("compact", "compact_fused")
+                for region in cells:
+                    values = self._cell_paths(region, lateral, explicit_repeat=explicit)
+                    channels += values if return_paths else values.sum(axis=(-1, -2))
+                cell_route = "direct" if explicit else "compact"
+                if not ordinary and not stable:
+                    self.last_recipe = cell_route
+                elif self.last_recipe != cell_route:
+                    self.last_recipe = "mixed"
             mask = xp.asarray(self.valid).reshape((len(self.valid),) + (1,)*(channels.ndim - 1))
             return xp.where(mask, channels, xp.nan)
 
@@ -720,8 +823,10 @@ class LayeredScattering:
             xp = self.backend.xp
             lateral = xp.asarray(self.q_lab_Ainv[:, :2])
             result = xp.zeros((len(self.valid), 2, 2, 2, 2), dtype=xp.complex128)
-            centered = self._centered_region(region, explicit=True)
-            if centered is None:
+            centered = self._centered_region(region, explicit=True) if region.uniform_cell is None else None
+            if region.uniform_cell is not None:
+                result = self._cell_paths(region, lateral, explicit_repeat=True)
+            elif centered is None:
                 for sites in region._blocks(self._site_limit()):
                     depths = -sites[0][:, 2]
                     result += self._momentum_block(region.layer, index, sites, lateral, depths.min(), depths.max())
@@ -732,8 +837,20 @@ class LayeredScattering:
                                               vectors, counts, centered=local, explicit_repeat=True)
             return xp.where(xp.asarray(self.valid)[:, None, None, None, None], result, xp.nan)
 
+    def _cell_paths(self, region, lateral, *, explicit_repeat):
+        xp = self.backend.xp
+        index, near, far, vectors, counts, center, edges, offsets = region._cell_geometry(self.stack)
+        paths = xp.zeros((len(self.valid), 2, 2, 2, 2), dtype=xp.complex128)
+        limit = self._site_limit()
+        for start in range(0, region.motif_size, limit):
+            part = slice(start, start + limit)
+            sites = offsets[part], region._contrast[part], region._occupancy[part]
+            paths += self._momentum_block(region.layer, index, sites, lateral, near, far, vectors, counts,
+                                          cell=(center, edges), explicit_repeat=explicit_repeat)
+        return paths
+
     def _momentum_block(self, host, index, sites, lateral, near, far, vectors=None, counts=(),
-                        *, centered=None, explicit_repeat=False):
+                        *, centered=None, cell=None, explicit_repeat=False):
         xp = self.backend.xp
         positions, contrasts, occupancy = sites
         incoming, reverse = self._fields(host, np.array([near, far]), paths=True)
@@ -772,7 +889,16 @@ class LayeredScattering:
                 axis_sum = _attenuated_repeat(xp, increment, count)
             shape = shape * axis_sum
         tensors = xp.asarray(contrasts) * xp.asarray(occupancy[:, None, None])
-        if centered is None:
+        if cell is not None:
+            center, edges = cell
+            center_xy = (lateral @ xp.asarray(center[:2]))[:, None, None, None, None]
+            common = 1j*(slope*(-center[2] + depth_shift - anchor) - center_xy - lateral_shift)
+            edge_xy = (lateral @ xp.asarray(edges[:2]))[:, None, None, None, None, :]
+            site_xy = (lateral @ xp.asarray(positions[:, :2]).T)[:, None, None, None, None, :]
+            phase = _uniform_phase(xp, slope, common, edge_xy, -xp.asarray(edges[2]),
+                                   site_xy, -xp.asarray(positions[:, 2]))
+            form = xp.einsum("rbauvs,sij->rbauvij", phase, tensors)
+        elif centered is None:
             site_lateral = lateral @ xp.asarray(positions[:, :2]).T
             distance = xp.asarray(-positions[:, 2]) + (depth_shift - anchor)[..., None]
             phase = xp.exp(1j * (slope[..., None] * distance

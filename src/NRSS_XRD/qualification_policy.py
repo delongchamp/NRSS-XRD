@@ -37,6 +37,22 @@ def score_scope(plan, record, rules):
         return {"decision": "retain", "reason": str(exc)}
 
 
+def adjudicate_scope(plan, record, rules):
+    """Evaluate each gate for a completed race, including measured losses."""
+    gates, reasons, stats = {}, {}, []
+    for gate in ("identity", "execution", "science", "memory", "timing"):
+        try:
+            result = _score(plan, record, rules, only=gate)
+            gates[gate] = True
+            if gate == "timing":
+                stats = result
+        except (ArithmeticError, KeyError, IndexError, TypeError, ValueError) as exc:
+            gates[gate] = False
+            reasons[gate] = str(exc)
+    return dict(decision="numeric_pass" if all(gates.values()) else "retain",
+                gates=gates, reasons=reasons, stats=stats)
+
+
 def measured_cuda_envelope(plan, record):
     """Bound cold and incremental demand across all scored primary sessions."""
     primary, = (name for name, role in plan["cases"].items() if role == "primary")
@@ -52,7 +68,66 @@ def measured_cuda_envelope(plan, record):
     return envelope
 
 
-def _score(plan, record, rules):
+def _score(plan, record, rules, *, only=None):
+    def checking(gate):
+        return only is None or only == gate
+
+    backend, roles = plan["backend"], plan["cases"]
+    ordered = plan.get("ordered_cases", list(roles))
+    if checking("identity"):
+        _check_identity(plan, record, rules, ordered)
+    if checking("execution"):
+        _check_execution(plan, record, rules, ordered)
+    if checking("memory"):
+        caps, categories, budget = _memory_limits(plan)
+    limits = dict(rules["ceilings"][plan["contract"]])
+    if plan["harmonic"]:
+        limits.update(rules["harmonic_identity"])
+    summary = []
+    for session in record["sessions"]:
+        for name, case in session["cases"].items():
+            if checking("memory"):
+                if set(case["peaks"]) != categories:
+                    raise ValueError(f"{name} memory evidence changed")
+                for category, values in case["peaks"].items():
+                    if len(values) != 2 or any(type(value) is not int for value in values):
+                        raise ValueError(f"{name} missing integer {category} peaks")
+                    base, candidate = map(_positive, values)
+                    relative = budget is None or category == "host_rss"
+                    if (max(base, candidate) > _positive(caps[category])
+                            or (relative and candidate > rules["peak_byte_ratio_max"]*base)):
+                        raise ValueError(f"{name} exceeded {category} ceiling")
+                if budget is not None:
+                    for arm, (total, entry) in enumerate(zip(case["peaks"]["cuda_total"], case["cuda_accounting"], strict=True)):
+                        if not case["peaks"]["cuda_live"][arm] <= case["peaks"]["cuda_reserved"][arm] <= total:
+                            raise ValueError("invalid CUDA memory high-water hierarchy")
+                        _cuda_accounting(total, entry, budget)
+                        if budget["format"] == "cuda-initial-free-v2":
+                            _validate_peak_trace(case, arm, entry, record["cuda_peak_traces"])
+            if checking("science"):
+                errors = case["errors"]
+                if errors.keys() != limits.keys():
+                    raise ValueError(f"{name} lacks a mandatory error channel")
+                if any(type(e) not in (int, float) or not isfinite(e) or e < 0 or e > limits[k] for k, e in errors.items()):
+                    raise ValueError(f"{name} exceeded the scientific error limits")
+            if checking("timing"):
+                ratio, lower = paired_statistics([item["wall_ms"] for item in case["pairs"]])
+                role = roles[name]
+                if lower < rules["all_lower_min"]:
+                    raise ValueError(f"{name} lower bound falls below the retention floor")
+                if role == "primary" and (ratio < rules["primary_median_min"] or lower <= rules["primary_lower_strict"]):
+                    raise ValueError(f"{name} primary speed margin is insufficient")
+                if role == "held_out" and ratio < rules["held_out_median_min"]:
+                    raise ValueError(f"{name} held-out speed regressed")
+                summary.append({"session": session["id"], "case": name, "median": ratio, "lower": lower})
+    if checking("memory") and budget is not None and budget["format"] == "cuda-initial-free-v2":
+        envelope = measured_cuda_envelope(plan, record)
+        if record["cuda_memory_envelope"] != envelope:
+            raise ValueError("the certified envelope differs from measured primary peaks")
+    return summary
+
+
+def _check_identity(plan, record, rules, ordered):
     if (plan["family"] not in FAMILIES or plan["order_seeds"] != list(SESSION_SEEDS)
             or not plan["scope"] or record["scope"] != plan["scope"]):
         raise ValueError("workload family, seeds or scope differ")
@@ -72,22 +147,45 @@ def _score(plan, record, rules):
     if plan["baseline"] == plan["candidate"]:
         raise ValueError("identify two distinct competitors")
     roles = plan["cases"]
-    ordered = plan.get("ordered_cases", list(roles))
-    if len(ordered) != len(roles) or set(ordered) != set(roles):
+    if (len(ordered) != 3 or len(roles) != 3 or set(ordered) != set(roles)
+            or set(roles.values()) != {"primary", "held_out", "sentinel"}):
         raise ValueError("the frozen role order changed")
+    if "physical_inputs_sha256" in plan and (not _valid_digest(plan["physical_inputs_sha256"])
+            or plan["physical_inputs_sha256"] != record["physical_inputs_sha256"]):
+        raise ValueError("physical input digest changed")
+
+
+def _check_execution(plan, record, rules, ordered):
+    backend, roles = plan["backend"], plan["cases"]
     namespace = f"{backend}/{plan['family']}/{plan['scope']}/{plan['point_id']}/" if "point_id" in plan else ""
-    validate_sessions(record["sessions"], [dict(id=k, role=roles[k]) for k in ordered], backend, namespace)
+    validate_sessions(record["sessions"], [dict(id=k, role=roles[k]) for k in ordered], backend, namespace,
+                      check_peaks=False)
     session_ids = [session["id"] for session in record["sessions"]]
     if len(set(session_ids)) != len(session_ids) or not all(isinstance(x, str) and x.strip() for x in session_ids):
         raise ValueError("two distinct session process identities are required")
-    limits = dict(rules["ceilings"][plan["contract"]])
-    if plan["harmonic"]:
-        limits.update(rules["harmonic_identity"])
+    for session in record["sessions"]:
+        for name, case in session["cases"].items():
+            if any(case[k] != [] for k in ("skips", "failures", "fallbacks")):
+                raise ValueError(f"{name} did not execute both routes")
+            for pair in case["pairs"]:
+                if pair["observed"] != [plan["baseline"], plan["candidate"]] or len(pair["wall_ms"]) != 2:
+                    raise ValueError(f"{name} did not time the planned recipes")
+                if backend == "cupy":
+                    if pair["synchronized"] is not True or len(pair["event_ms"]) != 2:
+                        raise ValueError(f"{name} lacks synchronized CUDA events")
+                    for measure in pair["event_ms"]:
+                        _positive(measure)
+
+
+def _memory_limits(plan):
+    backend = plan["backend"]
     caps = plan["memory_cap"]
     categories = {"host_rss"} if backend == "numpy" else {"host_rss", "cuda_live", "cuda_reserved", "cuda_total"}
     if set(caps) != categories:
         raise ValueError("memory cap categories changed")
     budget = plan.get("cuda_memory_budget")
+    if backend == "numpy" and caps["host_rss"] != 2*2**30:
+        raise ValueError("CPU host limit changed")
     if budget is not None:
         limit = validate_cuda_budget(budget)
         if backend != "cupy" or caps["host_rss"] != 2*2**30 or any(caps[k] != limit for k in categories-{"host_rss"}):
@@ -99,53 +197,7 @@ def _score(plan, record, rules):
             raise ValueError("provisional tuning differs from the frozen CUDA memory contract")
         if budget["format"] == "cuda-initial-free-v2" and provisional["family"] != plan["family"]:
             raise ValueError("CUDA admission is bound to the exact workflow family")
-    if "physical_inputs_sha256" in plan and (not _valid_digest(plan["physical_inputs_sha256"])
-            or plan["physical_inputs_sha256"] != record["physical_inputs_sha256"]):
-        raise ValueError("physical input digest changed")
-    summary = []
-    for session in record["sessions"]:
-        for name, case in session["cases"].items():
-            if any(case[k] != [] for k in ("skips", "failures", "fallbacks")):
-                raise ValueError(f"{name} did not execute both routes")
-            if set(case["peaks"]) != categories:
-                raise ValueError(f"{name} memory evidence changed")
-            for category, (base, candidate) in case["peaks"].items():
-                relative = budget is None or category == "host_rss"
-                if (max(base, candidate) > _positive(caps[category])
-                        or (relative and candidate > rules["peak_byte_ratio_max"]*base)):
-                    raise ValueError(f"{name} exceeded {category} ceiling")
-            if budget is not None:
-                for arm, (total, entry) in enumerate(zip(case["peaks"]["cuda_total"], case["cuda_accounting"], strict=True)):
-                    _cuda_accounting(total, entry, budget)
-                    if budget["format"] == "cuda-initial-free-v2":
-                        _validate_peak_trace(case, arm, entry, record["cuda_peak_traces"])
-            errors = case["errors"]
-            if errors.keys() != limits.keys():
-                raise ValueError(f"{name} lacks a mandatory error channel")
-            if any(type(e) not in (int, float) or not isfinite(e) or e < 0 or e > limits[k] for k, e in errors.items()):
-                raise ValueError(f"{name} exceeded the scientific error limits")
-            for pair in case["pairs"]:
-                if pair["observed"] != [plan["baseline"], plan["candidate"]] or len(pair["wall_ms"]) != 2:
-                    raise ValueError(f"{name} did not time the planned recipes")
-                if backend == "cupy":
-                    if pair["synchronized"] is not True or len(pair["event_ms"]) != 2:
-                        raise ValueError(f"{name} lacks synchronized CUDA events")
-                    for measure in pair["event_ms"]:
-                        _positive(measure)
-            ratio, lower = paired_statistics([item["wall_ms"] for item in case["pairs"]])
-            role = roles[name]
-            if lower < rules["all_lower_min"]:
-                raise ValueError(f"{name} lower bound falls below the retention floor")
-            if role == "primary" and (ratio < rules["primary_median_min"] or lower <= rules["primary_lower_strict"]):
-                raise ValueError(f"{name} primary speed margin is insufficient")
-            if role == "held_out" and ratio < rules["held_out_median_min"]:
-                raise ValueError(f"{name} held-out speed regressed")
-            summary.append({"session": session["id"], "case": name, "median": ratio, "lower": lower})
-    if budget is not None and budget["format"] == "cuda-initial-free-v2":
-        envelope = measured_cuda_envelope(plan, record)
-        if record["cuda_memory_envelope"] != envelope:
-            raise ValueError("the certified envelope differs from measured primary peaks")
-    return summary
+    return caps, categories, budget
 
 
 def _cuda_accounting(total, entry, budget):
