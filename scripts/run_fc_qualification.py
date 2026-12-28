@@ -202,8 +202,12 @@ def freeze(args):
             entries.append(screen_path)
         tuning = _selected_tuning(screen_path, budget, family)
         variant = nominee.get("variant")
-        if variant is not None and (family != "ET" or variant not in ("joint", "small")):
-            raise ValueError("variant must identify a supported physical ET point")
+        if variant is not None:
+            from qualification_oop_cases import O3_EDIT_VARIANTS
+
+            choices = {"ET": ("joint", "small"), "O3": O3_EDIT_VARIANTS}
+            if type(variant) is not str or variant not in choices.get(family, ()):
+                raise ValueError(f"unsupported physical variant for {family}")
         pole_widths = nominee.get("pole_widths")
         if pole_widths is not None and (family != "O1" or not isinstance(pole_widths, list) or len(pole_widths) != 2
                                         or any(type(n) is not int or n <= 0 for n in pole_widths)):
@@ -252,11 +256,16 @@ def freeze(args):
         if family in ("O1", "O2", "O3"):
             spec, = [row for row in get(hardening/"plans"/"oop.json")
                      if row["backend"] == backend and row["family"] == family]
-            if any(row.context["physical_inputs_sha256"] != spec["physical_inputs_sha256"] for row in sample.values()):
+            input_key = "canonical_inputs_sha256" if variant is not None else "physical_inputs_sha256"
+            if any(row.context[input_key] != spec["physical_inputs_sha256"] for row in sample.values()):
                 raise ValueError("OOP case identity differs from the physical contract")
             if names != list(spec["cases"]) or (baseline, candidate) != (spec["baseline"], spec["candidate"]):
                 raise ValueError("OOP route or role order changed")
             workflows[point_id].update({k: v for k, v in spec.items() if k != "id"})
+            if variant is not None:
+                inputs = {name: case.context["physical_inputs_sha256"] for name, case in sample.items()}
+                workflows[point_id].update(canonical_inputs_sha256=spec["physical_inputs_sha256"],
+                                           physical_inputs_sha256=stable_digest(inputs), variant_inputs=inputs)
             workflows[point_id]["harmonic"] = True
             if pole_widths is not None:
                 workflows[point_id]["pole_widths"] = pole_widths

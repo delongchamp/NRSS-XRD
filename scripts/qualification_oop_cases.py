@@ -11,9 +11,14 @@ from scipy.special import roots_legendre
 from NRSS_XRD import Beam, Layer, LayeredPowder, LayeredScattering, LayerStack, OOPConvergence
 from NRSS_XRD import OpticalConstants, ScatteringRegion
 from NRSS_XRD.oop import _blocked_paths
+from NRSS_XRD.qualification import stable_digest
 
 
 ORDERS = (16, 32, 49)
+O3_EDIT_VARIANTS = {
+    "1x8": (1, 8), "4x8": (4, 8), "16x8": (16, 8),
+    "32x2": (32, 2), "32x4": (32, 4), "32x32": (32, 32),
+}
 
 
 def _complex(values):
@@ -87,7 +92,23 @@ def _model(settings, row):
     return stack, energies, regions
 
 
-def make_comparison(family, backend, hardening, guard, *, pole_widths=None, development=False):
+def prepare_edits(parameters, canonical_states, variant, guard):
+    """Extend the canonical request with explicitly ordered valid laboratory states."""
+    if variant not in O3_EDIT_VARIANTS:
+        raise ValueError(f"unrecognized prepared O3 variant: {variant}")
+    count, fields = (1, 1) if guard == 2 else O3_EDIT_VARIANTS[variant]
+    edits = parameters[np.arange(count) % len(parameters)].copy()
+    edits[:, 0] += .002 * np.arange(count)
+    edits[:, 1] *= 1 - 1e-4 * np.arange(count)
+    angles = 2 * np.pi * (np.arange(32) + .317 + .19 * guard) / 32
+    polarization = np.column_stack([np.cos(angles), (.7 + .2j) * np.sin(angles)])
+    polarization /= np.linalg.norm(polarization, axis=1, keepdims=True)
+    states = polarization[..., None] * polarization[:, None, :].conj()
+    states[:len(canonical_states)] = canonical_states
+    return edits, states[:fields]
+
+
+def make_comparison(family, backend, hardening, guard, *, pole_widths=None, development=False, variant=None):
     from qualification_cases import Comparison
 
     path = hardening/"plans"/"oop-inputs"/f"{family}.json"
@@ -102,11 +123,18 @@ def make_comparison(family, backend, hardening, guard, *, pole_widths=None, deve
     role = ("primary", "held_out", "sentinel")[guard]
     row = settings["roles"][role]
     stack, energies, regions = _model(settings, row)
-    beam = Beam.grazing(row["incidence_deg"]+(.027 if development else 0.), "p")
+    offset = .027 if development else 0.
+    if variant is not None and not development:
+        offset = (.051, -.062, .039)[guard]
+    beam = Beam.grazing(row["incidence_deg"]+offset, "p")
     rays = np.asarray(row["outgoing_xyz"])
     parameters = np.array([[d[k] for k in ("sigma_deg", "cos_2gamma", "sin_2gamma")]
                            for d in row["pole_distributions"]])
     rho_sp = _complex(row["rho_sp"])
+    if variant is not None:
+        if family != "O3":
+            raise ValueError("prepared edit variants require the O3 comparison")
+        parameters, rho_sp = prepare_edits(parameters, rho_sp, variant, guard)
     basis = _basis(beam)
     rho_lab = basis.T @ rho_sp @ basis
     convergence = OOPConvergence(settings["beta_bounds_deg"][1], orders=ORDERS,
@@ -114,6 +142,8 @@ def make_comparison(family, backend, hardening, guard, *, pole_widths=None, deve
                                  gamma_shift=.317+guard*.27, spin_shift=.173+guard*.39)
     names = spec["baseline"], spec["candidate"]
     shape = tuple(row["power_shape"])
+    if variant is not None:
+        shape = len(parameters), len(energies), len(rays), 2, len(rho_sp)
     nested, blocked = (8, 8) if pole_widths is None else pole_widths
 
     def new_request(method=backend):
@@ -182,8 +212,11 @@ def make_comparison(family, backend, hardening, guard, *, pole_widths=None, deve
                                 real=float(discrepancy[where].real), imaginary=float(discrepancy[where].imag))
         return worst, location
 
-    return Comparison(names, run, oracle,
-                      dict(physical_inputs_sha256=digest, role=role, convergence_orders=convergence.orders,
-                           physical_output_shape=shape, prep_in_timer=family == "O1", pole_widths=[nested, blocked]),
-                      scope=scope, automatic=lambda registry, shifted=False: run("auto", registry, shifted),
+    context = dict(physical_inputs_sha256=digest, role=role, convergence_orders=convergence.orders,
+                   physical_output_shape=shape, prep_in_timer=family == "O1", pole_widths=[nested, blocked])
+    if variant is not None:
+        context.update(canonical_inputs_sha256=digest, variant=variant,
+                       physical_inputs_sha256=stable_digest(dict(canonical=digest, variant=variant, scope=scope)))
+    return Comparison(names, run, oracle, context, scope=scope,
+                      automatic=lambda registry, shifted=False: run("auto", registry, shifted),
                       amplitude_audit=path_audit, prepare=prepare)

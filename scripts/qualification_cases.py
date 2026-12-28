@@ -627,7 +627,7 @@ def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None,
 
         if hardening is None:
             raise ValueError("OOP needs the verified hardening manifests")
-        return make_comparison(family, backend, hardening, guard, pole_widths=pole_widths)
+        return make_comparison(family, backend, hardening, guard, pole_widths=pole_widths, variant=variant)
     if family in ("B", "R"):
         return _tensors(packet, backend, family, guard)
     if family == "M":
