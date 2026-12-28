@@ -473,11 +473,14 @@ def _footprint(packet, backend, family, guard, cuda_tuning=None):
                                         dose_options=exposure, pixel_integral=True, **options)
 
         definition = define(False)
+        # The corrected phase bound admits orders 9, 17 and 25. All three
+        # are needed to verify two successive post-support comparisons.
+        max_order = 25
 
         def run(name, registry=None, shifted=False):
             definition_used = define(True) if shifted else definition
             tuning = cuda_tuning if name == "compact_batch" and cuda_tuning else {}
-            dataset = definition_used.run(backend=backend, recipe=name, max_order=17, recipe_registry=registry,
+            dataset = definition_used.run(backend=backend, recipe=name, max_order=max_order, recipe_registry=registry,
                                           **tuning)
             row = reduce_scan_peak(dataset, edges, scan=1, analyzer=1, incident=0,
                                    fixed_window_Ainv=edges[[2, 7]], predicted_center_Ainv=edges[5],
@@ -515,8 +518,9 @@ def _footprint(packet, backend, family, guard, cuda_tuning=None):
 
         return Comparison(("compact", "compact_batch"), run, oracle,
                           dict(energies_eV=e, ordered_nodes=light.nodes_eV.tolist(), pitch_mm=panel.pitch_mm.tolist(),
+                               max_order=max_order,
                                fit_boundary="simulated detector response and observed fixed/moving areas"),
-                          scope=definition.pixel_recipe_scope(backend=backend, max_order=17),
+                          scope=definition.pixel_recipe_scope(backend=backend, max_order=max_order),
                           automatic=lambda registry, shifted=False: run("auto", registry, shifted),
                           amplitude_audit=amplitude_audit, science_check=verify_response)
 
