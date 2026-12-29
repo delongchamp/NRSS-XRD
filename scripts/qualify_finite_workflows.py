@@ -345,7 +345,7 @@ def verify_cuda_fallback(case, registry, plan, incumbent, expected, channels, li
         with patch.object(cp.cuda.runtime, "memGetInfo", side_effect=lambda: next(reads, None) or original()):
             eligible = case.automatic(registry)
         assert eligible[1] == case.names[1]
-        verified[f"eligible_{free}"] = assess(eligible, expected, channels)
+        verified[f"eligible_{free}"] = assess(eligible, expected, channels, paths)
         at_and_above.append(eligible[1])
     original_props = cp.cuda.runtime.getDeviceProperties
     wrong_props = original_props(cp.cuda.Device().id) | {"uuid": bytes(16)}
