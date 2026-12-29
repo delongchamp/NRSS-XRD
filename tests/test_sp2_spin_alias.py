@@ -103,8 +103,13 @@ def test_prepared_y_axis_spin_and_budget(backend, scale, shift):
     sample = LayeredPowder(stack,[ENERGY_EV],beam,[ray],sites,backend=backend)
     shape = [[SIGMA_DEG,0.,0.]]
     exhausted = OOPConvergence(48.,orders=(16,32,65),spin_shift=shift)
-    with pytest.raises(OOPConvergenceError,match="phase bandwidth"):
-        sample.prepare_continuous(exhausted,fields=beam.polarization).run(shape)
+    limited = sample.prepare_continuous(exhausted,fields=beam.polarization)
+    try:
+        assert limited.resident_bytes == 0
+        with pytest.raises(OOPConvergenceError,match="phase bandwidth"):
+            limited.run(shape)
+    finally:
+        limited.release()
     resolved = OOPConvergence(48.,orders=(16,32,385),spin_shift=shift)
     for name,build,run in [
         ("oop_power",{"fields":beam.polarization},{}),

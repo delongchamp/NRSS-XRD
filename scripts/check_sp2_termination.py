@@ -55,10 +55,10 @@ def main():
         values = []
         for mode in range(2):
             for label in ("original_order","independent"):
-                orders = GRIDS["020"][mode]
+                orders = (60, 197, 241) if name == "six_repeat" and mode == 1 else GRIDS["020"][mode]
                 phases = (.317,.173)
                 if label == "independent":
-                    orders = (orders[0]+4,orders[1]+5,241)
+                    orders = (orders[0]+8, orders[1]+22, 313) if name == "six_repeat" and mode == 1 else (orders[0]+4, orders[1]+5, 241)
                     phases = (.687,.783)
                 rule = OOPRule.solid_angle(48.,*orders,gamma_shift=phases[0],spin_shift=phases[1])
                 plan = LayeredScattering(stack,energy,beam.k_in,center,backend=args.backend,

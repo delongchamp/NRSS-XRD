@@ -1184,11 +1184,19 @@ class PreparedContinuousOOP:
         self._coherency = None if coherency is None else frozen(np.asarray(coherency))
         values = None if parameters is None else _parameters(parameters)
         self._panels = convergence._panels(values)
-        self._rules, self._spin = request._continuous_rules(convergence, self._panels)
+        self._rules, self._spin, self._sweeps = None, None, ()
+        self._released = False
+        try:
+            self._rules, self._spin = request._continuous_rules(convergence, self._panels)
+        except OOPConvergenceError:
+            if values is not None:
+                raise
+            # The caller has yet to provide a density. Its support can change
+            # the physical bound, so defer the certificate to the first replay.
+            return
         if values is not None:
             _check_support(self._rules, convergence, values)
         self._sweeps = self._prepare(self._rules)
-        self._released = False
 
     def _prepare(self, rules):
         return tuple((label, self._request.prepare(rule, fields=self._fields, coherency=self._coherency))
@@ -1208,7 +1216,7 @@ class PreparedContinuousOOP:
             raise ValueError("released powder basis must be rebuilt")
         values = _parameters(parameters)
         panels = self._convergence._panels(values)
-        rebuild = panels != self._panels
+        rebuild = self._rules is None or panels != self._panels
         if rebuild:
             rules, certificate = self._request._continuous_rules(self._convergence, panels)
         else:
