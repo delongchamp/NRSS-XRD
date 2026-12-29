@@ -66,3 +66,38 @@ def test_crossed_analytic_power(case, recipe):
     assert result.diagnostics["executed"] == recipe
     assert result.power.shape == (1, 1, 1, 2, 1)
     np.testing.assert_allclose(result.power[0, 0, 0, :, 0], expected, rtol=1e-7, atol=1e-24)
+
+
+@pytest.mark.parametrize("eta", [-1e-5, 1e-5])
+@pytest.mark.parametrize("ellipticity", [1e-6, 1e-4])
+def test_elliptical_helicities_and_incoherent_states(backend, eta, ellipticity):
+    beam = Beam.grazing(1.6,"s")
+    ray = beam.k_in*[1.,1.,-1.]
+    s = beam.polarization.real
+    p = np.cross(beam.k_in,s)
+    a = (s+p)/np.sqrt(2.)
+    b = (s-p)/np.sqrt(2.)
+    fields = (a+1j*ellipticity*np.array([1.,-1.])[:,None]*b)/np.sqrt(1+ellipticity**2)
+    projected = a-(a @ ray)*ray
+    projected /= np.linalg.norm(projected)
+    axis = np.cos(eta)*projected+np.sin(eta)*np.cross(ray,projected)
+    analyzer = np.stack([axis,np.cross(axis,ray)])
+    analytic = abs(analyzer @ fields.T)**2
+    density = fields[...,None]*fields[:,None,:].conj()
+    coherencies = np.concatenate([density,(.27*density[0]+.73*density[1])[None]])
+    expected = np.column_stack([analytic,.27*analytic[:,0]+.73*analytic[:,1]])
+    stack = LayerStack(Layer("air"),[Layer("film",thickness_nm=100.)],Layer("back"))
+    site = ScatteringRegion("film",[[0.,0.,0.]],[1.],origin_A=(0.,0.,-500.))
+    sample = LayeredPowder(stack,[2477.6],beam,[ray],site,analyzer_basis=axis,backend=backend)
+    prepared = sample.prepare_continuous(OOPConvergence(48.,orders=(16,8,9)))
+    try:
+        pure = prepared.run([[16.,0.,0.]],fields=fields,recipe="oop_gram")
+        result = prepared.run([[16.,0.,0.]],coherency=coherencies,recipe="oop_gram")
+        assert pure.diagnostics["executed"] == result.diagnostics["executed"] == "oop_gram"
+        np.testing.assert_allclose(pure.power[0,0,0],analytic,rtol=1e-7,atol=1e-24)
+        # Converting an ensemble to a complex128 density rounds unit-scale entries.
+        # Keep that representation error separate from the Jones projection gate.
+        input_roundoff = np.finfo(float).eps*np.linalg.norm(coherencies,axis=(1,2)).max()
+        np.testing.assert_allclose(result.power[0,0,0],expected,rtol=1e-7,atol=input_roundoff)
+    finally:
+        prepared.release()

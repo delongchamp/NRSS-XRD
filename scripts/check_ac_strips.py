@@ -337,6 +337,7 @@ def full(model, physical, args):
     if args.stratified:
         indices = np.linspace(0, len(indices)-1, args.stratified).round().astype(int)
     jobs = [indices[first:first+args.ray_block] for first in range(0, len(indices), args.ray_block)]
+    resumed = sum((args.output/f"tile-{group[0]:05d}-{group[-1]+1:05d}.npz").exists() for group in jobs)
     if args.workers > 1:
         pool_type, affinity = (ThreadPoolExecutor, None) if args.threads else (ProcessPoolExecutor, args.cores)
         with pool_type(args.workers, initializer=init_worker, initargs=(physical, args, affinity)) as pool:
@@ -377,6 +378,7 @@ def full(model, physical, args):
         backend=args.backend, pitch_mm=args.pitch, reflection=args.reflection, orders=args.orders,
         secondary_orders=args.secondary_orders,
         wall_seconds=perf_counter()-begin, workers=args.workers, threads=args.threads, energy_eV=ENERGIES,
+        resumed_from_completed_tiles=int(resumed), visible_device=os.getenv("CUDA_VISIBLE_DEVICES"),
         ewald_center_exit_deg=model["exit_deg"], individual_host_peaks_bytes=worker_peaks,
         summed_peak_upper_bound_bytes=sum(worker_peaks.values()),
         q_center_Ainv=model["q_nominal"], radial_bounds_Ainv=list(model["bounds"]), changed_centers=model["changed"],

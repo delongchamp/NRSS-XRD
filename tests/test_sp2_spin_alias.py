@@ -87,3 +87,33 @@ def test_no_silent_spin_alias(spins, angle_deg, distance, answer, backend):
         result.power.ravel(), [expected, 0.], rtol=1e-9, atol=1e-24,
         err_msg=f"Angular residuals {result.diagnostics.get('angular_residuals')}",
     )
+
+
+@pytest.mark.parametrize("scale,shift", [(0.998,.421),(1.002,.817)])
+def test_prepared_y_axis_spin_and_budget(backend, scale, shift):
+    beam = Beam.grazing(1.6, "s")
+    exit_angle = np.deg2rad(80.90090098499618)
+    ray = np.array([np.cos(exit_angle),0.,np.sin(exit_angle)])
+    distance = 139.612769046334*scale
+    q = 2*np.pi/wavelength_A(ENERGY_EV)*(ray-beam.k_in)
+    expected = spin_reference(q, distance)
+    stack = LayerStack(Layer("air"),[Layer("film",thickness_nm=100.)],Layer("back"))
+    sites = ScatteringRegion("film",[[0.,-distance/2,0.],[0.,distance/2,0.]],[1.,1.],
+                             origin_A=(0.,0.,-500.))
+    sample = LayeredPowder(stack,[ENERGY_EV],beam,[ray],sites,backend=backend)
+    shape = [[SIGMA_DEG,0.,0.]]
+    exhausted = OOPConvergence(48.,orders=(16,32,65),spin_shift=shift)
+    with pytest.raises(OOPConvergenceError,match="phase bandwidth"):
+        sample.prepare_continuous(exhausted,fields=beam.polarization).run(shape)
+    resolved = OOPConvergence(48.,orders=(16,32,385),spin_shift=shift)
+    for name,build,run in [
+        ("oop_power",{"fields":beam.polarization},{}),
+        ("oop_gram",{},{"fields":beam.polarization}),
+    ]:
+        prepared = sample.prepare_continuous(resolved,**build)
+        result = prepared.run(shape,recipe=name,**run)
+        assert result.diagnostics["executed"] == name
+        np.testing.assert_allclose(result.power.ravel(),[expected,0.],rtol=1e-9,atol=1e-24)
+        repeat = prepared.run(shape,recipe=name,**run)
+        np.testing.assert_array_equal(result.power,repeat.power)
+        prepared.release()

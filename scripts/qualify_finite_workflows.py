@@ -32,7 +32,8 @@ def cases(family, backend, packet, cuda_tuning=None, hardening=None, variant=Non
 
         return comparisons(family, backend, packet, sp2, tuning=cuda_tuning)
     return {f"{family}-{role}": comparison(family, backend, packet, index, cuda_tuning=cuda_tuning,
-                                          hardening=hardening, variant=variant, pole_widths=pole_widths)
+                                          hardening=hardening, variant=variant, pole_widths=pole_widths,
+                                          spin_order=81 if sp2 is not None else None)
             for index, role in enumerate(ROLES)}
 
 

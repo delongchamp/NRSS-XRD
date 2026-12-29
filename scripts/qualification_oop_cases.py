@@ -109,7 +109,7 @@ def prepare_edits(parameters, canonical_states, variant, guard):
 
 
 def make_comparison(family, backend, hardening, guard, *, pole_widths=None, development=False, variant=None,
-                    development_shape=None):
+                    development_shape=None, spin_order=None):
     from qualification_cases import Comparison
 
     path = hardening/"plans"/"oop-inputs"/f"{family}.json"
@@ -147,7 +147,8 @@ def make_comparison(family, backend, hardening, guard, *, pole_widths=None, deve
         rho_sp = state[..., None]*state[:, None, :].conj()
     basis = _basis(beam)
     rho_lab = basis.T @ rho_sp @ basis
-    convergence = OOPConvergence(settings["beta_bounds_deg"][1], orders=ORDERS,
+    orders = ORDERS if spin_order is None else (*ORDERS[:2],spin_order)
+    convergence = OOPConvergence(settings["beta_bounds_deg"][1], orders=orders,
                                  crystal_datum=tuple(settings["crystal_datum"]),
                                  gamma_shift=.317+guard*.27, spin_shift=.173+guard*.39)
     names = spec["baseline"], spec["candidate"]

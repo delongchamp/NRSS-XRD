@@ -624,7 +624,8 @@ def _spectral_comparison(packet, backend, guard, variant):
                       amplitude_audit=parity)
 
 
-def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None, variant=None, pole_widths=None):
+def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None, variant=None, pole_widths=None,
+               spin_order=None):
     if family == "ET":
         return _spectral_comparison(packet, backend, guard, variant or "joint")
     if family in ("O1", "O2", "O3"):
@@ -632,7 +633,8 @@ def comparison(family, backend, packet, guard, cuda_tuning=None, hardening=None,
 
         if hardening is None:
             raise ValueError("OOP needs the verified hardening manifests")
-        return make_comparison(family, backend, hardening, guard, pole_widths=pole_widths, variant=variant)
+        return make_comparison(family, backend, hardening, guard, pole_widths=pole_widths, variant=variant,
+                               spin_order=spin_order)
     if family in ("B", "R"):
         return _tensors(packet, backend, family, guard)
     if family == "M":

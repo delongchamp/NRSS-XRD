@@ -83,6 +83,7 @@ def main():
     parser.add_argument("data",type=Path)
     parser.add_argument("output",type=Path)
     parser.add_argument("--backend",choices=("numpy","cupy"),required=True)
+    parser.add_argument("--commit")
     parser.add_argument("--reflection",choices=("100","020"),required=True)
     parser.add_argument("--pitch",type=float,choices=(.172,.075),required=True)
     parser.add_argument("--center-only",action="store_true")
@@ -126,7 +127,7 @@ def main():
                                     ratio.max()<=1e-7 and np.all(abs(delta[weak])<=np.minimum(1e-8,
                                       (np.broadcast_to(scale,b.shape)*1e-11)[weak])))))
     with args.output.open("x") as stream:
-        json.dump(dict(backend=args.backend,wheel_sha256=origin,rows=rows,accuracy=gates),stream,
+        json.dump(dict(backend=args.backend,commit=args.commit,wheel_sha256=origin,rows=rows,accuracy=gates),stream,
                   indent=2,allow_nan=False)
         stream.write("\n")
     if not all(gate["passed"] for gate in gates):

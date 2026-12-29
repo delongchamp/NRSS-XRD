@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import random
 import subprocess
+import sys
 from time import perf_counter
 
 import numpy as np
@@ -18,6 +19,7 @@ from NRSS_XRD.sp2_dispatch import array_identity
 from check_spectral_screen import setup
 from check_ac_strips import ENERGIES, experiment
 from cuda_allocation_trace import DeviceTrace
+from cuda_budget_device import compute_residency, device_memory, trace_charge
 from qualification_sp2_cases import Workload, comparisons
 from qualification_oop_cases import make_comparison
 from qualify_cv import host_peak_rss
@@ -47,6 +49,30 @@ def timed(operation, medium):
 
 
 def measure(args, label, left, right, names, describe, medium, *, preparation=None):
+    if args.memory_case:
+        if label != args.memory_case:
+            return None
+        arm = args.memory_arm
+        location = args.output/f"{args.screen}-{label}-{arm}-cold"
+        with DeviceTrace(args.trace_library,location) as trace:
+            trace.mark("baseline")
+            result = (left if arm == "A" else right)()
+            if result[1] != names[arm == "B"]:
+                raise ValueError("requested route did not execute")
+            medium.synchronize()
+            trace.mark("completed")
+        result = json.loads((location/"peaks.json").read_bytes())
+        final = device_memory(args.uuid)
+        occupancy = compute_residency(args.uuid)
+        if len(occupancy.keys()-args.initial_processes.keys()) != 1 or any(
+                occupancy.get(pid) != value for pid,value in args.initial_processes.items()):
+            raise ValueError("other CUDA device residents changed during the cold trial")
+        charge = trace_charge(result,args.initial_memory,final)
+        (location/"resource.json").write_text(json.dumps(dict(device_total=charge["cuda_total"],
+            pool_live=result["cupy_live_peak_bytes"],pool_reserved=result["pool_reserved_driver_peak_bytes"],
+            trace=str(location/"peaks.json"),accounting=charge,host_peak_rss_bytes=host_peak_rss(),
+            process_residency=[args.initial_processes,occupancy]),indent=2,allow_nan=False)+"\n")
+        raise SystemExit(0)
     order = ["AB"]*3+["BA"]*3
     random.Random(756903).shuffle(order)
     raw, error = [], []
@@ -81,29 +107,39 @@ def measure(args, label, left, right, names, describe, medium, *, preparation=No
             raw.append(dict(index=index,order=direction,control=row["A"],trial=row["B"]))
     peak = None
     if medium.name == "cupy":
-        pool = medium.xp.get_default_memory_pool()
+        # Release the warmed device allocation pool before a separate
+        # process starts its cold lifetime trace on the same physical GPU.
+        medium.synchronize()
+        medium.xp.get_default_memory_pool().free_all_blocks()
         peak = {}
-        for arm, operation in zip("AB", (left, right), strict=True):
-            medium.synchronize()
-            pool.free_all_blocks()
-            location = args.output/f"{args.screen}-{label}-{arm}-trace"
-            with DeviceTrace(args.trace_library,location) as trace:
-                trace.mark("baseline")
-                operation()
-                medium.synchronize()
-                trace.mark("completed")
-            result = json.loads((location/"peaks.json").read_bytes())
-            peak[arm] = dict(device_total=result.get("measured_absolute_cuda_total_bytes"),
-                             pool_live=result.get("cupy_live_peak_bytes"),
-                             pool_reserved=result.get("pool_reserved_driver_peak_bytes"),
-                             trace_complete_at_markers=result.get("trace_complete_at_markers"),
-                             trace=str(location/"peaks.json"))
+        for arm in "AB":
+            location = args.output/f"{args.screen}-{label}-{arm}-cold"
+            receipt = location/"resource.json"
+            if not receipt.exists():
+                command = [sys.executable,"-B",str(Path(__file__).resolve()),*sys.argv[1:],
+                           "--memory-case",label,"--memory-arm",arm]
+                completed = subprocess.run(command,capture_output=True,text=True)
+                location.mkdir(parents=True,exist_ok=True)
+                (location/"invocation.json").write_text(json.dumps(dict(argv=command,exit=completed.returncode,
+                    stdout=completed.stdout,stderr=completed.stderr),indent=2)+"\n")
+            peak[arm] = (json.loads(receipt.read_bytes()) if receipt.exists() else
+                         dict(device_total=None,trace=str(location/"invocation.json")))
     stats = dict(median_ratio=float(np.median([r["control"]["wall_s"]/r["trial"]["wall_s"] for r in raw])),
                  reference_shape=list(a.shape), reference_sha256=array_identity(a), trial_sha256=array_identity(b))
     acceptable = all(row["relative_l2"] <= 1e-9 and
                      (row["complex_scaled"] is None or row["complex_scaled"] <= 1e-10) for row in error)
     print(args.screen,label,stats["median_ratio"],max(r["relative_l2"] for r in error),flush=True)
-    return dict(case=label, dimensions=describe, control=names[0], trial=names[1], error=error, pairs=raw,
+    dimensions = {f"output_axis_{i}":length for i,length in enumerate(a.shape)}
+    dimensions.update({key:length for key,length in describe.items() if type(length) is int and length > 0})
+    maxima = {key:max(row[key] for row in error if row[key] is not None)
+              for key in error[0] if any(row[key] is not None for row in error)}
+    peaks = {key:max(row[key]["host_peak_rss_bytes"] for row in raw) for key in ("control","trial")}
+    return dict(case=label, dimensions=dimensions, physical_settings=describe, control=names[0], trial=names[1],
+                methods=list(names), pairs_s=[[r[key]["wall_s"] for key in ("control","trial")] for r in raw],
+                order=[r["order"] for r in raw], errors=maxima, host_peak_bytes=list(peaks.values()),
+                device_peak_bytes=None if peak is None else [peak[arm]["device_total"] for arm in "AB"],
+                outcome=("development parity" if acceptable else "development numerical gate missed"),
+                error=error, pairs=raw,
                 warmups_each=2, cuda_peaks=peak, statistics=stats, preparation=preparation,
                 science_passed=acceptable, status="development")
 
@@ -112,8 +148,10 @@ def window(args, medium):
     work = comparisons(args.screen, args.backend, args.data, args.packet, development=True)
     count = 1 if args.short else 3
     for label, case in list(work.items())[:count]:
+        if args.memory_case and args.memory_case != label:
+            continue
         prep = None
-        if case.prepare:
+        if case.prepare and not args.memory_case:
             prepared = case.prepare()
             prep = dict(wall_seconds=prepared.preparation_seconds, bytes=prepared.resident_bytes)
         yield measure(args,label,*(lambda name=name: case.run(name) for name in case.names),
@@ -140,6 +178,8 @@ def angular(args, medium):
                 label = f"{LABELS[role]}-pole{width}-{a}-{b}"
                 row = measure(args,label,lambda:case.run(args.backend,a),lambda:case.run(args.backend,b),
                               (a,b),case.coordinates | {"requested_pole_block":width},medium)
+                if row is None:
+                    continue
                 if medium.name == "cupy" and row["cuda_peaks"]["B"]["device_total"] is None:
                     row["resource_observation"] = "trace did not certify a driver high water"
                 yield row
@@ -176,7 +216,7 @@ def preparation(args, medium):
         for shape in shapes[:1] if args.short else shapes:
             for width in selected:
                 case = make_comparison(family,args.backend,hardening,0,pole_widths=(width,width),
-                                       development=True,development_shape=shape)
+                                       development=True,development_shape=shape,spin_order=81)
                 build = None
                 if case.prepare is not None:
                     _, elapsed, device = timed(case.prepare, medium)
@@ -229,6 +269,8 @@ def pixels(args, medium):
             label = f"pitch{pitch}-absorption{beta}"
             pair = measure(args,label,lambda:solve("compact"),lambda:solve("compact_batch"),
                            ("compact","compact_batch"),dict(pitch_mm=pitch,beta=beta,shape=panel.shape),medium)
+            if pair is None:
+                continue
             observed, _, detail = solve("compact_batch")
             error = observed-expected
             pair["independent_optical_reference"] = dict(powers=expected.tolist(),observed=observed.tolist(),
@@ -271,11 +313,17 @@ def main():
     parser.add_argument("--screen",required=True,choices=(*ANGULAR,"ET","PREP","PIXEL",*WINDOWS))
     parser.add_argument("--trace-library",type=Path)
     parser.add_argument("--short",action="store_true")
+    parser.add_argument("--memory-case",help=argparse.SUPPRESS)
+    parser.add_argument("--memory-arm",choices=("A","B"),help=argparse.SUPPRESS)
     args=parser.parse_args()
     if args.backend=="cupy" and not args.trace_library:
         parser.error("pass the CUPTI allocation trace library")
     if len(os.sched_getaffinity(0)) != 1:
         parser.error("pin development measurements to one physical core")
+    if args.memory_case:
+        args.uuid = os.environ["CUDA_VISIBLE_DEVICES"]
+        args.initial_memory = device_memory(args.uuid)
+        args.initial_processes = compute_residency(args.uuid)
     medium=resolve_backend(args.backend)
     args.output.mkdir(parents=True,exist_ok=True)
     rows=[]
@@ -286,10 +334,14 @@ def main():
            "affinity":sorted(os.sched_getaffinity(0)), "rows":rows,"nominees":[]}
     runner=window if args.screen in WINDOWS else {"ET":spectral, "PREP":preparation, "PIXEL":pixels}.get(args.screen,angular)
     for row in runner(args,medium):
-        rows.append(row)
+        if row is None:
+            continue
+        (rows if "pairs_s" in row else files.setdefault("geometry_maps", [])).append(row)
         partial=target.with_suffix(".tmp")
         partial.write_text(json.dumps(files,allow_nan=False,indent=2)+"\n")
         partial.replace(target)
+    if args.memory_case:
+        raise ValueError("cold trace case was absent from the selected screen")
 
 
 if __name__ == "__main__":

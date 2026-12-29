@@ -98,3 +98,46 @@ def test_loss_and_contour_motion(pitch, beta, backend):
         )
         assert result.pixel_resolved.item() and result.valid.item()
         np.testing.assert_allclose(result.I_pixel_solid_angle.item(), expected, rtol=RTOL, atol=ATOL)
+
+
+@pytest.mark.parametrize("pitch", [.172,.075])
+def test_tilted_panel_and_prepared_pixel_history(pitch, backend):
+    stack, _, regions, n = fixture(pitch, 1e-10, .44)
+    angle = .29
+    cu, su = np.cos(angle), np.sin(angle)
+    panel = DetectorPanel((1,3), [X,.31,Z], [pitch,pitch], u_hat=[0,cu,su], v_hat=[0,-su,cu])
+    chi = (1-n*n)/(n*n)
+    x, w = roots_legendre(211)
+    t = (1+x)/2
+
+    def transmission(s):
+        return abs(2*s/(s+np.sqrt(s*s+(n+1e-10j)**2-1)))**2
+
+    expected = np.zeros(3)
+    for j,center in enumerate((-pitch,0.,pitch)):
+        y0 = .31+cu*(center+pitch/2*x[:,None])
+        z0 = Z+su*(center+pitch/2*x[:,None])
+        a = cu*cu-chi*su*su
+        b = 2*(z0*cu+chi*y0*su)
+        c = z0*z0-chi*(X*X+y0*y0)
+        crossing = np.clip(-2*c/(b+np.sqrt(b*b-4*a*c)),-pitch/2,pitch/2)
+        for edge in (-pitch/2,pitch/2):
+            v = crossing+(edge-crossing)*t*t
+            y, z = y0-su*v, z0+cu*v
+            radius = np.sqrt(X*X+y*y+z*z)
+            surface = X/radius**3*(2*t*abs(edge-crossing))*(w[:,None]*pitch/2)*(w/2)
+            expected[j] += np.sum(surface*transmission(z/radius)*(X/np.hypot(X,y))**2)
+    expected *= transmission(-BEAM.k_in[2])
+    light = IlluminationSchedule(BEAM,EnergySchedule([ENERGY,ENERGY]))
+    scan = prepare_layered_scan(stack,light,panel,regions,pixel_integral=True,analyzer_transmission=(1.,0.))
+    for recipe in ("direct","compact","compact_batch"):
+        result = scan.run(backend=backend,recipe=recipe,rtol=RTOL,max_order=45)
+        observed = result.I_integral.values.reshape(2,3)
+        np.testing.assert_array_equal(observed[0],observed[1])
+        np.testing.assert_allclose(observed[0],expected,rtol=RTOL,atol=ATOL)
+    limited = layered_pixel_integral(stack,[ENERGY],BEAM,panel,regions,backend=backend,
+                                     max_order=3,rtol=1e-14,atol_electron2_sr=0.)
+    assert limited.pixel_active.values.all() and not limited.pixel_resolved.values.any()
+    assert not limited.valid.values.any() and np.isnan(limited.I_pixel_solid_angle.values).all()
+    with pytest.raises(ValueError,match="unresolved"):
+        scan.run(backend=backend,recipe="compact",max_order=3,rtol=1e-14)
