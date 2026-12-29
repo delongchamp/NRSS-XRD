@@ -9,7 +9,7 @@ from .coherence_window import CoherenceDomain
 from .conventions import real_array
 from .ensemble import probabilities
 from .layered_scattering import LayeredScattering, _coherent_regions
-from .polarization import coherency_matrices
+from .polarization import analyzer_reference, coherency_matrices
 from .qualification import stable_digest
 from .sp2_dispatch import array_identity, physical_layered, workflow_call
 
@@ -32,6 +32,7 @@ class PreparedWindowEdits:
     def __init__(self, plans, populations, *, depth_weights=None, analyzer_basis=None,
                  window_method="path_overlap"):
         started = perf_counter()
+        analyzer = analyzer_reference(analyzer_basis)
         self._plans = tuple(plans)
         if not self._plans or not all(isinstance(plan, LayeredScattering) for plan in self._plans):
             raise ValueError("provide LayeredScattering plans in energy order")
@@ -66,7 +67,7 @@ class PreparedWindowEdits:
                         moments = plan.window_statistics(group, method=window_method)
                         signed_depths.append(moments.mean_amplitude.reshape(-1, 2, 2))
                         if weight:
-                            value += weight*plan._analyzed_window_gram(moments, analyzer_basis)
+                            value += weight*plan._analyzed_window_gram(moments, analyzer)
                     signed_depths = xp.stack(signed_depths)
                     poses.append(value)
                     signed_poses.append(signed_depths)
@@ -80,8 +81,8 @@ class PreparedWindowEdits:
         self._count = len(rows[0])
         self._medium = medium
         self._workspace = min(p.trial_workspace_bytes for p in self._plans)
-        self.scope = stable_digest(dict(regions=scopes, analyzer=None if analyzer_basis is None
-                                       else np.asarray(analyzer_basis).tolist(), method=window_method))
+        self.scope = stable_digest(dict(regions=scopes, analyzer=None if analyzer is None
+                                       else np.asarray(analyzer).tolist(), method=window_method))
         self.preparation_seconds = perf_counter()-started
 
     @property

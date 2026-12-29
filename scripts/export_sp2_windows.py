@@ -53,6 +53,9 @@ class Export:
         self.calls = []
         self.angle_block = angle_block
 
+    def _registry(self, family):
+        return self.registry.get(family) if isinstance(self.registry,dict) else self.registry
+
     def run(self, arm, *, connected=True):
         begin = perf_counter()
         reference = arm == "reference"
@@ -84,7 +87,7 @@ class Export:
         period = chain["period_A"]
         q = np.column_stack([np.asarray(chain["qa_rad"])/period, np.zeros((len(chain["qa_rad"]),2))])
         mode = "box_pair" if reference else "auto"
-        options = dict(backend=self.native_backend, method=mode, recipe_registry=self.registry)
+        options = dict(backend=self.native_backend, method=mode, recipe_registry=self._registry("CBOX"))
         for tag in ("mono", "two"):
             case = chain[tag]
             sites = case["sites_fractional"]
@@ -163,7 +166,7 @@ class Export:
                                                origin_A=(0,0,-depth-width/2))
         mode = "path_overlap" if reference else "auto"
         cell, raw, _, details = plan.window_power(region, fields=beam.polarization, method=mode,
-                                                   recipe_registry=self.registry)
+                                                   recipe_registry=self._registry("CDWB"))
         self._put(arrays, dict(zip(("film/s_to_s_per_window_e2","film/s_to_s_per_cell_e2"),
                                    (raw[:,0,0],cell[:,0,0]),strict=True)), mode, details,
                   plan._window_power_inputs((region,), beam.polarization, None, None, 257))
@@ -185,7 +188,7 @@ class Export:
         for i,width in enumerate([pitch[1]/10,1.,2*pitch[1]/10,3.,5.]):
             domain = CoherenceDomain((pitch[0]/10,width,pitch[2]/10), phase=(0.,None,0.))
             answer = domain.born(crystal.cell_A, crystal.fractional, q, factors, method=mode,
-                                 backend=self.native_backend, reference="uniform", recipe_registry=self.registry)
+                                 backend=self.native_backend, reference="uniform", recipe_registry=self._registry("CBOX"))
             self._put(arrays, {f"radial/{i}": answer.per_cell.real.ravel()}, mode, answer.diagnostics,
                       dict(energy_eV=energy, cell=array_identity(crystal.cell_A), fractional=array_identity(crystal.fractional),
                            q=array_identity(q), factors=array_identity(factors), **domain.provenance()))
@@ -197,7 +200,7 @@ class Export:
                 domain = CoherenceDomain((.1*ratio,.0005,.0005), envelope=envelope)
                 mode = envelope+"_pair" if reference else "auto"
                 answer = domain.born(np.eye(3),[[0.,0.,0.]],q,[1.],method=mode,backend=self.native_backend,
-                                     recipe_registry=self.registry)
+                                     recipe_registry=self._registry("CGAU" if envelope=="gaussian" else "CEXP"))
                 self._put(arrays,{f"smooth/{envelope}_{i}": answer.per_cell.real.ravel()}, mode, answer.diagnostics,
                           dict(cell_A=np.eye(3).tolist(), q_Ainv=q.tolist(), **domain.provenance()))
 
@@ -221,7 +224,7 @@ class Export:
                             uniform_cell=motif_cell(grain),rotation=chart,elastic_terms=elastic,
                             elastic_reference_Ainv=q0) for chart in model["charts"]]
                 _, _, mixture, details = layered_chart_powder(plan, regions, rules, DEPTHS, DEPTH_WEIGHTS, (.6,.4),
-                    fields=fields, pole_block=self.angle_block, method=mode, recipe_registry=self.registry)
+                    fields=fields, pole_block=self.angle_block, method=mode, recipe_registry=self._registry("JOINT"))
                 key = f"connected/{height}/{label}"
                 self._put(arrays, {key: mixture[0]}, mode, details, dict(repeats=repeats.tolist(), cut=label,
                           basis=grain.provenance, eV=2477.6, center=centered.tolist(), powers_norm="per crystallite"))
@@ -239,7 +242,9 @@ def main():
     parser.add_argument("output",type=Path)
     parser.add_argument("--backend",required=True,choices=("numpy","cupy"))
     parser.add_argument("--commit",required=True)
-    parser.add_argument("--registry",type=Path)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--registry",type=Path)
+    selection.add_argument("--registry-set",type=Path,help="map exact family IDs to live private registry paths")
     parser.add_argument("--stage", choices=("installed","restored","development"),default="installed")
     parser.add_argument("--angle-block",type=int,default=64)
     parser.add_argument("--skip-connected",action="store_true")
@@ -249,7 +254,14 @@ def main():
         raise ValueError("export from a verified wheel installation")
     if args.skip_connected and args.stage != "development":
         parser.error("installed acceptance requires all connected fixtures")
-    state = Export(args.packet,args.data,args.backend,args.registry,angle_block=args.angle_block)
+    registry = args.registry
+    if args.registry_set is not None:
+        registry = json.loads(args.registry_set.read_bytes())
+        if (not isinstance(registry,dict) or
+                not set(registry) <= {"CBOX","CGAU","CEXP","CDWB","CEDIT","CMIX","JOINT"} or
+                any(type(path) is not str or not Path(path).is_absolute() for path in registry.values())):
+            raise ValueError("supply absolute live registry paths by family")
+    state = Export(args.packet,args.data,args.backend,registry,angle_block=args.angle_block)
     identity = dict(backend=args.backend,stage=args.stage,commit=args.commit,wheel_sha256=wheel,
                     input_sha256=input_hash(args.packet))
     arrays = {}
@@ -264,7 +276,8 @@ def main():
         with (args.output/name).open("x") as dest:
             json.dump(value,dest,allow_nan=False,indent=2)
             dest.write("\n")
-    write(evidence,identity | {"calls":state.calls} | (device if args.backend=="cupy" else {}))
+    dispatch = registry if isinstance(registry,dict) else None if registry is None else str(registry)
+    write(evidence,identity | {"calls":state.calls,"registry":dispatch} | (device if args.backend=="cupy" else {}))
     write(basename+".json",identity | dict(schema="SP2-window-v1",origins="uniform_common",runs=arrays,
                                             execution_evidence="checks/"+evidence))
 

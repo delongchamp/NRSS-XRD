@@ -3,14 +3,16 @@
 import argparse
 from hashlib import file_digest
 import json
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import perf_counter
 
 import numpy as np
 
 from NRSS_XRD import CoherenceDomain, FiniteDomain, LayeredScattering, ScatteringRegion
 from NRSS_XRD.backends import resolve_backend
-from NRSS_XRD.qualification import installed_wheel_digest
+from NRSS_XRD.qualification import installed_wheel_digest, stable_digest
 from check_ac_strips import DEPTHS, DEPTH_WEIGHTS, ENERGIES, experiment, response_maps
 from check_p3ht_dwba import motif_cell
 from check_p3ht_textured import tensor_setup
@@ -56,6 +58,46 @@ def sha(path):
         return file_digest(stream,'sha256').hexdigest()
 
 
+def archive_energy(path, proof, arrays):
+    with NamedTemporaryFile(dir=path.parent,prefix="energy-",suffix=".tmp",delete=False) as stream:
+        pending = Path(stream.name)
+        np.savez_compressed(stream,receipt=json.dumps(proof,allow_nan=False),**arrays)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def read_energy(path, proof, models, rays, poses):
+    suffixes = ("_raw","_cell","_mean","_n")
+    with np.load(path,allow_pickle=False) as source:
+        expected = {model+suffix for model,_,_ in models for suffix in suffixes}
+        if set(source.files) != expected | {"receipt"}:
+            raise ValueError(f"changed energy checkpoint members at {path}")
+        stored = json.loads(str(source["receipt"]))
+        if any(stored[key] != value for key,value in proof.items()):
+            raise ValueError(f"changed energy or physical request at {path}")
+        readings = {model:tuple(source[model+suffix] for suffix in suffixes) for model,_,_ in models}
+    common = (poses,len(DEPTHS),rays)
+    for raw,cell,mean,count in readings.values():
+        if (raw.shape!=(*common,2,3) or cell.shape!=raw.shape or mean.shape!=(*common,2,2)
+                or count.shape!=() or count<=0 or not np.isfinite(count)
+                or raw.dtype!=np.float64 or cell.dtype!=np.float64 or mean.dtype!=np.complex128
+                or any(not np.isfinite(output).all() for output in (raw,cell,mean))):
+            raise ValueError(f"incomplete energy checkpoint data at {path}")
+        np.testing.assert_allclose(raw,cell*count,rtol=2e-15,atol=1e-20)
+    sidecar = path.with_suffix(".json")
+    receipt = stored | {"sha256":sha(path)}
+    if sidecar.exists():
+        if json.loads(sidecar.read_bytes())!=receipt:
+            raise ValueError(f"changed energy checkpoint checksum at {path}")
+    else:
+        store_json(sidecar,receipt)
+    return readings
+
+
 def power_at_poses(plan, state, rotations, fields, medium, models, control_ray):
     grain, contrast, q0, elastic = state
     a,b = _connected(grain)
@@ -75,6 +117,8 @@ def power_at_poses(plan, state, rotations, fields, medium, models, control_ray):
                     **options)
                 if statistical:
                     cell, raw, mean, details = plan.window_power(region,fields=fields,method='path_fast')
+                    if details["executed"] != "path_fast":
+                        raise ValueError("the fixed window application did not execute its declared method")
                     number = details['expected_cells']
                     if pose_index == 0 and depth_index == 1:
                         probe = LayeredScattering(plan.stack,plan.energy_eV,plan.k_in,plan.k_out[[control_ray]],
@@ -112,7 +156,10 @@ def main():
     parser.add_argument('--pitch',required=True,type=float,choices=(.172,.075))
     parser.add_argument('--commit',required=True)
     parser.add_argument('--pilot',action='store_true')
+    parser.add_argument('--energy-index',type=int,choices=(0,1,2),help="checkpoint one distinct energy")
     args = parser.parse_args()
+    if args.pilot and args.energy_index is not None:
+        parser.error("the pilot already uses its own single energy")
     medium = resolve_backend(args.backend)
     model = experiment(args.data,args.pitch,int(args.hkl=='020'))
     selected,donors = pixel_positions(model)
@@ -153,29 +200,34 @@ def main():
                     reflection=args.hkl,pitch_mm=args.pitch,pilot=args.pilot,energy_eV=energies[inverse].tolist(),
                     depths_A=list(DEPTHS),depth_mass=list(DEPTH_WEIGHTS),window_width_nm=shape,
                     selected=selected,donor_pixels=donors.tolist(),poses=np.asarray(rotations).tolist(),
-                    ray_directions=rays.tolist(),illustrative_c=True)
-    store_json(args.output/'inputs.json',identity)
-    readings, telemetry = {}, {}
-    for index, energy in enumerate(energies):
+                    ray_directions=rays.tolist(),illustrative_c=True,
+                    packet_source_sha256=sha(args.data/"SOURCE.sha256"),
+                    poses_spec_sha256=sha(args.packet/"plans/window_workloads.json"),
+                    fields=np.stack((fields.real,fields.imag),axis=-1).tolist())
+    manifest = args.output/'inputs.json'
+    request = stable_digest(identity)
+    if manifest.exists() and stable_digest(json.loads(manifest.read_bytes()))!=request:
+        raise ValueError("physical request differs from the existing application checkpoint")
+    if not manifest.exists():
+        store_json(manifest,identity)
+    readings = {}
+    indices = range(len(energies)) if args.energy_index is None else (args.energy_index,)
+    for index in indices:
+        energy = energies[index]
+        proof = dict(request_sha256=request,energy_index=index,energy_eV=float(energy))
         path = args.output/f'energy-{index}.npz'
-        if path.exists():
-            with np.load(path,allow_pickle=False) as prior:
-                readings[index]={name:tuple(prior[name+suffix] for suffix in ('_raw','_cell','_mean','_n'))
-                                 for name,_,_ in models}
-            continue
-        plan = LayeredScattering(model['stack'],energy,model['beam'].k_in,rays,backend=args.backend,
-                                 trial_workspace_bytes=256*2**20)
-        observed = power_at_poses(plan,tensor_setup(args.data,model['crystal'],energy),rotations,fields,
-                                  medium,models,control_ray)
-        arrays = {name+suffix:array for name,values in observed.items()
-                  for suffix,array in zip(('_raw','_cell','_mean','_n'),values[:4],strict=True)}
-        tmp = args.output/'pending.npz'
-        np.savez_compressed(tmp,**arrays)
-        tmp.replace(path)
-        telemetry[str(energy)] = {key:value[4] for key,value in observed.items()}
-        store_json(args.output/f'energy-{index}.json',dict(energy_eV=float(energy),models=telemetry[str(energy)],sha256=sha(path)))
-        readings[index] = {key:value[:4] for key,value in observed.items()}
-    if args.pilot:
+        if not path.exists():
+            if path.with_suffix(".json").exists():
+                raise ValueError(f"orphaned energy receipt at {path}")
+            plan = LayeredScattering(model['stack'],energy,model['beam'].k_in,rays,backend=args.backend,
+                                     trial_workspace_bytes=256*2**20)
+            observed = power_at_poses(plan,tensor_setup(args.data,model['crystal'],energy),rotations,fields,
+                                      medium,models,control_ray)
+            arrays = {name+suffix:array for name,values in observed.items()
+                      for suffix,array in zip(('_raw','_cell','_mean','_n'),values[:4],strict=True)}
+            archive_energy(path,proof | {"models":{key:value[4] for key,value in observed.items()}},arrays)
+        readings[index] = read_energy(path,proof,models,len(rays),len(rotations))
+    if args.pilot or args.energy_index is not None:
         return
     chart_mass = np.array([.6,.4])
     pose_mass = chart_mass[charts]/np.bincount(charts)[charts]

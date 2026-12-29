@@ -117,6 +117,13 @@ def test_layered_coherence_and_connected_populations(backend):
     a = prepared.run(weights,states,method="window_replay")
     b = prepared.run(weights,states,method="window_prepared")
     np.testing.assert_allclose(a.power,b.power,atol=1e-13,rtol=1e-12)
+    analyzer = (0.,1.,.3)
+    lab = PreparedWindowEdits([plan],[[(region,), (window(50.),)]],analyzer_basis=analyzer)
+    powers = [plan.window_power(item,fields=beam.polarization,analyzer_basis=analyzer)[0]
+              for item in (region,window(50.))]
+    expected = np.einsum("ep,pra->era",weights,np.stack([backend.to_host(x)[...,0] for x in powers]))
+    np.testing.assert_allclose(lab.run(weights,states).power[:,0],expected,atol=1e-13,rtol=1e-12)
+    assert lab.scope != prepared.scope
     assert prepared.resident_bytes > 0
     prepared.release()
     with pytest.raises(ValueError,match="released"):
