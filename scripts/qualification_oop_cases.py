@@ -108,7 +108,8 @@ def prepare_edits(parameters, canonical_states, variant, guard):
     return edits, states[:fields]
 
 
-def make_comparison(family, backend, hardening, guard, *, pole_widths=None, development=False, variant=None):
+def make_comparison(family, backend, hardening, guard, *, pole_widths=None, development=False, variant=None,
+                    development_shape=None):
     from qualification_cases import Comparison
 
     path = hardening/"plans"/"oop-inputs"/f"{family}.json"
@@ -135,6 +136,15 @@ def make_comparison(family, backend, hardening, guard, *, pole_widths=None, deve
         if family != "O3":
             raise ValueError("prepared edit variants require the O3 comparison")
         parameters, rho_sp = prepare_edits(parameters, rho_sp, variant, guard)
+    if development_shape is not None:
+        if not development or family not in ("O2", "O3"):
+            raise ValueError("development edits require a prepared development workload")
+        count, fields = development_shape
+        parameters = parameters[np.arange(count) % len(parameters)].copy()
+        parameters[:, 0] += .002*np.arange(count)
+        angle = .317+.173*np.arange(fields)
+        state = np.column_stack([np.cos(angle), np.exp(.2j)*np.sin(angle)])
+        rho_sp = state[..., None]*state[:, None, :].conj()
     basis = _basis(beam)
     rho_lab = basis.T @ rho_sp @ basis
     convergence = OOPConvergence(settings["beta_bounds_deg"][1], orders=ORDERS,
@@ -142,7 +152,7 @@ def make_comparison(family, backend, hardening, guard, *, pole_widths=None, deve
                                  gamma_shift=.317+guard*.27, spin_shift=.173+guard*.39)
     names = spec["baseline"], spec["candidate"]
     shape = tuple(row["power_shape"])
-    if variant is not None:
+    if variant is not None or development_shape is not None:
         shape = len(parameters), len(energies), len(rays), 2, len(rho_sp)
     nested, blocked = (8, 8) if pole_widths is None else pole_widths
 

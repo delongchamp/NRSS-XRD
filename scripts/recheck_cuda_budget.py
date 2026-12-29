@@ -11,6 +11,9 @@ from statistics import median
 from uuid import UUID
 
 
+SP2_FAMILIES = ("ANGLE", "SPARSE", "JOINT", "CBOX", "CGAU", "CEXP", "CDWB", "CEDIT", "CMIX")
+
+
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
@@ -189,13 +192,12 @@ def score(plan, record, rules, *, only=None):
     roles = plan["cases"]
     ordered = plan.get("ordered_cases", list(roles))
     if checking("identity"):
-        additional = ("ANGLE", "SPARSE", "JOINT", "CBOX", "CGAU", "CEXP", "CDWB", "CEDIT", "CMIX")
         legacy = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3", "ET")
-        families = (*legacy, *additional) if v2 or not cuda else ("I", "W")
+        families = (*legacy, *SP2_FAMILIES) if v2 or not cuda else ("I", "W")
         require(family in families and len(roles) == 3 and set(roles.values()) == {"primary", "held_out", "sentinel"},
                 "workflow coverage")
         require(len(ordered) == len(roles) and set(ordered) == set(roles), "distinct ordered roles")
-        if family in additional:
+        if family in SP2_FAMILIES:
             descriptor = plan["physical_descriptor"]
             require(fingerprint(descriptor) == plan["physical_inputs_sha256"] and descriptor["family"] == family,
                     "canonical SP2 physical descriptor")
@@ -209,6 +211,12 @@ def score(plan, record, rules, *, only=None):
                 require(session["cases"].keys() == roles.keys()
                         and all(session["cases"][role]["role_sha256"] == digests[role] for role in ordered),
                         "recorded SP2 physical role identities")
+            if family.startswith("C"):
+                for key in ("cw_descriptor_sha256", "cw_inputs_sha256"):
+                    require(re.fullmatch("[a-f0-9]{64}", record[key]) and record[key] == plan[key],
+                            "window source fingerprint "+key)
+                require(plan["cw_case_sha256"] == record["cw_case_sha256"] == digests,
+                        "window case fingerprints")
     namespace = f"{backend}/{family}/{plan['scope']}/{plan['point_id']}/" if "point_id" in plan else ""
     if checking("memory") and cuda:
         cap = policy["budget_bytes"]
@@ -217,6 +225,12 @@ def score(plan, record, rules, *, only=None):
         if v2:
             expected["family"] = family
             bounds = dict(ray_block=min(2**31-1, cap//24), trial_workspace_bytes=cap) if family in ("I", "W") else {}
+            if family in SP2_FAMILIES:
+                bounds["trial_workspace_bytes"] = cap
+                if family in ("ANGLE","SPARSE","JOINT"):
+                    bounds["pole_block"] = min(2**31-1, cap//16)
+                require(isinstance(tuning, dict) and tuning.keys() == bounds.keys(),
+                        "complete tuned CUDA contract")
             require(isinstance(tuning, dict) and tuning.keys() <= bounds.keys()
                     and all(type(value) is int and 1 <= value <= bounds[key] for key, value in tuning.items()),
                     "bounded family tuning")
@@ -361,17 +375,34 @@ def verify_signals(plan, record, rules, ledger):
             maxima = {}
             with np.load(path, allow_pickle=False) as store:
                 expected = store["expected"]
-                axis = tuple(range(preserve, expected.ndim-2))
+                power_axes = (plan.get("physical_descriptor") or {}).get("roles", {}).get(name, {}).get("power_axes")
+                if plan["family"] in SP2_FAMILIES:
+                    require(power_axes is not None and len(power_axes) == expected.ndim
+                            and power_axes.count("ray") == 1, "ordered SP2 array axes")
+                    require(("expected_J" in store) == (plan["family"] not in ("CGAU", "CEXP")),
+                            "required Jones evidence")
+                    require(("expected_paths" in store) == (plan["family"] in ("ANGLE", "SPARSE", "JOINT", "CMIX")),
+                            "required signed paths")
+                axis = ((power_axes.index("ray"),) if power_axes is not None
+                        else tuple(range(preserve, expected.ndim-2)))
                 for i, pair in enumerate(case["pairs"]):
                     for arm in range(2):
                         x, y, support = visible(store[f"pair_{i:02d}_arm_{arm}"], expected)
                         scores = {}
                         if np.iscomplexobj(expected):
-                            scores["amplitude_scaled"] = bound(abs(x-y), abs(y).max(axis=axis), "amplitude_scaled")
+                            scores["amplitude_scaled"] = bound(abs(x-y), abs(y).max(axis=axis, keepdims=True),
+                                                               "amplitude_scaled")
                             x, y = abs(x)**2, abs(y)**2
                         if "expected_J" in store:
                             v, w, _ = visible(store[f"pair_{i:02d}_jones_{arm}"], store["expected_J"])
-                            scores["amplitude_scaled"] = bound(abs(v-w), abs(w).max(axis=axis), "amplitude_scaled")
+                            jones_axis = (-3,-2,-1) if power_axes is not None else axis
+                            scores["amplitude_scaled"] = bound(abs(v-w), abs(w).max(axis=jones_axis, keepdims=True),
+                                                               "amplitude_scaled")
+                        if "expected_paths" in store:
+                            v, w, _ = visible(store[f"pair_{i:02d}_paths_{arm}"], store["expected_paths"])
+                            paths_score = bound(abs(v-w), abs(w).max(axis=(-5,-4,-3), keepdims=True),
+                                                "amplitude_scaled")
+                            scores["amplitude_scaled"] = max(scores["amplitude_scaled"], paths_score)
                         signed = x-y
                         error = abs(signed)
                         peak = abs(y).max(axis=axis, keepdims=True)

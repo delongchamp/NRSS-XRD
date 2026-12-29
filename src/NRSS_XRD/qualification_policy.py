@@ -164,6 +164,12 @@ def _check_identity(plan, record, rules, ordered):
         for session in record["sessions"]:
             if {name: case["role_sha256"] for name, case in session["cases"].items()} != role_digests:
                 raise ValueError("SP2 measured role digest changed")
+        if plan["family"].startswith("C"):
+            for key in ("cw_descriptor_sha256", "cw_inputs_sha256"):
+                if not _valid_digest(plan[key]) or plan[key] != record[key]:
+                    raise ValueError("statistical window input source changed")
+            if not plan["cw_case_sha256"] == record["cw_case_sha256"] == role_digests:
+                raise ValueError("statistical window case sources changed")
 
 
 def _check_execution(plan, record, rules, ordered):

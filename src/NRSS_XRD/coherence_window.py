@@ -7,7 +7,7 @@ from numbers import Real
 import numpy as np
 
 from .backends import resolve_backend
-from .conventions import cell_matrix, frozen, real_array
+from .conventions import cell_matrix, complex_expm1, frozen, real_array
 from .polarization import outgoing_analyzers, polarization_vectors
 from .sp2_dispatch import array_identity, workflow_call
 from .texture import Texture
@@ -263,15 +263,15 @@ def _work_options(rtol, atol, workspace, lags):
 def _ratio(xp, z):
     """Mean decaying exponential over a unit interval."""
     safe = xp.where(z == 0., 1., z)
-    return xp.where(z == 0., 1., xp.expm1(z)/safe)
+    return xp.where(z == 0., 1., complex_expm1(xp,z)/safe)
 
 
 def _geometric(xp, rate, count):
     # Keep the fractional phase in the prefactor. Only reduce the integer lag.
     imag = rate.imag - 2*np.pi*xp.rint(rate.imag/(2*np.pi))
     z = rate.real + 1j*imag
-    denominator = xp.expm1(z)
-    return xp.where(z == 0., count, xp.expm1(count*z)/xp.where(z == 0., 1., denominator))
+    denominator = complex_expm1(xp,z)
+    return xp.where(z == 0., count, complex_expm1(xp,count*z)/xp.where(z == 0., 1., denominator))
 
 
 def _site_series(xp, u, width, selected_phase, evaluated_phase, rate, anchor):
@@ -349,6 +349,9 @@ def box_moments(medium, box, fractional, values, rates, *, reference=None, metho
     The second moment uses the conjugate of the second channel.
     """
     xp = medium.xp
+    requested = method
+    if method == "auto":
+        method = "path_overlap"
     if method not in ("path_overlap", "path_fast", "box_pair", "box_fast", "box_explicit"):
         raise ValueError("unknown finite overlap method")
     if workspace_bytes < 4096:
@@ -399,9 +402,25 @@ def box_moments(medium, box, fractional, values, rates, *, reference=None, metho
                         result[ray] += arm
                         if fast and p != q:
                             result[ray] += arm.T.conj()
+        repaired = 0
+        random_axes = [axis for axis, phase in enumerate(box.phase) if phase is None]
+        if method != "box_explicit" and len(random_axes) == 1:
+            size = xp.linalg.norm(result, axis=(-2, -1))
+            # If the pair sum cancels below its arithmetic conditioning,
+            # integrate the projected amplitude first over the same phase.
+            summation = xp.linalg.norm(x, axis=-1).sum(axis=(1, 2))*np.ceil(box.widths).prod()
+            small = medium.to_host(size <= 5e-6*summation**2)
+            affected = np.flatnonzero(small)
+            if len(affected):
+                corrected = _single_phase_gram(medium, box, u, x[affected], rates[affected], anchor[affected],
+                                               fixed[affected], [m[affected] for m in moments],
+                                               random_axes[0], workspace_bytes)
+                result[affected] = corrected
+                repaired = len(affected)
         diagnostics = box.provenance()
-        diagnostics.update(requested=method, executed=method, pair_tile=tile, paths=paths,
+        diagnostics.update(requested=requested, executed=method, pair_tile=tile, paths=paths,
                            normalization="per_expected_cell", precision="complex128",
+                           stable_phase_rays=repaired,
                            fixed_reference=reference if isinstance(reference, str) else reference is not None)
         raw = _hermitian_moment(xp, result, diagnostics)
         medium.synchronize()
@@ -434,6 +453,45 @@ def _path_covariance(xp, box, u, left, right, a, b, xa, xb, mean_left, mean_righ
                 expectation = expectation*mean
             arm += left[j].T @ covariance @ right[k].conj()
     return arm
+
+
+def _single_phase_gram(medium, box, u, x, rates, anchor, fixed, moments, axis, workspace):
+    """Integrate one common translation with coherent projection before power."""
+    from numpy.polynomial.legendre import leggauss
+
+    xp = medium.xp
+    points = medium.to_host(u[:, axis])
+    width = box.widths[axis]
+    knots = np.unique(np.r_[0.,1.,np.remainder(-points,1.),np.remainder(width-points,1.)])
+    low, high = knots[:-1], knots[1:]
+    half = (high-low)/2
+    mid = (high+low)/2
+    weighted = x
+    for other, moment in enumerate(moments):
+        if other != axis:
+            weighted = weighted*moment[..., None]
+    rate, edge = rates[..., axis], anchor[..., axis]
+    tile = min(len(low), max(1, workspace//max(1, 512*x.shape[0]*x.shape[1]*len(points))))
+    previous = None
+    for order in (6, 12, 24, 48):
+        nodes, weights = leggauss(order)
+        result = xp.zeros((len(x), x.shape[-1], x.shape[-1]), dtype=xp.complex128)
+        for start in range(0, len(low), tile):
+            part = slice(start, start+tile)
+            midpoint = xp.asarray(mid[part])[:, None]
+            term = _site_series(xp, u[:, axis], width, midpoint, midpoint,
+                                rate[..., None, None], edge[..., None, None])
+            amplitude = xp.einsum("rpts,rpsc->rptc", term, weighted, optimize=True)
+            center = amplitude.sum(axis=1)+fixed[:, None]
+            shifts = xp.asarray(half[part,None]*nodes)
+            variation = complex_expm1(xp,rate[..., None, None]*shifts)
+            values = center[:, :, None]+xp.einsum("rptg,rptc->rtgc", variation, amplitude, optimize=True)
+            result += xp.einsum("rtgc,tg,rtgd->rcd", values, xp.asarray(half[part,None]*weights),
+                                values.conj(), optimize=True)
+        if previous is not None and bool(xp.all(abs(result-previous) <= 1e-13+1e-11*abs(result))):
+            return result
+        previous = result
+    raise CoherenceConvergenceError("single-phase amplitude refinement did not converge")
 
 
 def _explicit_box(xp, u, box, x, rates, anchor, fixed, workspace):
@@ -481,15 +539,30 @@ def _explicit_box(xp, u, box, x, rates, anchor, fixed, workspace):
     raise CoherenceConvergenceError("explicit common-phase intervals did not converge")
 
 
-def _hermitian_moment(xp, value, diagnostics):
+def _hermitian_moment(xp, value, diagnostics, *, absolute_floor=0.):
     hermitian = (value + value.swapaxes(-1, -2).conj())/2
     scale = xp.linalg.norm(hermitian, axis=(-2, -1))
     residual = xp.linalg.norm(value-hermitian, axis=(-2, -1))
-    if not bool(xp.isfinite(value).all()) or bool(xp.any(residual > 1e-11*xp.maximum(scale, 1e-13))):
-        raise CoherenceConvergenceError("statistical response is not Hermitian at the requested precision")
+    limit = xp.maximum(1e-11*xp.maximum(scale, 1e-13), absolute_floor)
+    if not bool(xp.isfinite(value).all()) or bool(xp.any(residual > limit)):
+        relative = residual/xp.maximum(scale, 1e-13)
+        ray = int(relative.argmax())
+        raise CoherenceConvergenceError(f"statistical response is not Hermitian at ray {ray} "
+                                        f"(absolute {float(residual[ray]):.8g} e², relative {float(relative[ray]):.8g})")
     eigenvalues = xp.linalg.eigvalsh(hermitian)
-    if bool(xp.any(eigenvalues[:, 0] < -1e-11*xp.maximum(scale, 1e-13))):
-        raise CoherenceConvergenceError("statistical response is not positive semidefinite")
+    if bool(xp.any(eigenvalues[:, 0] < -limit)):
+        ray = int((eigenvalues[:, 0]/xp.maximum(scale, 1e-13)).argmin())
+        raise CoherenceConvergenceError(f"statistical response is not positive semidefinite at ray {ray} "
+                                        f"(eigenvalue {float(eigenvalues[ray, 0]):.8g} e², "
+                                        f"Gram scale {float(scale[ray]):.8g} e²)")
+    if absolute_floor:
+        # The certified lag tail is an absolute norm bound. A negative
+        # eigenvalue inside it may come from truncation of a dark mode.
+        clipped = (eigenvalues[:, 0] < 0.) & (eigenvalues[:, 0] >= -absolute_floor)
+        if bool(clipped.any()):
+            e, vectors = xp.linalg.eigh(hermitian[clipped])
+            hermitian[clipped] = (vectors*xp.maximum(e, 0.)[:, None, :]) @ vectors.swapaxes(-1, -2).conj()
+        diagnostics["psd_corrections_below_floor"] = int(clipped.sum())
     diagnostics.update(max_hermitian_residual_e2=float(residual.max()),
                        min_eigenvalue_e2=float(eigenvalues.min()))
     return hermitian
@@ -531,7 +604,7 @@ def _isolated_axis(frame):
 def _exponential_axis(xp, delta, pitch, q):
     offset = xp.remainder(delta, 1.)
     rate = -pitch-1j*q
-    return -xp.exp(rate*offset)/xp.expm1(rate)-xp.exp(rate.conj()*(1-offset))/xp.expm1(rate.conj())
+    return -xp.exp(rate*offset)/complex_expm1(xp,rate)-xp.exp(rate.conj()*(1-offset))/complex_expm1(xp,rate.conj())
 
 
 def _exponential_plane(xp, delta, frame, coordinate, radius, batch):
@@ -657,7 +730,7 @@ def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol
                            envelope=envelope, algorithm=algorithm, lattice_lag_radius=radius,
                            absolute_tail_e2=float(tail), target_tail_e2=target, tile=tile,
                            fixed_reference=reference, precision="complex128")
-        gram = _hermitian_moment(xp, result, diagnostics)
+        gram = _hermitian_moment(xp, result, diagnostics, absolute_floor=target)
         medium.synchronize()
         return CoherenceMoments(None, gram, None, diagnostics)
 

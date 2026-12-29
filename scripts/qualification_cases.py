@@ -44,6 +44,7 @@ class Comparison:
     amplitude_audit: object = None
     science_check: object = None
     prepare: object = None
+    signed_paths: object = None
 
 
 def _sample(result, method, name):

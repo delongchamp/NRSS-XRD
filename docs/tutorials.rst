@@ -12,6 +12,10 @@ Use ``pip install NRSS-XRD[tutorials,md]`` for the full CPU teaching environment
 
 The lessons cover the first signed structure factor, sulfur optics, pole and texture, signed scalar and Debye interference, thin-film panels, pgBTTT ensembles, coherence, layered fields, timing, and finite-repeat azimuth sampling. Set ``NRSS_XRD_BUILD_PACKET`` to the extracted build packet to include the supplied P3HT spectra and CIF. Set ``NRSS_XRD_PGBTTT_MODELS`` to the generated full q-profile archive to inspect the two sets of seeds. The training examples label their synthetic inputs and link to the maintained replay commands for exact packet fixtures.
 
+Lesson 13 compares a statistical coherence length with whole-repeat sizing.
+It includes a connected P3HT image choice, a bulk Gaussian map and a fixed
+film scan across the critical angle.
+
 Friedel pair exercises
 ----------------------
 

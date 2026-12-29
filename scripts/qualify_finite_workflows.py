@@ -30,7 +30,7 @@ def cases(family, backend, packet, cuda_tuning=None, hardening=None, variant=Non
             raise ValueError("SP2 workloads require the verified SP2 input packet")
         from qualification_sp2_cases import comparisons
 
-        return comparisons(family, backend, packet, sp2)
+        return comparisons(family, backend, packet, sp2, tuning=cuda_tuning)
     return {f"{family}-{role}": comparison(family, backend, packet, index, cuda_tuning=cuda_tuning,
                                           hardening=hardening, variant=variant, pole_widths=pole_widths)
             for index, role in enumerate(ROLES)}
@@ -58,10 +58,12 @@ def measure(case, medium, name, registry=None):
     return result, wall, event
 
 
-def audit(observed, reference, channels, *, harmonic, preserve=0):
+def audit(observed, reference, channels, *, harmonic, preserve=0, power_axes=None, signed_paths=None):
     seen, _, diagnostic = observed
     if seen.shape != reference.shape or seen.dtype != reference.dtype:
         raise ValueError("output shape or dtype changed")
+    if power_axes is not None and (len(power_axes) != reference.ndim or power_axes.count("ray") != 1):
+        raise ValueError("inconsistent ordered physical axes")
     active = np.isfinite(reference)
     np.testing.assert_array_equal(np.isfinite(seen), active)
     np.testing.assert_array_equal(seen[~active], reference[~active])
@@ -78,18 +80,32 @@ def audit(observed, reference, channels, *, harmonic, preserve=0):
                                imaginary=float(np.imag(residual[index])))
 
     x, y = np.where(active, seen, 0.), np.where(active, reference, 0.)
-    reduce = tuple(range(preserve, reference.ndim-2))
+    reduce = ((power_axes.index("ray"),) if power_axes is not None
+              else tuple(range(preserve, reference.ndim-2)))
+
+    def signed_error(key, expected, ray):
+        value = diagnostic[key]
+        if value.shape != expected.shape or value.dtype != expected.dtype:
+            raise ValueError(f"changed shape or dtype of {key}")
+        visible = np.isfinite(expected)
+        np.testing.assert_array_equal(np.isfinite(value), visible)
+        np.testing.assert_array_equal(value[~visible], expected[~visible])
+        left, right = np.where(visible, value, 0.), np.where(visible, expected, 0.)
+        measure_error("amplitude_scaled", left-right, abs(right).max(axis=ray, keepdims=True))
+        locations["amplitude_scaled"]["observable"] = key
+
     if reference.dtype.kind == "c":
-        measure_error("amplitude_scaled", x-y, abs(y).max(axis=reduce))
+        measure_error("amplitude_scaled", x-y, abs(y).max(axis=reduce, keepdims=True))
         x, y = abs(x)**2, abs(y)**2
     elif channels is not None:
-        value = diagnostic["J_sp_mean"]
-        np.testing.assert_array_equal(np.isfinite(value), np.isfinite(channels))
-        value = np.nan_to_num(value, nan=0.)
-        other = np.nan_to_num(channels, nan=0.)
-        measure_error("amplitude_scaled", value-other, abs(other).max(axis=reduce))
+        signed_error("J_sp_mean", channels, (-3,-2,-1) if power_axes is not None else reduce)
+        if signed_paths is not None:
+            jones, where = scores["amplitude_scaled"], locations["amplitude_scaled"]
+            signed_error("signed_paths", signed_paths, (-5,-4,-3))
+            if jones > scores["amplitude_scaled"]:
+                scores["amplitude_scaled"], locations["amplitude_scaled"] = jones, where
     residual = x-y
-    peak = abs(y).max(axis=reduce, keepdims=True) if preserve else abs(y).max(axis=reduce)
+    peak = abs(y).max(axis=reduce, keepdims=True)
     weak = active & (abs(y) <= 1e-7*peak)
     measure_error("power_peak", residual, peak)
     measure_error("weak_scaled", residual, peak, weak)
@@ -115,6 +131,8 @@ def run_session(args, campaign, plan, comparisons):
     for name, case in comparisons.items():
         expected = case.oracle()
         channels = None if case.channels is None else case.channels()
+        paths = None if case.signed_paths is None else case.signed_paths()
+        power_axes = case.context.get("role_descriptor", {}).get("power_axes")
         if case.prepare is not None:
             case.prepare()
         raw, signed, errors, fallbacks = [], {}, {}, []
@@ -126,6 +144,8 @@ def run_session(args, campaign, plan, comparisons):
             pass
         if channels is not None:
             samples["expected_J"] = channels
+        if paths is not None:
+            samples["expected_paths"] = paths
         for index, order in enumerate(("AB", "BA", "AB", *paired_order(args.seed, name)), start=-3):
             ordered = [None, None]
             imaginary = [None, None]
@@ -145,7 +165,9 @@ def run_session(args, campaign, plan, comparisons):
                         }
                     if channels is not None:
                         samples[f"observed_J_arm_{arm}"] = diagnostics["J_sp_mean"]
-                metrics, locations = audit(current[0], expected, channels, harmonic=plan["harmonic"], preserve=2 if plan["family"].startswith("O") else 0)
+                metrics, locations = audit(current[0], expected, channels, harmonic=plan["harmonic"],
+                                           preserve=2 if plan["family"].startswith("O") else 0,
+                                           power_axes=power_axes, signed_paths=paths)
                 for metric, value in metrics.items():
                     if value >= errors.get(metric, -1.):
                         errors[metric] = value
@@ -156,6 +178,8 @@ def run_session(args, campaign, plan, comparisons):
                 current_arrays[f"pair_{index:02d}_arm_{arm}"] = np.array(signal, copy=True)
                 if channels is not None:
                     current_arrays[f"pair_{index:02d}_jones_{arm}"] = np.array(diagnostics["J_sp_mean"], copy=True)
+                if paths is not None:
+                    current_arrays[f"pair_{index:02d}_paths_{arm}"] = np.array(diagnostics["signed_paths"], copy=True)
             if index >= 0:
                 with ZipFile(outputs, "a", compression=ZIP_DEFLATED) as arrays:
                     for key, array in current_arrays.items():
@@ -251,10 +275,14 @@ def replay(args, plan, case, policy):
         limits.update(policy["harmonic_identity"])
     expected = case.oracle()
     channels = None if case.channels is None else case.channels()
+    paths = None if case.signed_paths is None else case.signed_paths()
+    power_axes = case.context.get("role_descriptor", {}).get("power_axes")
     result = case.automatic(args.registry)
     if case.science_check is not None:
         case.science_check(result)
-    metrics, signed = audit(result, expected, channels, harmonic=plan["harmonic"], preserve=2 if plan["family"].startswith("O") else 0)
+    metrics, signed = audit(result, expected, channels, harmonic=plan["harmonic"],
+                            preserve=2 if plan["family"].startswith("O") else 0,
+                            power_axes=power_axes, signed_paths=paths)
     if case.amplitude_audit is not None:
         metrics["amplitude_scaled"], signed["amplitude_scaled"] = case.amplitude_audit()
     different = case.automatic(args.registry, True)
@@ -268,7 +296,7 @@ def replay(args, plan, case, policy):
     fallback = {}
     if "cuda_memory_budget" in plan and not args.retained:
         fallback = verify_cuda_fallback(case, args.registry, plan, explicit, expected, channels,
-                                        limits, args.fallback_pool_limit)
+                                        limits, args.fallback_pool_limit, power_axes=power_axes, paths=paths)
     put(args.output/"replay.json", dict(observed_recipe=result[1], reversed_or_shifted_route=different[1],
                                         executed=result[1], shifted_or_changed_scope=different[1],
                                         explicit_route=explicit[1], no_registry=no_proof[1],
@@ -280,7 +308,8 @@ def replay(args, plan, case, policy):
                                         **fallback))
 
 
-def verify_cuda_fallback(case, registry, plan, incumbent, expected, channels, limits, pool_limit):
+def verify_cuda_fallback(case, registry, plan, incumbent, expected, channels, limits, pool_limit, *,
+                         power_axes=None, paths=None):
     from unittest.mock import patch
 
     import cupy as cp
@@ -299,11 +328,12 @@ def verify_cuda_fallback(case, registry, plan, incumbent, expected, channels, li
     outputs = {"below_threshold": low}
     verified = {}
 
-    def assess(output, reference, angles):
+    def assess(output, reference, angles, signed):
         if case.science_check is not None:
             case.science_check(output)
         scores, locations = audit(output, reference, angles, harmonic=plan["harmonic"],
-                                 preserve=2 if plan["family"].startswith("O") else 0)
+                                 preserve=2 if plan["family"].startswith("O") else 0,
+                                 power_axes=power_axes, signed_paths=signed)
         if not all(0 <= value <= limits[key] for key, value in scores.items()):
             raise ValueError(f"automatic replay exceeded the numerical gates: {scores}")
         return dict(errors=scores, locations=locations)
@@ -345,10 +375,11 @@ def verify_cuda_fallback(case, registry, plan, incumbent, expected, channels, li
             pool.set_limit(size=prior_limit)
         outputs["constrained_pool"] = capped
     incumbent_jones = incumbent[2]["J_sp_mean"] if channels is not None else None
+    incumbent_paths = incumbent[2]["signed_paths"] if paths is not None else None
     for name, output in outputs.items():
         assert output[1] == incumbent[1]
-        verified[name] = dict(oracle=assess(output, expected, channels),
-                              incumbent=assess(output, incumbent[0], incumbent_jones),
+        verified[name] = dict(oracle=assess(output, expected, channels, paths),
+                              incumbent=assess(output, incumbent[0], incumbent_jones, incumbent_paths),
                               bitwise_equal=bool(np.array_equal(output[0], incumbent[0], equal_nan=True)))
     assert registry.read_bytes() == before
     return dict(cuda_fallback=dict(required_free_bytes=threshold,below_threshold_bytes=threshold-1,
@@ -393,6 +424,11 @@ def main():
         if args.family in SP2_FAMILIES and (case.context["physical_inputs_sha256"] != plan["physical_inputs_sha256"]
                 or case.context["role_sha256"] != plan["role_digests"][name]):
             raise ValueError(f"resolved scientific inputs changed for {name}")
+    if "cw_case_sha256" in plan:
+        from export_sp2_windows import input_hash
+
+        if plan["cw_inputs_sha256"] != input_hash(Path(campaign.plan["sp2"])):
+            raise ValueError("window inventory changed since qualification freeze")
     args.output.mkdir()
     if args.seed:
         ordered_cases = {name: recipe_cases[name] for name in plan.get("ordered_cases", plan["cases"])}

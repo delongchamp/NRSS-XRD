@@ -11,6 +11,8 @@ _FAMILY_TUNING = {family: set() for family in (
     "ANGLE", "SPARSE", "JOINT", "CBOX", "CGAU", "CEXP", "CDWB", "CEDIT", "CMIX",
 )}
 _FAMILY_TUNING.update(I=_BATCH_FIELDS, W=_BATCH_FIELDS)
+_FAMILY_TUNING.update({name: {"trial_workspace_bytes"} for name in ("CBOX","CGAU","CEXP","CDWB","CEDIT","CMIX")})
+_FAMILY_TUNING.update({name: {"trial_workspace_bytes","pole_block"} for name in ("ANGLE","SPARSE","JOINT")})
 
 
 def validate_cuda_budget(contract):
@@ -40,7 +42,7 @@ def validate_cuda_tuning(family, tuning, limit):
     """Allow only parameters consumed by this family with physical bounds."""
     if family not in _FAMILY_TUNING or not isinstance(tuning, dict) or not tuning.keys() <= _FAMILY_TUNING[family]:
         raise ValueError("unexpected CUDA tuning for this workflow")
-    ceiling = dict(ray_block=min(2**31 - 1, limit//24), trial_workspace_bytes=limit)
+    ceiling = dict(ray_block=min(2**31 - 1, limit//24), trial_workspace_bytes=limit, pole_block=min(2**31-1,limit//16))
     if any(type(value) is not int or not 0 < value <= ceiling[key] for key, value in tuning.items()):
         raise ValueError("CUDA tuning exceeds the frozen resource bounds")
 

@@ -62,11 +62,19 @@ def workflow_call(family, medium, workspace, physical, method, registry, execute
         selected = baseline
         if registry is not None:
             scope = workflow_scope(family, medium, workspace, physical(), tuning=tuning)
+            effective = {"trial_workspace_bytes": workspace, **(tuning or {})}
+            certified = {}
             selected = read_workflow_recipe(registry, scope, allowed={baseline, candidate}, default=baseline,
-                                            medium=medium, tuning={}, cuda_family=family)
+                                            medium=medium, tuning=certified, cuda_family=family,
+                                            cuda_ceilings=effective)
+            if medium.name == "cupy" and certified != effective:
+                selected = baseline
     try:
         return execute(selected)
     except (ArithmeticError, MemoryError, RuntimeError) as error:
         if method != "auto" or selected == baseline or not cuda_allocation_failure(medium, error):
             raise
+    with medium.context():
+        medium.synchronize()
+        medium.xp.get_default_memory_pool().free_all_blocks()
     return execute(baseline)

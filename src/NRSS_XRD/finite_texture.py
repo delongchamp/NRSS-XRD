@@ -65,7 +65,8 @@ def _block_width(plan, region, rule, pole_block):
 
 
 def layered_depth_powder(plan, region, rule, depths_A, weights, *, fields, analyzer_basis=None,
-                         pole_block=8, density=(16., 0., 0.), method="auto", recipe_registry=None):
+                         pole_block=8, density=(16., 0., 0.), method="auto", recipe_registry=None,
+                         audit_signed=False):
     """Return per-depth and mixed powers from shared signed paths.
 
     depths_A gives ordered absolute depths in Å. The translations preserve
@@ -75,12 +76,13 @@ def layered_depth_powder(plan, region, rule, depths_A, weights, *, fields, analy
                                           depths=depths_A, masses=weights, density=density)
     return workflow_call("ANGLE", plan.backend, plan.trial_workspace_bytes, physical, method, recipe_registry,
                          lambda route: _depth_powder(plan, region, rule, depths_A, weights, fields, analyzer_basis,
-                                                     pole_block, density, route), tuning={"pole_block": pole_block})
+                                                     pole_block, density, route, audit_signed),
+                         tuning={"pole_block": pole_block})
 
 
 def layered_chart_powder(plan, regions, rules, depths_A, depth_weights, chart_weights, *, fields,
                          analyzer_basis=None, pole_block=8, density=(16., 0., 0.), method="auto",
-                         recipe_registry=None):
+                         recipe_registry=None, audit_signed=False):
     """Return ordered chart-by-depth powers, depth mixtures and the chart mixture."""
     regions, rules = tuple(regions), tuple(rules)
     if not regions or len(regions) != len(rules):
@@ -91,17 +93,25 @@ def layered_chart_powder(plan, regions, rules, depths_A, depth_weights, chart_we
 
     def execute(selected):
         outputs = [_depth_powder(plan, region, rule, depths_A, depth_weights, fields, analyzer_basis,
-                                 pole_block, density, selected) for region, rule in zip(regions, rules, strict=True)]
+                                 pole_block, density, selected, audit_signed)
+                   for region, rule in zip(regions, rules, strict=True)]
         per_depth, per_chart, details = zip(*outputs, strict=True)
         per_depth, per_chart = np.stack(per_depth), np.stack(per_chart)
+        evidence = {}
+        if audit_signed:
+            # Grids may have different sizes, but their ordered probes use
+            # the same protocol and keep chart and depth axes explicit.
+            for key in ("J_sp_mean", "signed_paths"):
+                evidence[key] = np.stack([part.pop(key) for part in details])
         return per_depth, per_chart, np.einsum("m,mrai->rai", masses, per_chart), dict(
-            executed=selected, imaginary_peak=0., chart_work=list(details))
+            executed=selected, imaginary_peak=0., chart_work=list(details), **evidence)
 
     return workflow_call("JOINT", plan.backend, plan.trial_workspace_bytes, physical, method, recipe_registry,
                          execute, tuning={"pole_block": pole_block})
 
 
-def _depth_powder(plan, region, rule, depths_A, weights, fields, analyzer_basis, pole_block, density, method):
+def _depth_powder(plan, region, rule, depths_A, weights, fields, analyzer_basis, pole_block, density, method,
+                  audit_signed=False):
     if method not in ("dense_reference", "pose_reuse", "sparse_harmonics", "joint_strip"):
         raise ValueError("unknown depth-powder recipe")
     block = _block_width(plan, region, rule, pole_block)
@@ -122,6 +132,9 @@ def _depth_powder(plan, region, rule, depths_A, weights, fields, analyzer_basis,
     reuse = method in ("pose_reuse", "joint_strip")
     sparse = method in ("sparse_harmonics", "joint_strip")
     stage = dict(prepare=0., paths=0., project=0.)
+    audit_poles = [0, len(rule.poles)//2, len(rule.poles)-1]
+    audit_spins = [0, len(rule.spin_rad)//2, len(rule.spin_rad)-1]
+    captured_paths, captured_jones = [], []
     with medium.context():
         started = perf_counter()
         sign = xp.asarray([1., -1.])
@@ -146,12 +159,27 @@ def _depth_powder(plan, region, rule, depths_A, weights, fields, analyzer_basis,
                 raise ArithmeticError("fixed pole factorization is unsupported at this attenuation")
             stage["paths"] += perf_counter()-now
             now = perf_counter()
+            probes = [pole-start for pole in audit_poles if start <= pole < start+len(paths)] if audit_signed else []
+            path_tile, jones_tile = [], []
             for index, transform in enumerate(transforms):
-                jones = _jones(plan, paths*transform, analyzer_basis)
+                signed = paths*transform
+                jones = _jones(plan, signed, analyzer_basis)
+                if probes:
+                    path_tile.append(signed[probes][:, audit_spins])
+                    jones_tile.append(jones[probes][:, audit_spins])
+                del signed
                 power = (abs(jones @ incident)**2).mean(axis=1)
                 answer[index] += xp.einsum("p,prai->rai", xp.asarray(angles[part]), power)
+            if probes:
+                captured_paths.append(xp.stack(path_tile))
+                captured_jones.append(xp.stack(jones_tile))
             stage["project"] += perf_counter()-now
         mixture = xp.einsum("d,drai->rai", xp.asarray(probability), answer)
         medium.synchronize()
+        details = _work(method, plan, rule, block) | dict(depths_A=depths.tolist(), stage_dispatch_seconds=stage)
+        if audit_signed:
+            details.update(audit_poles=audit_poles, audit_spins=audit_spins,
+                           signed_paths=medium.to_host(xp.concatenate(captured_paths, axis=1)),
+                           J_sp_mean=medium.to_host(xp.concatenate(captured_jones, axis=1)))
         return (medium.to_host(answer), medium.to_host(mixture),
-                _work(method, plan, rule, block) | dict(depths_A=depths.tolist(), stage_dispatch_seconds=stage))
+                details)

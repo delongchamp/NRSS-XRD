@@ -55,6 +55,10 @@ def _attempt(root, name):
 
 def _selected_tuning(path, budget, family):
     if path is None:
+        if budget is not None and family in SP2_FAMILIES:
+            from qualification_sp2_cases import default_cuda_tuning
+
+            return default_cuda_tuning(family)
         return None if budget is None else {}
     workspace = get(path)
     if (budget is None or workspace.get("family", "I") != family
@@ -282,6 +286,11 @@ def freeze(args):
             point.update({field: boundary[nominee["nominee"]][field] for field in fields})
             point.update(physical_inputs_sha256=physical.pop(), physical_descriptor=descriptor,
                          role_digests={name: case.context["role_sha256"] for name,case in sample.items()})
+            if family.startswith("C"):
+                from export_sp2_windows import input_hash
+
+                point.update(cw_descriptor_sha256=sha(sp2/"plans"/"window_workloads.json"),
+                             cw_inputs_sha256=input_hash(sp2), cw_case_sha256=point["role_digests"])
         if budget:
             provision = dict(budget=budget, family=family, peak_bytes=budget["budget_bytes"],
                              required_free_bytes=budget["budget_bytes"],tuning=tuning)
@@ -407,6 +416,9 @@ def score(args):
     record = {k: plan[k] for k in ("runtime", "build", "workload", "boundary", "baseline", "candidate", "scope")}
     if "physical_inputs_sha256" in plan:
         record["physical_inputs_sha256"] = plan["physical_inputs_sha256"]
+    for key in ("cw_descriptor_sha256", "cw_inputs_sha256", "cw_case_sha256"):
+        if key in plan:
+            record[key] = plan[key]
     record.update(plan=stable_digest(plan), executed_backend=backend, sessions=sessions)
     if budget and budget["format"] == "cuda-initial-free-v2":
         record["cuda_peak_traces"] = raw_traces

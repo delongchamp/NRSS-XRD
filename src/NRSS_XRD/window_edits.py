@@ -43,11 +43,11 @@ class PreparedWindowEdits:
         rows = [tuple(tuple(_coherent_regions(depth) for depth in pose) for pose in row) for row in populations]
         if len(rows) != len(self._plans) or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
             raise ValueError("supply a common ordered pose count for every energy")
-        paths, scopes, calculated = [], [], {}
+        paths, signed, scopes, calculated = [], [], [], {}
         xp = medium.xp
         with medium.context():
             for plan, row in zip(self._plans, rows, strict=True):
-                poses = []
+                poses, signed_poses = [], []
                 for pose in row:
                     mass, _ = probabilities(depth_weights, len(pose))
                     if not all(isinstance(region.domain, CoherenceDomain) for group in pose for region in group):
@@ -56,17 +56,26 @@ class PreparedWindowEdits:
                     scopes.append(dict(depths=depth_scopes, mass=mass.tolist()))
                     key = stable_digest(scopes[-1])
                     if key in calculated:
-                        poses.append(calculated[key])
+                        value, signed_depths = calculated[key]
+                        poses.append(value)
+                        signed_poses.append(signed_depths)
                         continue
                     value = xp.zeros((len(plan.valid), 2, 2, 2), dtype=xp.complex128)
+                    signed_depths = []
                     for group, weight in zip(pose, mass, strict=True):
+                        moments = plan.window_statistics(group, method=window_method)
+                        signed_depths.append(moments.mean_amplitude.reshape(-1, 2, 2))
                         if weight:
-                            moments = plan.window_statistics(group, method=window_method)
                             value += weight*plan._analyzed_window_gram(moments, analyzer_basis)
+                    signed_depths = xp.stack(signed_depths)
                     poses.append(value)
-                    calculated[key] = value
+                    signed_poses.append(signed_depths)
+                    calculated[key] = value, signed_depths
                 paths.append(xp.stack(poses))
+                signed.append(tuple(signed_poses))
             self._grams = xp.stack(paths)
+            self._signed = tuple(signed)
+            self._signed_bytes = sum(block.nbytes for _, block in calculated.values())
             medium.synchronize()
         self._count = len(rows[0])
         self._medium = medium
@@ -77,10 +86,28 @@ class PreparedWindowEdits:
 
     @property
     def resident_bytes(self):
-        return 0 if self._grams is None else self._grams.nbytes
+        return 0 if self._grams is None else self._grams.nbytes+self._signed_bytes
+
+    def signed_means(self):
+        """Read each ordered energy, pose and depth mean Jones matrix."""
+        if self._signed is None:
+            raise ValueError("released window basis must be rebuilt")
+        first = self._signed[0][0]
+        count = max(len(pose) for row in self._signed for pose in row)
+        result = np.full((len(self._signed), self._count, count, *first.shape[1:]),
+                         complex(np.nan, np.nan), dtype=np.complex128)
+        cached = {}
+        for i, row in enumerate(self._signed):
+            for j, pose in enumerate(row):
+                key = id(pose)
+                if key not in cached:
+                    cached[key] = self._medium.to_host(pose)
+                result[i, j, :len(pose)] = cached[key]
+        return result
 
     def release(self):
         self._grams = None
+        self._signed = None
 
     def _edit_inputs(self, weights, coherencies, return_host=True):
         return dict(preparation=self.scope, weights=array_identity(weights), coherencies=array_identity(coherencies),

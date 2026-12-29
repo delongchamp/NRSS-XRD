@@ -907,7 +907,7 @@ class LayeredPowder:
                 energy, local = missing[0]
                 ray = np.flatnonzero(self.live)[local]
                 raise OOPConvergenceError(
-                    f"{label} uniform spin support exhausted at energy {energy}, ray {ray}; "
+                    f"{label} uniform spin support exhausted for row 0 at energy {energy}, ray {ray}; "
                     f"phase bandwidth {bounds[rule_index, energy, local]:.8g}, "
                     f"attempted orders {convergence.orders}, spin order {order}; "
                     "uncertified Fourier tail"

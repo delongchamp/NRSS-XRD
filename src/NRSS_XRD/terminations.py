@@ -17,7 +17,7 @@ def termination_series_inputs(plans, populations, mixtures, fields, analyzer_bas
 
 
 def layered_termination_series(plans, populations, mixtures, *, fields, analyzer_basis=None,
-                               method="auto", recipe_registry=None):
+                               method="auto", recipe_registry=None, audit_signed=False):
     """Return ordered energy, pose and finite-cut powers plus population mixtures."""
     from .layered_scattering import _coherent_regions
 
@@ -38,13 +38,18 @@ def layered_termination_series(plans, populations, mixtures, *, fields, analyzer
     def execute(route):
         xp = medium.xp
         with medium.context():
-            rows = [[plan.termination_mixture(groups, mixtures, fields=fields,
-                                               analyzer_basis=analyzer_basis, method=route) for groups in row]
+            rows = [[plan.termination_mixture(groups, mixtures, fields=fields, analyzer_basis=analyzer_basis,
+                                               method=route, audit_signed=audit_signed) for groups in row]
                     for plan, row in zip(plans, populations, strict=True)]
             components = xp.stack([xp.stack([part[0] for part in row]) for row in rows])
             mixed = xp.stack([xp.stack([part[1] for part in row], axis=1) for row in rows], axis=1)
             medium.synchronize()
-            return medium.to_host(components), medium.to_host(mixed), dict(executed=route, imaginary_peak=0.)
+            details = dict(executed=route, imaginary_peak=0.)
+            if audit_signed:
+                for key in ("J_sp_mean", "signed_paths"):
+                    packed = xp.stack([xp.stack([part[2][key] for part in row]) for row in rows])
+                    details[key] = medium.to_host(packed)
+            return medium.to_host(components), medium.to_host(mixed), details
 
     return workflow_call("CMIX", medium, workspace, physical, method, recipe_registry, execute)
 

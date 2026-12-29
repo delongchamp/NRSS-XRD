@@ -9,7 +9,7 @@ from math import fsum
 import numpy as np
 
 from .coherence_window import CoherenceDomain, CoherenceMoments, UnsupportedCoherenceModelError, box_moments
-from .conventions import frozen, real_array, unit_vector, wavelength_A
+from .conventions import complex_expm1 as _complex_expm1, frozen, real_array, unit_vector, wavelength_A
 from .crystal import Crystal
 from .cuda_memory import working_space
 from .domains import FiniteDomain, shape_amplitude
@@ -309,13 +309,6 @@ def _mean_exponential(top, bottom, xp):
     offset = xp.where(take_top, bottom - top, top - bottom)
     safe = xp.where(offset == 0, 1, offset)
     return xp.exp(anchor) * xp.where(offset == 0, 1, xp.expm1(offset) / safe)
-
-
-def _complex_expm1(xp, z):
-    # Compute the small real correction without subtracting nearly equal cosines.
-    sine = xp.sin(z.imag / 2)
-    scale = xp.exp(z.real)
-    return (xp.expm1(z.real) - 2 * scale * sine**2) + 1j * scale * xp.sin(z.imag)
 
 
 def _uniform_phase(xp, slope, common, edge_xy, edge_depth, site_xy, site_depth):
@@ -1012,15 +1005,15 @@ class LayeredScattering:
                     analyzer=array_identity(analyzer_basis))
 
     def termination_mixture(self, members, mixtures, *, fields=None, coherency=None, analyzer_basis=None,
-                            method="auto", recipe_registry=None):
+                            method="auto", recipe_registry=None, audit_signed=False):
         """Return independent finite-cut powers and normalized mixtures of them."""
         groups = tuple(_coherent_regions(group) for group in members)
         physical = lambda: self._termination_inputs(groups, mixtures, fields, coherency, analyzer_basis)
         return workflow_call("CMIX", self.backend, self.trial_workspace_bytes, physical, method, recipe_registry,
                              lambda route: self._termination_mixture(groups, mixtures, fields, coherency,
-                                                                    analyzer_basis, route))
+                                                                    analyzer_basis, route, audit_signed))
 
-    def _termination_mixture(self, groups, mixtures, fields, coherency, analyzer_basis, method):
+    def _termination_mixture(self, groups, mixtures, fields, coherency, analyzer_basis, method, audit_signed):
         if method not in ("termination_loop", "termination_batch"):
             raise ValueError("unknown termination mixture method")
         if not groups or any(isinstance(region.domain, CoherenceDomain) for group in groups for region in group):
@@ -1032,7 +1025,9 @@ class LayeredScattering:
         xp = self.backend.xp
         with self.backend.context():
             if method == "termination_loop":
-                values = [self.jones(group) for group in groups]
+                results = [self.jones(group, return_paths=audit_signed) for group in groups]
+                paths = results if audit_signed else None
+                values = [value.sum(axis=(-1, -2)) for value in results] if audit_signed else results
             else:
                 from .experiments import Beam
                 from .spectral_batch import SpectralBatch
@@ -1043,13 +1038,17 @@ class LayeredScattering:
                 batch = SpectralBatch(self.backend, self.stack, [self.energy_eV], [self.k_in], [groups],
                                       np.ones(len(groups)), [beam], self.k_out, analyzer_basis,
                                       pose_block=len(groups), workspace_bytes=self.trial_workspace_bytes)
-                _, paths = batch.evaluate(return_paths=True)
-                values = [paths[entry][0].sum(axis=(-1, -2)) for entry in range(len(groups))]
+                _, batched = batch.evaluate(return_paths=True)
+                paths = [batched[entry][0] for entry in range(len(groups))]
+                values = [value.sum(axis=(-1, -2)) for value in paths]
             power = xp.stack([self.intensity(jones, fields=fields, coherency=coherency,
                                             analyzer_basis=analyzer_basis) for jones in values])
             mixed = xp.einsum("dt,trai->drai", xp.asarray(mass), power)
             self.backend.synchronize()
-            return power, mixed, dict(executed=method, normalized_weights=mass.tolist(), imaginary_peak=0.)
+            details = dict(executed=method, normalized_weights=mass.tolist(), imaginary_peak=0.)
+            if audit_signed:
+                details.update(J_sp_mean=xp.stack(values), signed_paths=xp.stack(paths))
+            return power, mixed, details
 
     def jones_momentum(self, region):
         """Return four coherent paths using each path's complex depth momentum.

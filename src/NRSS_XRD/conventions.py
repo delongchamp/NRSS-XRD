@@ -8,6 +8,13 @@ from typing import Literal
 
 import numpy as np
 
+
+def complex_expm1(xp, value):
+    """Evaluate a complex expm1 through backend-native real elementary functions."""
+    sine = xp.sin(value.imag/2)
+    scale = xp.exp(value.real)
+    return (xp.expm1(value.real)-2*scale*sine**2)+1j*scale*xp.sin(value.imag)
+
 LengthUnit = Literal["A", "nm"]
 ReciprocalUnit = Literal["A^-1", "nm^-1"]
 HC_EV_A = 12398.419843320026

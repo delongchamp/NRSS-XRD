@@ -26,7 +26,15 @@ from qualification_cases import Comparison
 ROLES = ("primary", "held_out", "sentinel")
 CHART_WEIGHTS = (.6, .4)
 WORKSPACE = 192*2**20
+POLE_BLOCK = 64
 DENSITY = (16., 0., 0.)
+
+
+def default_cuda_tuning(family):
+    settings = {"trial_workspace_bytes": WORKSPACE}
+    if family in ("ANGLE", "SPARSE", "JOINT"):
+        settings["pole_block"] = POLE_BLOCK
+    return settings
 
 
 def _poles(orders, *, first=None, count=None):
@@ -59,12 +67,14 @@ def _upper_edge(model, energy_index):
 
 
 class Workload:
-    def __init__(self, family, role, packet, description, *, development=False):
+    def __init__(self, family, role, packet, description, *, development=False, tuning=None):
         self.family = family
         self.role = role
         self.development = development
         self.description = description
         self.scope_tuning = None
+        self.tuning = default_cuda_tuning(family) if tuning is None else tuning
+        self.workspace = self.tuning["trial_workspace_bytes"]
         self.power_axes = ["block", "ray", "analyzer", "incident"]
         if family in ("ANGLE", "SPARSE", "JOINT"):
             self._angle(packet)
@@ -88,7 +98,7 @@ class Workload:
         self.rays = model["rays"][pixels]
         self.energy = (2476.0, 2477.6, 2478.2)[slot]
         self.fields = model["beam"].fields([0.])
-        self.block = 64
+        self.block = self.tuning["pole_block"]
         self.scope_tuning = {"pole_block": self.block}
         self.regions = []
         self.rules = []
@@ -205,7 +215,7 @@ class Workload:
             rays /= np.linalg.norm(rays, axis=1, keepdims=True)
         energies = [self.energy] if self.family in ("ANGLE", "SPARSE", "JOINT") else self.energies
         return tuple(LayeredScattering(self.model["stack"], value, self.model["beam"].k_in, rays,
-                                       backend=backend, trial_workspace_bytes=WORKSPACE) for value in energies)
+                                       backend=backend, trial_workspace_bytes=self.workspace) for value in energies)
 
     @cached_property
     def physical(self):
@@ -240,25 +250,25 @@ class Workload:
         if family == "CEDIT":
             request = self.prepare(backend, True) if shifted else prepared
             result = request.run(self.masses, self.coherencies, **opts)
-            # Uniform compensation makes the mean Jones exactly zero in every preparation.
             return result.power, result.diagnostics["executed"], result.diagnostics | {
-                "J_sp_mean": np.zeros((*result.power.shape[:-1], 2, 2), dtype=np.complex128)}
+                "J_sp_mean": request.signed_means()}
         plans = self._plans(backend, shifted)
         plan = plans[0]
         to_host = plan.backend.to_host
         if family == "ANGLE":
             depth, mixed, details = layered_depth_powder(plan, self.regions[0], self.rules[0], DEPTHS, DEPTH_WEIGHTS,
-                                                        fields=self.fields, pole_block=self.block, **opts)
+                                                        fields=self.fields, pole_block=self.block, audit_signed=True, **opts)
             power = np.concatenate([depth, mixed[None]], axis=0)
         elif family == "JOINT":
             depth, chart, mixed, details = layered_chart_powder(plan, self.regions, self.rules, DEPTHS, DEPTH_WEIGHTS,
                                                                 CHART_WEIGHTS, fields=self.fields, pole_block=self.block,
-                                                                **opts)
+                                                                audit_signed=True, **opts)
             power = np.concatenate([depth.reshape(-1, *depth.shape[2:]), chart, mixed[None]], axis=0)
         elif family == "SPARSE":
             paths, power, details = layered_pose_paths(plan, self.regions[0], self.rules[0], fields=self.fields,
                                                       pole_block=self.block, **opts)
-            details["J_sp_mean"] = paths
+            details["signed_paths"] = paths
+            details["J_sp_mean"] = paths.sum(axis=(-1, -2))
         elif family == "CDWB":
             per_cell, raw, signed, details = plan.window_power(self.groups[0][0][0], fields=self.fields,
                                                               max_lags=self.max_lags, **opts)
@@ -266,7 +276,7 @@ class Workload:
             details["J_sp_mean"] = to_host(signed)[None]
         elif family == "CMIX":
             components, mixed, details = layered_termination_series(plans, self.groups, self.mixtures,
-                                                                    fields=self.fields, **opts)
+                                                                    fields=self.fields, audit_signed=True, **opts)
             # Component (energy, pose, cut) blocks precede mixed (weight, energy, pose) blocks.
             shape = components.shape[-3:]
             power = np.concatenate([components.reshape(-1,*shape), mixed.reshape(-1,*shape)])
@@ -275,7 +285,7 @@ class Workload:
             cell, raw, signed, details = self.window.born_power(
                 self.grain.cell_A, self.grain.fractional, q, self.factors, k_in=plan.k_in, k_out=plan.k_out,
                 fields=self.fields, backend=backend, rotation=self.rotation, reference="uniform", max_lags=self.max_lags,
-                workspace_bytes=WORKSPACE, **opts)
+                workspace_bytes=self.workspace, **opts)
             power = np.stack([to_host(cell)] if raw is None else [to_host(cell), to_host(raw)])
             if signed is not None:
                 details["J_sp_mean"] = to_host(signed).reshape(1,len(q),3,3)
@@ -293,10 +303,11 @@ def _connected(crystal):
                  for label, row in zip(("A", "B"), shifts, strict=True))
 
 
-def comparisons(family, backend, packet, sp2, *, development=False):
+def comparisons(family, backend, packet, sp2, *, development=False, tuning=None):
     workload_file = Path(sp2)/"plans/window_workloads.json"
     description = json.loads(workload_file.read_bytes())
-    workloads = [Workload(family, index, packet, description, development=development) for index in range(3)]
+    workloads = [Workload(family, index, packet, description, development=development, tuning=tuning)
+                 for index in range(3)]
     resolved = {f"{family}-{role}": dict(coordinates=item.coordinates, input_arrays=item.physical,
                                          power_axes=item.power_axes)
                 for role, item in zip(ROLES, workloads, strict=True)}
@@ -328,18 +339,19 @@ def comparisons(family, backend, packet, sp2, *, development=False):
             return cache["oracle"]
 
         def amplitude():
-            # Bulk smooth observables have no finite-window amplitude. CMIX
-            # signed paths are covered by a separate connected-cut science gate.
-            return 0., {"observable": "power-only", "family": family}
+            # A stationary bulk power has no finite-window amplitude.
+            return 0., {"observable": "stationary bulk power", "family": family}
 
-        dual = family in ("SPARSE", "CBOX", "CDWB", "CEDIT")
+        dual = family not in ("CGAU", "CEXP")
+        has_paths = family in ("ANGLE", "SPARSE", "JOINT", "CMIX")
         context = dict(physical_inputs_sha256=fingerprint, role_sha256=stable_digest(resolved[label]),
                        physical_descriptor=descriptor, role_descriptor=resolved[label])
-        scope = workflow_scope(family, medium, WORKSPACE, case.physical, tuning=case.scope_tuning)
+        scope = workflow_scope(family, medium, case.workspace, case.physical, tuning=case.scope_tuning)
         return Comparison(names, run, lambda: reference()[0], context, scope=scope,
                           automatic=lambda registry, shifted=False: run("auto", registry, shifted),
                           channels=(lambda: reference()[2]["J_sp_mean"]) if dual else None,
                           amplitude_audit=None if dual else amplitude,
-                          prepare=prepare if family == "CEDIT" else None)
+                          prepare=prepare if family == "CEDIT" else None,
+                          signed_paths=(lambda: reference()[2]["signed_paths"]) if has_paths else None)
 
     return {label: bind(workload, label) for label, workload in zip(resolved, workloads, strict=True)}
