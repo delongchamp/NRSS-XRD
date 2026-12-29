@@ -20,6 +20,23 @@ def backend(request):
     return resolve_backend(request.param)
 
 
+def test_overlap_pairs_preserve_signed_exchange(backend):
+    from NRSS_XRD.coherence_window import _overlap_axis, _partial_path_axis
+
+    width = 6.105928942
+    first, second = .000073-3.7j, -.000082+3.6j
+    with backend.context():
+        xp = backend.xp
+        fractions = xp.asarray([0.,.0387,.17,.28,.417,.44,.536,.6,.901])
+        left, right = fractions[:,None], fractions[None,:]
+        forward = _overlap_axis(xp,left-right,width,first,second,width,0.,257,8)
+        exchanged = _overlap_axis(xp,right-left,width,second.conjugate(),first.conjugate(),0.,width,257,8)
+        intervals = _partial_path_axis(xp,left,right,width,None,first,second,width,0.)
+        arrays = [backend.to_host(values) for values in (forward,exchanged.conj(),intervals)]
+    np.testing.assert_allclose(arrays[0],arrays[1],rtol=2e-16,atol=1e-16)
+    np.testing.assert_allclose(arrays[0],arrays[2],rtol=1e-13,atol=5e-14)
+
+
 def test_projected_whole_repeats_tie_and_metadata():
     a = np.array([[4., 2., 0.], [0., 4., 0.], [0., 0., 3.]])
     domain = FiniteDomain.from_lengths((10., None, 3.), a, counts=(None,2,None), origin_A=(1,2,3))

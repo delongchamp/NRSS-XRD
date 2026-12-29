@@ -312,18 +312,27 @@ def _overlap_axis(xp, delta, width, a, b, xa, xb, max_lags, lag_block):
     count = 2*limit+1
     if count > max_lags:
         raise CoherenceConvergenceError(f"box axis needs {count} lag slots, cap is {max_lags}")
-    total = xp.zeros(delta.shape, dtype=xp.complex128)
-    grows = (a+b).real > 0.
-    for start in range(-limit, limit+1, lag_block):
-        d = delta[..., None]+xp.arange(start, min(start+lag_block, limit+1))
-        low = xp.maximum(0., d)
-        high = xp.minimum(width, width+d)
-        span = xp.maximum(0., high-low)
-        x = xp.where(span > 0., xp.where(grows, high, low), xa)
-        y = xp.where(span > 0., x-d, xb)
+    exponent = a+b
+    grows = exponent.real > 0.
+    decaying = xp.where(grows, -exponent, exponent)
+
+    def integral(d):
+        x_lower = xp.maximum(0., d)
+        y_lower = xp.maximum(0., -d)
+        span = xp.maximum(0., width-abs(d))
+        x = xp.where(span > 0., xp.where(grows, width-y_lower, x_lower), xa)
+        y = xp.where(span > 0., xp.where(grows, width-x_lower, y_lower), xb)
         integrand = xp.exp(a*(x-xa)+b*(y-xb))
-        totaled = span*integrand*_ratio(xp, xp.where(grows, -(a+b), a+b)*span)
-        total += totaled.sum(axis=-1)
+        return span*integrand*_ratio(xp, decaying*span)
+
+    # Exchanging sites reverses all signed lags. Reduce each opposite-lag
+    # pair together so the exchange also mirrors the finite-precision sum.
+    total = integral(delta)
+    paired_block = max(1, lag_block//2)
+    for start in range(1, limit+1, paired_block):
+        lag = xp.arange(start, min(start+paired_block, limit+1))
+        paired = xp.stack((lag, -lag), axis=-1)
+        total += integral(delta[..., None, None]+paired).sum(axis=-1).sum(axis=-1)
     return total
 
 
