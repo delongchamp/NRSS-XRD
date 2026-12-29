@@ -27,6 +27,7 @@ def test_overlap_pairs_preserve_signed_exchange(backend):
     first, second = .000073-3.7j, -.000082+3.6j
     with backend.context():
         xp = backend.xp
+        first, second = xp.asarray([first,second],dtype=xp.complex128)
         fractions = xp.asarray([0.,.0387,.17,.28,.417,.44,.536,.6,.901])
         left, right = fractions[:,None], fractions[None,:]
         forward = _overlap_axis(xp,left-right,width,first,second,width,0.,257,8)
