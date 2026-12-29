@@ -50,6 +50,15 @@ def main():
         groups = {tuple(item[k] for k in ("revision", "tree", "wheel_sha256", "implementation")) for item in entries}
         if len(groups) != 1:
             parser.error("qualification shards must use one unchanged build")
+        physical = {}
+        for entry in entries:
+            for point in entry["workflows"].values():
+                if "physical_descriptor" not in point:
+                    continue
+                key = point["family"]
+                seen = physical.setdefault(key, point["physical_inputs_sha256"])
+                if point["physical_inputs_sha256"] != seen:
+                    parser.error(f"{key} CPU and CUDA shards must resolve the same physical inputs")
         revision, tree, wheel, implementation = groups.pop()
         index = dict(revision=revision, tree=tree, wheel_sha256=wheel, implementation=implementation,
                      manifests=[dict(path=str(p), sha256=sha(p)) for p in paths])

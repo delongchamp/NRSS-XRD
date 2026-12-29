@@ -9,6 +9,10 @@ API reference
    NRSS_XRD.LatticeMomentCache
    NRSS_XRD.Beam
    NRSS_XRD.ChemicalFrame
+   NRSS_XRD.CoherenceConvergenceError
+   NRSS_XRD.CoherenceDomain
+   NRSS_XRD.CoherenceMoments
+   NRSS_XRD.ConnectedTermination
    NRSS_XRD.Crystal
    NRSS_XRD.DetectorPanel
    NRSS_XRD.DetectorResponse
@@ -43,10 +47,13 @@ API reference
    NRSS_XRD.PixelApertureGeometry
    NRSS_XRD.PreparedContinuousOOP
    NRSS_XRD.PreparedOOPSweep
+   NRSS_XRD.PreparedWindowEdits
    NRSS_XRD.RadialAperture
    NRSS_XRD.ReflectionTable
    NRSS_XRD.ScatteringRegion
    NRSS_XRD.UniformCell
+   NRSS_XRD.UnsupportedCoherenceModelError
+   NRSS_XRD.WindowEditResult
    NRSS_XRD.SiteMap
    NRSS_XRD.Texture
    NRSS_XRD.atomic_f0
@@ -65,6 +72,10 @@ API reference
    NRSS_XRD.joint_tilt_directions
    NRSS_XRD.known_backends
    NRSS_XRD.layered_panel
+   NRSS_XRD.layered_chart_powder
+   NRSS_XRD.layered_depth_powder
+   NRSS_XRD.layered_pose_paths
+   NRSS_XRD.layered_termination_series
    NRSS_XRD.layered_pixel_integral
    NRSS_XRD.moment_from_Q
    NRSS_XRD.partially_coherent_intensity

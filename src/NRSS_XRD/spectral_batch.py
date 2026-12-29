@@ -267,6 +267,30 @@ def execute_tiles(medium, scan, slots, rays, settings, traces):
     energy = [scan.illumination.nodes_eV[slot] for slot in slots]
     beams = [scan.illumination.beam_at(*slot) for slot in slots]
     groups = [scan.members[np.ravel_multi_index(slot, scan.illumination.weights.shape)] for slot in slots]
+    from .coherence_window import CoherenceDomain
+
+    windows = any(isinstance(region.domain, CoherenceDomain)
+                  for row in groups for group in row for region in _coherent_regions(group))
+    if windows:
+        from .layered_scattering import LayeredScattering
+
+        powers, transfer, executed = [], [], {}
+        workspace = settings["workspace_bytes"]
+        with medium.context():
+            for node, beam, population in zip(energy, beams, groups, strict=True):
+                plan = LayeredScattering(scan.stack, node, beam.k_in, rays, backend=medium.name,
+                                         device=medium.device, trial_workspace_bytes=workspace)
+                power = plan.population(population, weights=scan.weights, fields=beam.fields([0.]),
+                                        coherency=beam.coherencies, analyzer_basis=scan.analyzer_basis,
+                                        window_method="path_fast")
+                powers.append(power)
+                transfer.append(plan.q_lab_Ainv)
+                for method, count in plan.population_recipes.items():
+                    executed[method] = executed.get(method, 0)+count
+            data = medium.to_host(medium.xp.stack(powers))
+        traces.append(dict(native_mode_shape=[len(energy), len(rays), len(scan.stack.layers)],
+                           window_methods=executed, execution_kind="ordered_window_overlap"))
+        return data, np.stack(transfer)
     with medium.context():
         try:
             batch = SpectralBatch(medium, scan.stack, energy, [beam.k_in for beam in beams], groups,
@@ -387,12 +411,12 @@ def run_spectral_scan(scan, medium, *, ray_block, energy_block, pose_block, work
             remaining = [slot for slot in live if sampling[slot][1] > order]
             eligible = defaultdict(list)
             for slot in live:
-                panels, minimum = sampling[slot]
+                panels, minimum, critical = sampling[slot]
                 if minimum <= order:
-                    eligible[panels].append(slot)
-            for panels, group in eligible.items():
+                    eligible[panels, critical].append(slot)
+            for (panels, critical), group in eligible.items():
                 directions, weights = _sample_pixel(positions[pixel], axes, panel.pitch_mm, triangles,
-                                                     order, distance, panels)
+                                                     order, distance, panels, critical=critical)
                 for first in range(0, len(group), energy_block):
                     block = group[first:first+energy_block]
                     signal = np.zeros((len(block), 2, states))
@@ -413,12 +437,16 @@ def run_spectral_scan(scan, medium, *, ray_block, energy_block, pose_block, work
                         power[cell] = value/angle
                         traces[-1].setdefault("resolved_pixel_orders", []).append(
                             [*slot, int(v), int(u), int(order), *map(int, panels), len(weights)])
+                        if critical:
+                            traces[-1].setdefault("pixel_critical_modes", []).append(
+                                [*slot, int(v), int(u), list(critical)])
             live = remaining
             if not live:
                 break
         if live:
             slot = live[0]
-            panels, minimum = sampling[slot]
+            panels, minimum, critical = sampling[slot]
             raise ValueError(f"unresolved pixel integral at scan {slot[0]}, node {slot[1]}, v/u {[v, u]}; "
-                             f"phase order {minimum}, order cap {max_order}, panels {panels}")
+                             f"phase order {minimum}, order cap {max_order}, panels {panels}, "
+                             f"nearby critical modes {critical}")
     return power, integral, solid_angle, q, support, traces

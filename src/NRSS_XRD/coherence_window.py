@@ -1,0 +1,715 @@
+"""Statistical coherence domains for a periodically repeated motif."""
+
+from dataclasses import dataclass
+from itertools import islice, product
+from numbers import Real
+
+import numpy as np
+
+from .backends import resolve_backend
+from .conventions import cell_matrix, frozen, real_array
+from .polarization import outgoing_analyzers, polarization_vectors
+from .sp2_dispatch import array_identity, workflow_call
+from .texture import Texture
+
+
+class CoherenceConvergenceError(ArithmeticError):
+    """The statistical domain could not be evaluated within its work limit."""
+
+    def __init__(self, message):
+        super().__init__(message)
+
+
+class UnsupportedCoherenceModelError(ValueError):
+    """The supplied support does not define the requested physical model."""
+
+    def __init__(self, message):
+        super().__init__(message)
+
+
+BORN_WINDOW_FAMILIES = dict(box="CBOX", gaussian="CGAU", exponential="CEXP")
+
+
+def born_window_inputs(domain, cell, fractional, q, factors, *, center, rotation, reference, rtol, atol, max_lags):
+    return dict(domain=domain.provenance(), cell=array_identity(cell), fractional=array_identity(fractional),
+                q=array_identity(q), factors=array_identity(factors), center=array_identity(center),
+                rotation=array_identity(rotation), reference=array_identity(reference),
+                rtol=rtol, atol=atol, max_lags=max_lags)
+
+
+@dataclass(frozen=True, slots=True, eq=False, init=False)
+class CoherenceDomain:
+    """Coherence lengths in nm, with continuous widths and one common phase.
+
+    A box uses full lattice face separations unless width_basis is direct.
+    An axis with phase None is uniformly random. A value in [0, 1) fixes it.
+    In a smooth bulk correlation, lengths are standard deviations (Gaussian)
+    or 1/e lengths (exponential) along columns of an orthonormal crystal frame.
+    """
+
+    lengths_nm: tuple[float, float, float]
+    lengths_A: np.ndarray
+    envelope: str
+    width_basis: str
+    axes: np.ndarray
+    phase: tuple[float | None, float | None, float | None]
+
+    def __init__(self, lengths_nm, *, envelope="box", width_basis="normal", axes=None,
+                 phase=(None, None, None)):
+        raw = tuple(lengths_nm)
+        if len(raw) != 3 or any(isinstance(v, (bool, np.bool_)) or not isinstance(v, Real) for v in raw):
+            raise ValueError("lengths_nm must contain three real lengths in nm")
+        values = real_array(raw, "lengths_nm")
+        with np.errstate(over="ignore"):
+            lengths = 10*values
+        if (values <= 0).any() or not np.isfinite(lengths).all():
+            raise ValueError("lengths_nm must be positive and representable in Å")
+        if envelope not in ("box", "gaussian", "exponential"):
+            raise ValueError("envelope must be box, gaussian or exponential")
+        if width_basis not in ("normal", "direct"):
+            raise ValueError("width_basis must be normal or direct")
+        registration = tuple(phase)
+        if len(registration) != 3 or any(
+            v is not None and (isinstance(v, (bool, np.bool_)) or not isinstance(v, Real) or not 0 <= v < 1)
+            for v in registration
+        ):
+            raise ValueError("phase must contain three fractional coordinates in [0, 1) or None")
+        if envelope == "box" and axes is not None:
+            raise ValueError("box axes follow the lattice; use its cell to specify the frame")
+        if envelope != "box" and (width_basis != "normal" or any(v is not None for v in registration)):
+            raise ValueError("width_basis and phase apply to a finite box")
+        object.__setattr__(self, "lengths_nm", tuple(values.tolist()))
+        object.__setattr__(self, "lengths_A", frozen(lengths))
+        object.__setattr__(self, "envelope", envelope)
+        object.__setattr__(self, "width_basis", width_basis)
+        object.__setattr__(self, "axes", Texture.single(axes).rotation)
+        object.__setattr__(self, "phase", tuple(None if v is None else float(v) for v in registration))
+
+    def resolve(self, cell_A, *, center_A=(0., 0., 0.), rotation=None):
+        """Resolve a lattice-aligned window with its center fixed in the laboratory."""
+        if self.envelope != "box":
+            raise UnsupportedCoherenceModelError("a bulk correlation needs a separate finite placement model")
+        cell = cell_matrix(cell_A)
+        center = real_array(center_A, "center_A")
+        if center.shape != (3,):
+            raise ValueError("center_A must contain three Cartesian coordinates")
+        pitch = (1/np.linalg.norm(np.linalg.inv(cell), axis=1) if self.width_basis == "normal"
+                 else np.linalg.norm(cell, axis=0))
+        direct = Texture.single(rotation).rotation @ cell
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            widths = self.lengths_A/pitch
+            cells = float(np.prod(widths))
+            volume = cells*abs(np.linalg.det(cell))
+            origin = center - (direct @ widths)/2
+        if (not np.isfinite(widths).all() or np.any(widths == 0.) or np.any(widths >= 2**52)
+                or not 0 < volume < np.inf or not np.isfinite(origin).all()):
+            raise ValueError("the resolved coherence window cannot preserve fractional registration")
+        return ResolvedCoherenceBox(frozen(direct), frozen(pitch), frozen(widths), frozen(origin),
+                                    frozen(center), self.phase, cells, float(volume))
+
+    def provenance(self):
+        """Return serializable input metadata in crystal coordinates."""
+        return dict(lengths_nm=self.lengths_nm, envelope=self.envelope, width_basis=self.width_basis,
+                    crystal_axes=self.axes.tolist(), phase=self.phase)
+
+    def born(self, cell_A, fractional, q_Ainv, factors, *, center_A=(0., 0., 0.), rotation=None,
+             reference=None, backend="numpy", device=None, method="auto", rtol=1e-11,
+             atol=1e-13, workspace_bytes=64*2**20, max_lags=257, recipe_registry=None):
+        """Return the Born amplitude mean and full second moment on the active backend.
+
+        q_Ainv gives ordered laboratory transfers in angular Å⁻¹. Factors
+        are scalar or 3 × 3 crystal tensors per site, optionally per ray.
+        Include occupancy in the factors. Both box normalizations are
+        available. Reference 'uniform' subtracts the coherent bulk density.
+        """
+        medium = resolve_backend(backend, device)
+        physical = lambda: born_window_inputs(self, cell_A, fractional, q_Ainv, factors, center=center_A,
+                                              rotation=rotation, reference=reference, rtol=rtol, atol=atol,
+                                              max_lags=max_lags)
+        return workflow_call(BORN_WINDOW_FAMILIES[self.envelope], medium, workspace_bytes, physical, method,
+                             recipe_registry, lambda route: self._born(cell_A, fractional, q_Ainv, factors,
+                                 center_A, rotation, reference, medium, route, rtol, atol, workspace_bytes, max_lags))
+
+    def _born(self, cell_A, fractional, q_Ainv, factors, center_A, rotation, reference,
+              medium, method, rtol, atol, workspace_bytes, max_lags):
+        q = real_array(q_Ainv, "q_Ainv")
+        if q.ndim != 2 or q.shape[1] != 3 or not len(q):
+            raise ValueError("q_Ainv must contain ordered Cartesian q rows")
+        u = _fractions(fractional)
+        cell = cell_matrix(cell_A)
+        pose = Texture.single(rotation).rotation
+        x = np.asarray(factors, dtype=np.complex128)
+        shape = (len(q), len(u))
+        if x.shape in ((len(u),), (len(u), 3, 3)):
+            x = np.broadcast_to(x, (len(q), *x.shape))
+        if x.shape == shape:
+            x = x[..., None]
+        elif x.shape == (*shape, 3, 3):
+            x = (pose @ x @ pose.T).reshape(*shape, 9)
+        else:
+            raise ValueError("factors must give scalar or 3 × 3 tensor values for each ordered site")
+        if not np.isfinite(x).all():
+            raise ValueError("factors must be finite")
+        _work_options(rtol, atol, workspace_bytes, max_lags)
+        if self.envelope == "box":
+            box = self.resolve(cell, center_A=center_A, rotation=pose)
+            if method not in ("auto", "box_pair", "box_fast", "box_explicit"):
+                raise ValueError("unknown Born box method")
+            rate = -1j*(q @ box.direct_A)
+            x = x*np.exp(-1j*(q @ box.origin_A))[:, None, None]
+            return box_moments(medium, box, u, x[:, None], rate[:, None], reference=reference,
+                               method="box_fast" if method == "auto" else method,
+                               workspace_bytes=workspace_bytes, max_lags=max_lags)
+        return _smooth_moments(medium, self, cell, pose, u, q, x, reference, method,
+                               rtol, atol, workspace_bytes, max_lags)
+
+    def born_power(self, cell_A, fractional, q_Ainv, factors, *, k_in, k_out, fields, analyzer_basis=None,
+                   rotation=None, reference=None, backend="numpy", device=None, method="auto",
+                   rtol=1e-11, atol=1e-13, workspace_bytes=64*2**20, max_lags=257, recipe_registry=None):
+        """Return analyzed tensor powers per cell and, for a box, per window."""
+        medium = resolve_backend(backend, device)
+        center = (0., 0., 0.)
+        physical = lambda: self._born_power_inputs(cell_A, fractional, q_Ainv, factors, k_in, k_out, fields,
+                                                   analyzer_basis, rotation, reference, rtol, atol, max_lags)
+
+        def execute(route):
+            anchors, _ = outgoing_analyzers(k_in, k_out, analyzer_basis, default="surface")
+            incident = polarization_vectors(k_in, fields)
+            project = np.einsum("rai,sj->rasij", anchors, incident).reshape(len(anchors), 2, len(incident), 9)
+            moments = self._born(cell_A, fractional, q_Ainv, factors, center, rotation, reference, medium, route,
+                                 rtol, atol, workspace_bytes, max_lags)
+            normalized, raw, imaginary = self._project(medium, project, moments)
+            return normalized, raw, moments.mean_amplitude, moments.diagnostics | {"imaginary_peak": imaginary}
+
+        return workflow_call(BORN_WINDOW_FAMILIES[self.envelope], medium, workspace_bytes, physical, method,
+                             recipe_registry, execute)
+
+    def _born_power_inputs(self, cell, fractional, q, factors, k_in, k_out, fields, analyzer_basis,
+                           rotation, reference, rtol, atol, max_lags):
+        return born_window_inputs(self, cell, fractional, q, factors, center=(0., 0., 0.), rotation=rotation,
+                                  reference=reference, rtol=rtol, atol=atol, max_lags=max_lags) | dict(
+                                      k_in=array_identity(k_in), k_out=array_identity(k_out),
+                                      fields=array_identity(fields), analyzer=array_identity(analyzer_basis))
+
+    def _project(self, medium, projection, moments):
+        xp = medium.xp
+        with medium.context():
+            project = xp.asarray(projection)
+            if moments.per_cell.shape[1:] == (1, 1):
+                project = project[..., [0,4,8]].sum(axis=-1, keepdims=True)
+            results = []
+            imaginary = 0.
+            for moment in (moments.per_cell, moments.per_window):
+                if moment is None:
+                    results.append(None)
+                    continue
+                values = xp.einsum("rasu,ruv,rasv->ras", project, moment, project.conj(), optimize=True)
+                scale = max(1e-300, float(abs(values.real).max()))
+                imaginary = max(imaginary, float(abs(values.imag).max())/scale)
+                if imaginary > 1e-11 or float(values.real.min()) < -1e-11*scale:
+                    raise CoherenceConvergenceError("invalid analyzed statistical power")
+                results.append(xp.maximum(values.real, 0.))
+            return *results, imaginary
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ResolvedCoherenceBox:
+    """Lattice-coordinate widths and a fixed Cartesian support."""
+
+    direct_A: np.ndarray
+    pitch_A: np.ndarray
+    widths: np.ndarray
+    origin_A: np.ndarray
+    center_A: np.ndarray
+    phase: tuple
+    expected_cells: float
+    expected_volume_A3: float
+
+    @property
+    def vertices_A(self):
+        corners = np.asarray(tuple(product((0., 1.), repeat=3)))
+        return self.origin_A + (corners*self.widths) @ self.direct_A.T
+
+    def provenance(self):
+        return dict(pitch_A=self.pitch_A.tolist(), widths_in_cells=self.widths.tolist(),
+                    cell_columns_A=self.direct_A.tolist(), center_A=self.center_A.tolist(),
+                    origin_A=self.origin_A.tolist(), phase=self.phase, expected_cells=self.expected_cells,
+                    expected_volume_A3=self.expected_volume_A3)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class CoherenceMoments:
+    """Native complex128 mean and Hermitian second moment with explicit units."""
+
+    mean_amplitude: object
+    per_cell: object
+    per_window: object | None
+    diagnostics: dict
+
+
+def _fractions(fractional):
+    u = real_array(fractional, "fractional")
+    if u.ndim != 2 or u.shape[1] != 3 or not len(u) or np.any(abs(u) >= 2**52):
+        raise ValueError("fractional must give representable fractional rows in crystal site order")
+    return np.remainder(u, 1.)
+
+
+def _work_options(rtol, atol, workspace, lags):
+    if (not np.isfinite([rtol, atol]).all() or rtol <= 0. or atol <= 0.
+            or type(workspace) is not int or workspace <= 0 or type(lags) is not int or lags < 1):
+        raise ValueError("give positive finite tolerances and positive integer workspace and lag budgets")
+
+
+def _ratio(xp, z):
+    """Mean decaying exponential over a unit interval."""
+    safe = xp.where(z == 0., 1., z)
+    return xp.where(z == 0., 1., xp.expm1(z)/safe)
+
+
+def _geometric(xp, rate, count):
+    # Keep the fractional phase in the prefactor. Only reduce the integer lag.
+    imag = rate.imag - 2*np.pi*xp.rint(rate.imag/(2*np.pi))
+    z = rate.real + 1j*imag
+    denominator = xp.expm1(z)
+    return xp.where(z == 0., count, xp.expm1(count*z)/xp.where(z == 0., 1., denominator))
+
+
+def _site_series(xp, u, width, selected_phase, evaluated_phase, rate, anchor):
+    first = xp.ceil(-u-selected_phase)
+    count = xp.ceil(width-u-selected_phase)-first
+    grows = rate.real > 0.
+    start = xp.where(grows, first+xp.maximum(0., count-1), first)
+    coordinate = xp.where(count > 0, u+evaluated_phase+start, anchor)
+    return xp.exp(rate*(coordinate-anchor))*_geometric(xp, xp.where(grows, -rate, rate), count)
+
+
+def _axis_expectation(xp, u, width, phase, rate, anchor):
+    if phase is not None:
+        return _site_series(xp, u, width, phase, phase, rate, anchor)
+    return width*_ratio(xp, xp.where(rate.real > 0., -rate, rate)*width)
+
+
+def _partial_path_axis(xp, u, v, width, phase, a, b, xa, xb):
+    if phase is not None:
+        return (_site_series(xp, u, width, phase, phase, a, xa) *
+                _site_series(xp, v, width, phase, phase, b, xb))
+    u, v = xp.broadcast_arrays(u, v)
+    zeros = xp.zeros_like(u)
+    cuts = xp.sort(xp.stack((zeros, xp.remainder(-u, 1.), xp.remainder(width-u, 1.),
+                             xp.remainder(-v, 1.), xp.remainder(width-v, 1.), zeros+1), axis=-1), axis=-1)
+    low, high = cuts[..., :-1], cuts[..., 1:]
+    span = high-low
+    midpoint = (low+high)/2
+    grows = (a+b).real > 0.
+    edge = xp.where(grows, high, low)
+    lhs = _site_series(xp, u[..., None], width, midpoint, edge, a, xa)
+    rhs = _site_series(xp, v[..., None], width, midpoint, edge, b, xb)
+    return (span*lhs*rhs*_ratio(xp, xp.where(grows, -(a+b), a+b)*span)).sum(axis=-1)
+
+
+def _overlap_axis(xp, delta, width, a, b, xa, xb, max_lags, lag_block):
+    limit = int(np.ceil(width))
+    count = 2*limit+1
+    if count > max_lags:
+        raise CoherenceConvergenceError(f"box axis needs {count} lag slots, cap is {max_lags}")
+    total = xp.zeros(delta.shape, dtype=xp.complex128)
+    grows = (a+b).real > 0.
+    for start in range(-limit, limit+1, lag_block):
+        d = delta[..., None]+xp.arange(start, min(start+lag_block, limit+1))
+        low = xp.maximum(0., d)
+        high = xp.minimum(width, width+d)
+        span = xp.maximum(0., high-low)
+        x = xp.where(span > 0., xp.where(grows, high, low), xa)
+        y = xp.where(span > 0., x-d, xb)
+        integrand = xp.exp(a*(x-xa)+b*(y-xb))
+        totaled = span*integrand*_ratio(xp, xp.where(grows, -(a+b), a+b)*span)
+        total += totaled.sum(axis=-1)
+    return total
+
+
+def _reference(xp, reference, uniform, mean):
+    if reference is None:
+        return xp.zeros_like(mean)
+    if isinstance(reference, str):
+        if reference != "uniform":
+            raise ValueError("reference must be uniform or an explicit signed amplitude")
+        return -uniform
+    value = xp.asarray(reference, dtype=xp.complex128)
+    if value.shape != mean.shape or not bool(xp.isfinite(value).all()):
+        raise ValueError("reference must give a finite signed amplitude per ray and channel")
+    return value
+
+
+def box_moments(medium, box, fractional, values, rates, *, reference=None, method="path_overlap",
+                workspace_bytes=64*2**20, max_lags=257):
+    """Integrate signed paths with one shared box registration.
+
+    values has axes ray, path, site, channel. Each path is evaluated at
+    its least attenuated vertex. rates has axes ray, path, fractional axis.
+    The second moment uses the conjugate of the second channel.
+    """
+    xp = medium.xp
+    if method not in ("path_overlap", "path_fast", "box_pair", "box_fast", "box_explicit"):
+        raise ValueError("unknown finite overlap method")
+    if workspace_bytes < 4096:
+        raise CoherenceConvergenceError("window workspace is below the minimum pair tile")
+    tile = min(len(fractional), max(1, int(np.sqrt(workspace_bytes/4096))))
+    with medium.context():
+        u = xp.asarray(_fractions(fractional))
+        x = xp.asarray(values, dtype=xp.complex128)
+        rates = xp.asarray(rates, dtype=xp.complex128)
+        rays, paths, sites, channels = x.shape
+        if rates.shape != (rays, paths, 3) or sites != len(u):
+            raise ValueError("path anchors, rates and ordered motif factors have inconsistent axes")
+        if paths > 1:
+            rate_rows = medium.to_host(rates).transpose(1, 0, 2)
+            representatives = {}
+            for index, row in enumerate(rate_rows):
+                key = tuple(row.ravel())
+                representatives.setdefault(key, []).append(index)
+            if len(representatives) < paths:
+                terms = list(representatives.values())
+                x = xp.stack([x[:, group].sum(axis=1) for group in terms], axis=1)
+                rates = rates[:, [group[0] for group in terms]]
+                paths = len(terms)
+        anchor = xp.where(rates.real > 0., xp.asarray(box.widths), 0.)
+        uniform = xp.ones((rays, paths), dtype=xp.complex128)
+        moments = []
+        for d, (width, locked) in enumerate(zip(box.widths, box.phase, strict=True)):
+            a, edge = rates[..., d], anchor[..., d]
+            uniform *= _axis_expectation(xp, None, width, None, a, edge)
+            expectation = _axis_expectation(xp, u[:, d], width, locked, a[..., None], edge[..., None])
+            moments.append(xp.broadcast_to(expectation, (rays, paths, sites)))
+        mean = xp.einsum("rps,rpsc->rc", moments[0]*moments[1]*moments[2], x)
+        ideal = xp.einsum("rp,rpsc->rc", uniform, x)
+        fixed = _reference(xp, reference, ideal, mean)
+        shifted = mean+fixed
+        if method == "box_explicit":
+            result = _explicit_box(xp, u, box, x, rates, anchor, fixed, workspace_bytes)
+        else:
+            result = shifted[..., :, None]*shifted[..., None, :].conj()
+            fast = method in ("path_fast", "box_fast")
+            for ray in range(rays):
+                for p in range(paths):
+                    for q in range(p+1 if fast else paths):
+                        arm = _path_covariance(xp, box, u, x[ray, p], x[ray, q], rates[ray, p],
+                                               rates[ray, q].conj(), anchor[ray, p], anchor[ray, q],
+                                               [m[ray, p] for m in moments], [m[ray, q].conj() for m in moments],
+                                               tile, fast, max_lags)
+                        result[ray] += arm
+                        if fast and p != q:
+                            result[ray] += arm.T.conj()
+        diagnostics = box.provenance()
+        diagnostics.update(requested=method, executed=method, pair_tile=tile, paths=paths,
+                           normalization="per_expected_cell", precision="complex128",
+                           fixed_reference=reference if isinstance(reference, str) else reference is not None)
+        raw = _hermitian_moment(xp, result, diagnostics)
+        medium.synchronize()
+        return CoherenceMoments(shifted, raw/box.expected_cells, raw, diagnostics)
+
+
+def _path_covariance(xp, box, u, left, right, a, b, xa, xb, mean_left, mean_right, tile, fast, max_lags):
+    arm = xp.zeros((left.shape[-1], right.shape[-1]), dtype=xp.complex128)
+    if all(phase is not None for phase in box.phase):
+        return arm
+    for js in range(0, len(u), tile):
+        j = slice(js, js+tile)
+        for ks in range(0, len(u), tile):
+            k = slice(ks, ks+tile)
+            covariance, expectation = 0., 1.
+            for d, (width, locked) in enumerate(zip(box.widths, box.phase, strict=True)):
+                mean = mean_left[d][j, None]*mean_right[d][None, k]
+                v, w = u[j, None, d], u[None, k, d]
+                if locked is not None:
+                    covariance = covariance*mean
+                    expectation = expectation*mean
+                    continue
+                if fast and width >= 32*np.finfo(float).eps:
+                    overlap = _partial_path_axis(xp, v, w, width, None, a[d], b[d], xa[d], xb[d])
+                else:
+                    overlap = _overlap_axis(xp, v-w, width, a[d], b[d], xa[d], xb[d], max_lags, 8)
+                # This recurrence evaluates the centered covariance a
+                # coordinate at a time, before combining the site tensors.
+                covariance = covariance*overlap + expectation*(overlap-mean)
+                expectation = expectation*mean
+            arm += left[j].T @ covariance @ right[k].conj()
+    return arm
+
+
+def _explicit_box(xp, u, box, x, rates, anchor, fixed, workspace):
+    """Independent shifted-site quadrature for small exact controls."""
+    from numpy.polynomial.legendre import leggauss
+
+    host = np.asarray(u.get() if hasattr(u, "get") else u)
+    intervals = []
+    for points, width, phase in zip(host.T, box.widths, box.phase, strict=True):
+        if phase is None:
+            breaks = np.unique(np.r_[0., 1., np.remainder(-points, 1.), np.remainder(width-points, 1.)])
+            intervals.append(tuple(zip(breaks[:-1], breaks[1:], strict=True)))
+        else:
+            intervals.append(((phase, phase),))
+    random = sum(p is None for p in box.phase)
+    pieces = np.prod([len(row) for row in intervals], dtype=object)
+    if pieces*12**random > workspace//64 or np.max(box.widths) > 256:
+        raise CoherenceConvergenceError("explicit common-phase interval control exceeds its work budget")
+    previous = None
+    for order in (8, 12, 20, 32):
+        nodes, weights = leggauss(order)
+        answer = xp.zeros((len(x), x.shape[-1], x.shape[-1]), dtype=xp.complex128)
+        for edges in product(*intervals):
+            axes = []
+            for (a, b), phase in zip(edges, box.phase, strict=True):
+                axes.append([(phase, 1.)] if phase is not None else
+                            list(zip((a+b)/2+(b-a)/2*nodes, (b-a)/2*weights, strict=True)))
+            for sample in product(*axes):
+                phase, mass = map(np.asarray, zip(*sample, strict=True))
+                wave = 1.
+                for d, width in enumerate(box.widths):
+                    z = host[:, d]+phase[d]
+                    first = np.ceil(-z).astype(int)
+                    last = np.ceil(width-z).astype(int)
+                    points = z[:, None]+np.arange(first.min(), last.max())
+                    allowed = xp.asarray((points >= 0.) & (points < width))
+                    origin = anchor[..., d, None, None]
+                    exponent = rates[..., d, None, None]*(xp.where(allowed, xp.asarray(points), origin)-origin)
+                    wave = wave*(xp.exp(exponent)*allowed).sum(axis=-1)
+                amplitude = xp.einsum("rps,rpsc->rc", wave, x)+fixed
+                answer += float(mass.prod())*amplitude[..., :, None]*amplitude[..., None, :].conj()
+        if previous is not None and bool(xp.all(abs(answer-previous) <= 1e-13 + 1e-11*abs(answer))):
+            return answer
+        previous = answer
+    raise CoherenceConvergenceError("explicit common-phase intervals did not converge")
+
+
+def _hermitian_moment(xp, value, diagnostics):
+    hermitian = (value + value.swapaxes(-1, -2).conj())/2
+    scale = xp.linalg.norm(hermitian, axis=(-2, -1))
+    residual = xp.linalg.norm(value-hermitian, axis=(-2, -1))
+    if not bool(xp.isfinite(value).all()) or bool(xp.any(residual > 1e-11*xp.maximum(scale, 1e-13))):
+        raise CoherenceConvergenceError("statistical response is not Hermitian at the requested precision")
+    eigenvalues = xp.linalg.eigvalsh(hermitian)
+    if bool(xp.any(eigenvalues[:, 0] < -1e-11*xp.maximum(scale, 1e-13))):
+        raise CoherenceConvergenceError("statistical response is not positive semidefinite")
+    diagnostics.update(max_hermitian_residual_e2=float(residual.max()),
+                       min_eigenvalue_e2=float(eigenvalues.min()))
+    return hermitian
+
+
+def _tail_multiplier(sigma, radius, gaussian, offset):
+    """Bound successive cubic shells for fractional offsets bounded by offset."""
+    k = radius+1
+    lower = (k-offset)*sigma
+    if gaussian:
+        power = -.5*lower**2
+        step = -.5*(2*(k-offset)+1)*sigma**2
+    else:
+        power, step = -lower, -sigma
+    ratio = (24*(k+1)**2+2)/(24*k*k+2)*np.exp(step)
+    return np.inf if ratio >= 1. else (24*k*k+2)*np.exp(power)/(1-ratio)
+
+
+def _certified_radius(sigma, gaussian, offset, scale, target, cap):
+    if scale == 0.:
+        return 0, 0.
+    for radius in range(cap+1):
+        tail = _tail_multiplier(sigma, radius, gaussian, offset)*scale
+        if tail <= target:
+            return radius, tail
+    raise CoherenceConvergenceError(f"periodic tail {tail:.8g} e² exceeds {target:.8g} e² at lag radius {cap}")
+
+
+def _isolated_axis(frame):
+    for axis in np.flatnonzero(np.count_nonzero(frame, axis=0) == 1):
+        row, = np.flatnonzero(frame[:, axis])
+        if np.count_nonzero(frame[row]) == 1:
+            columns = [i for i in range(3) if i != axis]
+            rows = [i for i in range(3) if i != row]
+            return int(axis), abs(frame[row, axis]), columns, frame[np.ix_(rows, columns)]
+    return None
+
+
+def _exponential_axis(xp, delta, pitch, q):
+    offset = xp.remainder(delta, 1.)
+    rate = -pitch-1j*q
+    return -xp.exp(rate*offset)/xp.expm1(rate)-xp.exp(rate.conj()*(1-offset))/xp.expm1(rate.conj())
+
+
+def _exponential_plane(xp, delta, frame, coordinate, radius, batch):
+    # The absolute-value slopes change sign only at the rows' two roots.
+    # Sum the infinite inner series exactly and truncate only the outer lags.
+    inner, outer = frame.T
+    qi, qo = coordinate
+    nonzero = np.flatnonzero(inner)
+    base = delta[..., 0, None]
+    output = xp.zeros(delta.shape[:-1], dtype=xp.complex128)
+    for start in range(-radius, radius+1, batch):
+        y = delta[..., 1, None]+xp.arange(start, min(start+batch, radius+1))
+        fixed = y[..., None]*xp.asarray(outer)
+        roots = xp.sort(xp.ceil(-fixed[..., nonzero]/xp.asarray(inner[nonzero])-base[..., None]), axis=-1)
+        first, last = roots[..., 0]+base, roots[..., -1]+base
+        decay = float(np.abs(inner).sum())
+        coefficient = xp.asarray(inner)
+
+        def exponent(point):
+            return -abs(point[..., None]*coefficient+fixed).sum(axis=-1)-1j*qi*point
+
+        value = -xp.exp(exponent(first-1))/np.expm1(-decay+1j*qi)
+        value -= xp.exp(exponent(last))/np.expm1(-decay-1j*qi)
+        if len(nonzero) == 2:
+            lo, hi = first, last-1
+            zlo, zhi = exponent(lo), exponent(hi)
+            length = last-first
+            step = (zhi-zlo)/xp.where(length > 1, length-1, 1.)
+            forward = step.real <= 0.
+            step = xp.where(forward, step, -step)
+            value += xp.where(length > 0, xp.exp(xp.where(forward, zlo, zhi))*_geometric(xp, step, length), 0.)
+        output += (value*xp.exp(-1j*qo*y)).sum(axis=-1)
+    return output
+
+
+def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol, atol, workspace, max_lags):
+    envelope = domain.envelope
+    baseline, faster = f"{envelope}_pair", f"{envelope}_fast"
+    if method not in ("auto", baseline, faster):
+        raise ValueError(f"unsupported {envelope} method")
+    remove_mean = isinstance(reference, str) and reference == "uniform"
+    if reference is not None and not remove_mean:
+        raise UnsupportedCoherenceModelError("a bulk correlation only supports zero-harmonic subtraction")
+    if workspace < 4096:
+        raise CoherenceConvergenceError("bulk workspace is below the minimum pair tile")
+    chosen = faster if method == "auto" else method
+    gaussian = envelope == "gaussian"
+    real_frame = (domain.axes.T/domain.lengths_A[:, None]) @ cell
+    q_principal = (q @ pose @ domain.axes)*domain.lengths_A
+    q_cell = q @ pose @ cell
+    amplitude = np.linalg.norm(x, axis=-1).sum(axis=-1)
+    max_power = float(np.max(amplitude)**2)
+    target = min(float(atol), float(rtol)*max_power)
+    volume = abs(np.linalg.det(cell))
+    prefactor = ((2*np.pi)**1.5 if gaussian else 8)*np.prod(domain.lengths_A)/volume
+    cap = max_lags//2
+    xp = medium.xp
+    exact_axes = (np.count_nonzero(real_frame, axis=0) == 1).all() and (
+        np.count_nonzero(real_frame, axis=1) == 1).all()
+    isolated = _isolated_axis(real_frame) if not exact_axes else None
+    algorithm = "separable" if exact_axes else "direct"
+    if isolated:
+        algorithm = "finite_plane" if gaussian else "geometric_axis"
+    if chosen == faster and gaussian and not exact_axes and max_power:
+        reciprocal = 2*np.pi*np.linalg.inv(cell).T
+        spectral_frame = (domain.axes.T*domain.lengths_A[:, None]) @ reciprocal
+        sigma = np.linalg.svd(spectral_frame, compute_uv=False)[-1]
+        try:
+            radius, tail = _certified_radius(sigma, True, .5, max_power*prefactor, target, cap)
+        except CoherenceConvergenceError:
+            if method != "auto":
+                raise
+            chosen = baseline
+        else:
+            algorithm = "reciprocal"
+    with medium.context():
+        sites = xp.asarray(u)
+        states = xp.asarray(x)
+        result = xp.zeros((len(x), x.shape[-1], x.shape[-1]), dtype=xp.complex128)
+        if not max_power:
+            radius, tail, tile = 0, 0., 0
+        elif algorithm == "reciprocal":
+            tile = max(1, min(256, workspace//(128*len(u))))
+            for ray, (coordinate, state) in enumerate(zip(q_cell, states, strict=True)):
+                origin = np.rint(coordinate/(2*np.pi)).astype(np.int64)
+                shell = product(range(-radius, radius+1), repeat=3)
+                while block := tuple(islice(shell, tile)):
+                    order = np.asarray(block)+origin
+                    if remove_mean:
+                        order = order[np.any(order, axis=1)]
+                    difference = q_principal[ray]-order @ spectral_frame.T
+                    weights = xp.asarray(prefactor*np.exp(-.5*(difference**2).sum(axis=-1)))
+                    factor = xp.exp(-2j*xp.pi*(xp.asarray(order) @ sites.T)) @ state
+                    result[ray] += factor.T @ (weights[:, None]*factor.conj())
+        else:
+            singular = np.linalg.svd(real_frame, compute_uv=False)[-1]
+            if exact_axes and not gaussian:
+                radius, tail = 0, 0.
+            elif isolated and not gaussian:
+                _, pitch, _, remaining = isolated
+                sigma = np.linalg.svd(remaining, compute_uv=False)[-1]/np.sqrt(2)
+                scale = max_power*(1+2/np.expm1(pitch))*(1+2/np.expm1(sigma))
+                scale *= 2/(-np.expm1(-sigma))
+                radius = max(0, int(np.ceil((np.log(scale)-np.log(target))/sigma)))
+                tail = scale*np.exp(-sigma*radius)
+                if radius > cap:
+                    raise CoherenceConvergenceError(f"exponential plane needs radius {radius} under tail {target:.8g} e²; cap is {cap}")
+            else:
+                radius, tail = _certified_radius(singular, gaussian, 1., max_power, target, cap)
+            tile = min(len(sites), max(1, int(np.sqrt(workspace/4096))))
+            for ray, (coordinate, state) in enumerate(zip(q_cell, states, strict=True)):
+                result[ray] = _smooth_real(xp, state, sites, real_frame, coordinate, radius, tile,
+                                           gaussian, exact_axes, 16 if chosen == faster else 8,
+                                           isolated=isolated, hermitian=chosen == faster)
+            if remove_mean:
+                if gaussian:
+                    transform = prefactor*np.exp(-.5*(q_principal**2).sum(axis=-1))
+                else:
+                    transform = prefactor/np.prod(1+q_principal**2, axis=-1)
+                mean = states.sum(axis=1)
+                result -= xp.asarray(transform)[:, None, None]*mean[..., :, None]*mean[..., None, :].conj()
+        diagnostics = dict(requested=method, executed=chosen, normalization="per_periodic_cell",
+                           envelope=envelope, algorithm=algorithm, lattice_lag_radius=radius,
+                           absolute_tail_e2=float(tail), target_tail_e2=target, tile=tile,
+                           fixed_reference=reference, precision="complex128")
+        gram = _hermitian_moment(xp, result, diagnostics)
+        medium.synchronize()
+        return CoherenceMoments(None, gram, None, diagnostics)
+
+
+def _smooth_real(xp, state, sites, frame, coordinate, radius, tile, gaussian, separable, batch, *,
+                 isolated=None, hermitian=False):
+    result = xp.zeros((state.shape[-1], state.shape[-1]), dtype=xp.complex128)
+    q = xp.asarray(coordinate)
+    basis = xp.asarray(frame.T)
+    pitches = np.linalg.norm(frame, axis=0)
+    for j0 in range(0, len(sites), tile):
+        j = slice(j0, j0+tile)
+        for k0 in range(j0 if hermitian else 0, len(sites), tile):
+            k = slice(k0, k0+tile)
+            delta = sites[j, None, :] - sites[None, k, :]
+            if separable:
+                kernel = 1.
+                for dim, pitch in enumerate(pitches):
+                    if gaussian:
+                        axis = delta[..., dim, None]+xp.arange(-radius, radius+1)
+                        part = xp.exp(-.5*(axis*pitch)**2-1j*axis*q[dim]).sum(axis=-1)
+                    else:
+                        part = _exponential_axis(xp, delta[..., dim], pitch, q[dim])
+                    kernel = kernel*part
+            elif isolated and gaussian:
+                axis, pitch, columns, remaining = isolated
+                lag_axis = delta[..., axis, None]+xp.arange(-radius, radius+1)
+                isolated_term = xp.exp(-.5*(lag_axis*pitch)**2-1j*lag_axis*q[axis]).sum(axis=-1)
+                plane = xp.zeros(delta.shape[:-1], dtype=xp.complex128)
+                plane_delta = delta[..., columns]
+                plane_q = q[columns]
+                plane_basis = xp.asarray(remaining.T)
+                lag_stream = product(range(-radius, radius+1), repeat=2)
+                while block := tuple(islice(lag_stream, batch)):
+                    lags = plane_delta[..., None, :]+xp.asarray(block)
+                    physical = lags @ plane_basis
+                    plane += xp.exp(-.5*(physical**2).sum(axis=-1)-1j*(lags @ plane_q)).sum(axis=-1)
+                kernel = isolated_term * plane
+            elif isolated:
+                axis, pitch, columns, remaining = isolated
+                kernel = _exponential_axis(xp, delta[..., axis], pitch, q[axis])
+                kernel *= _exponential_plane(xp, delta[..., columns], remaining, coordinate[columns], radius, batch)
+            else:
+                kernel = xp.zeros(delta.shape[:-1], dtype=xp.complex128)
+                lag_stream = product(range(-radius, radius+1), repeat=3)
+                while block := tuple(islice(lag_stream, batch)):
+                    lags = delta[..., None, :]+xp.asarray(block)
+                    physical = lags @ basis
+                    decay = (-.5*(physical**2).sum(axis=-1) if gaussian else -abs(physical).sum(axis=-1))
+                    kernel += xp.exp(decay-1j*(lags @ q)).sum(axis=-1)
+            contribution = state[j].T @ kernel @ state[k].conj()
+            result += contribution
+            if hermitian and j0 != k0:
+                result += contribution.T.conj()
+    return result

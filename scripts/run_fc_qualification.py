@@ -12,7 +12,7 @@ from NRSS_XRD import get_backend_info
 from NRSS_XRD.cuda_memory import validate_cuda_envelope
 from NRSS_XRD.qualification import package_code_digest, stable_digest
 from NRSS_XRD.qualification_policy import adjudicate_scope, measured_cuda_envelope, paired_statistics, score_scope
-from NRSS_XRD.qualification_runner import FAMILIES, SESSION_SEEDS, FrozenCampaign
+from NRSS_XRD.qualification_runner import FAMILIES, SESSION_SEEDS, SP2_FAMILIES, FrozenCampaign
 from NRSS_XRD.qualified_recipes import publish_qualified_recipe
 from qualify_exact_jones import ARMS, CASES, _case
 from qualify_finite_workflows import FAMILIES as FINITE_WORKFLOWS, ROLES, cases as finite_cases
@@ -20,7 +20,7 @@ from cuda_budget_device import make_budget
 
 
 SCRIPTS = Path(__file__).resolve().parent
-SCREEN_FAMILIES = tuple(f for f in FAMILIES if f not in {"E", "O1", "O2", "O3"})
+SCREEN_FAMILIES = tuple(f for f in FAMILIES if f not in {"E", "O1", "O2", "O3", *SP2_FAMILIES})
 
 
 def sha(path):
@@ -78,6 +78,7 @@ def freeze(args):
     backend, e = args.backend, args.packet.resolve()
     fc, wheel, source = args.fc.resolve(), args.wheel.resolve(), args.source.resolve()
     hardening = args.hardening.resolve() if args.hardening else None
+    sp2 = args.sp2.resolve() if args.sp2 else None
     policy = fc/"inputs/cv/policy/gates.json"
     recorded = _environment(backend)
     budget = make_budget(recorded["CUDA_VISIBLE_DEVICES"], args.cuda_budget_bytes, version=2) if backend == "cupy" else None
@@ -116,6 +117,8 @@ def freeze(args):
     boundary = get(args.mandatory) if args.mandatory else {}
     if args.mandatory:
         entries.append(args.mandatory.resolve())
+    if sp2 is not None:
+        entries.extend((sp2/"SHA256SUMS", sp2/"plans"/"window_workloads.json"))
     wheel_sha = sha(wheel)
     primary = next(iter(CASES))
     case_scopes = {}
@@ -213,7 +216,7 @@ def freeze(args):
                                         or any(type(n) is not int or n <= 0 for n in pole_widths)):
             raise ValueError("pole_widths must give positive widths for both O1 recipes")
         sample = finite_cases(family, backend, e, cuda_tuning=tuning, hardening=hardening, variant=variant,
-                              pole_widths=pole_widths)
+                              pole_widths=pole_widths, sp2=sp2)
         names = list(sample)
         if "order" in nominee:
             names = nominee["order"]
@@ -249,7 +252,7 @@ def freeze(args):
                            "W": "scan detector counts and fixed/moving peak areas",
                            "O1": "one weighted OOP power request", "O2": "ordered distributions at fixed polarization",
                            "O3": "ordered distribution by coherency power array",
-                           "ET": "ordered energy and orientation-resolved detector powers"}[family],
+                           "ET": "ordered energy and orientation-resolved detector powers"}.get(family),
             "cases": dict(zip(names, ROLES, strict=True)), "baseline": baseline,
             "candidate": candidate, "harmonic": family in ("R", "O1", "O2", "O3"),
         }
@@ -269,6 +272,16 @@ def freeze(args):
             workflows[point_id]["harmonic"] = True
             if pole_widths is not None:
                 workflows[point_id]["pole_widths"] = pole_widths
+        if family in SP2_FAMILIES:
+            physical = {case.context["physical_inputs_sha256"] for case in sample.values()}
+            if len(physical) != 1 or nominee["nominee"] not in boundary:
+                raise ValueError("freeze the complete common physical descriptor and pinned SP2 point")
+            descriptor = sample[names[0]].context["physical_descriptor"]
+            fields = ("boundary", "observable", "harmonic")
+            point = workflows[point_id]
+            point.update({field: boundary[nominee["nominee"]][field] for field in fields})
+            point.update(physical_inputs_sha256=physical.pop(), physical_descriptor=descriptor,
+                         role_digests={name: case.context["role_sha256"] for name,case in sample.items()})
         if budget:
             provision = dict(budget=budget, family=family, peak_bytes=budget["budget_bytes"],
                              required_free_bytes=budget["budget_bytes"],tuning=tuning)
@@ -332,7 +345,7 @@ def freeze(args):
                             wheel_sha256=wheel_sha, inputs=[dict(path=str(x), sha256=sha(x)) for x in dict.fromkeys(entries)],
                             stages=stages, activations=activations, workflows=workflows,
                             exact_jones=plan if args.qualify_e else None, environment_identity=identity, fc=str(fc), data=str(e),
-                            hardening=None if hardening is None else str(hardening),
+                            hardening=None if hardening is None else str(hardening), sp2=None if sp2 is None else str(sp2),
                             execution="isolated rehearsal" if not args.release_science else "candidate qualification",
                             release_science=None if not args.release_science else str(args.release_science.resolve())))
     manifest = FrozenCampaign(args.manifest)
@@ -557,6 +570,7 @@ def main():
         af.add_argument("--"+name, type=Path, required=True)
     af.add_argument("--trace-library", type=Path)
     af.add_argument("--hardening", type=Path)
+    af.add_argument("--sp2", type=Path, help="verified SP2 packet for fixed-angle and coherence window scopes")
     af.add_argument("--release-science", type=Path)
     af.add_argument("--mandatory", type=Path, help="verify the canonical public workload definitions")
     screen = af.add_mutually_exclusive_group()

@@ -1,11 +1,27 @@
 """Coherent finite repeats without expanding the atomic motif."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from numbers import Integral, Real
+from typing import Literal
 
 import numpy as np
 
 from .conventions import cell_matrix, frozen, real_array
 from .texture import Texture
+
+
+@dataclass(frozen=True, slots=True)
+class FiniteSizing:
+    """The host decisions that converted hard lengths into whole repeats."""
+
+    requested_lengths_A: tuple[float | None, ...]
+    explicit_counts: tuple[int | None, ...]
+    directions: tuple[str | tuple[int, int, int], ...]
+    pitch_A: tuple[float, ...]
+    realized_lengths_A: tuple[float, ...]
+    repeat_origin_extents_A: tuple[float, ...]
+    units: Literal["angstrom"] = "angstrom"
+    rounding: Literal["nearest_half_up_minimum_one"] = "nearest_half_up_minimum_one"
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
@@ -20,6 +36,7 @@ class FiniteDomain:
     repeats: np.ndarray
     repeat_vectors_A: np.ndarray
     origin_A: np.ndarray
+    sizing: FiniteSizing | None
 
     def __init__(self, repeats, repeat_vectors_A, *, origin_A=(0, 0, 0)):
         counts = real_array(repeats, "repeats")
@@ -31,6 +48,96 @@ class FiniteDomain:
         object.__setattr__(self, "repeats", frozen(counts.astype(np.int64)))
         object.__setattr__(self, "repeat_vectors_A", frozen(cell_matrix(repeat_vectors_A)))
         object.__setattr__(self, "origin_A", frozen(origin))
+        object.__setattr__(self, "sizing", None)
+
+    @classmethod
+    def from_lengths(cls, lengths_A, repeat_vectors_A, *, counts=None,
+                     directions=("a", "b", "c"), origin_A=(0, 0, 0)):
+        """Choose whole-cell counts for three requested hard lengths in Å.
+
+        Each slot takes a positive length or a positive integer from ``counts``.
+        Use ``None`` for the unused value. Directions a, b and c measure the
+        corresponding direct edge. An axial Miller triple measures the
+        plane-normal pitch of a complete repeat, regardless of its order.
+
+        Half ties round up and small positive lengths still yield one repeat.
+        The origin stays fixed. For a centered repeat lattice, place it at
+        ``-A @ (repeats - 1) / 2``, where A contains the cell vectors in columns.
+        For example, ``FiniteDomain.from_lengths((100, 10, None), A,
+        counts=(None, None, 1))`` uses one c repeat.
+        """
+        cell = cell_matrix(repeat_vectors_A)
+        lengths = tuple(lengths_A)
+        overrides = (None,)*3 if counts is None else tuple(counts)
+        axes = tuple(directions)
+        if len(lengths) != 3 or len(overrides) != 3 or len(axes) != 3:
+            raise ValueError("lengths_A, counts and directions must each have three entries")
+
+        pitch = np.linalg.norm(cell, axis=0)
+        normals = None
+        canonical = []
+        for axis, (direction, label) in enumerate(zip(axes, "abc", strict=True)):
+            if isinstance(direction, str):
+                if direction != label:
+                    raise ValueError(f"direction {direction!r} does not match axis {label}")
+                canonical.append(label)
+                continue
+            miller = tuple(direction)
+            if (len(miller) != 3 or any(isinstance(n, (bool, np.bool_)) or not isinstance(n, Integral)
+                                       for n in miller)
+                    or not miller[axis] or any(n for i, n in enumerate(miller) if i != axis)):
+                raise ValueError(f"a Miller direction must use only the {label} reciprocal axis")
+            if normals is None:
+                normals = np.linalg.norm(np.linalg.inv(cell), axis=1)
+            pitch[axis] = 1/normals[axis]
+            canonical.append(tuple(map(int, miller)))
+        if not np.isfinite(pitch).all() or np.any(pitch <= 0):
+            raise ValueError("whole-repeat pitches must be positive and representable in Å")
+
+        resolved, requested, explicit = [], [], []
+        for length, count, step in zip(lengths, overrides, pitch, strict=True):
+            if (length is None) == (count is None):
+                raise ValueError("each axis needs exactly one length or count")
+            if length is not None:
+                if isinstance(length, (bool, np.bool_)) or not isinstance(length, Real):
+                    raise TypeError("lengths_A must contain real scalars in Å or None")
+                length = float(length)
+                if not np.isfinite(length) or length <= 0:
+                    raise ValueError("each requested length must be finite and positive")
+                numerator, denominator = length.as_integer_ratio()
+                step_numerator, step_denominator = float(step).as_integer_ratio()
+                numerator *= step_denominator
+                denominator *= step_numerator
+                repeats = max(1, (2*numerator + denominator)//(2*denominator))
+            else:
+                if isinstance(count, (bool, np.bool_)) or not isinstance(count, Integral):
+                    raise TypeError("counts must contain integers or None")
+                count = repeats = int(count)
+            if not 1 <= repeats < 2**53:
+                raise ValueError("repeats must be positive exactly representable counts below 2**53")
+            resolved.append(repeats)
+            requested.append(length)
+            explicit.append(count)
+
+        with np.errstate(over="ignore"):
+            realized = pitch * resolved
+        if not np.isfinite(realized).all():
+            raise ValueError("realized lengths must be representable in Å")
+        origin_extents = pitch * (np.asarray(resolved) - 1)
+        domain = cls(resolved, cell, origin_A=origin_A)
+        object.__setattr__(domain, "sizing", FiniteSizing(
+            tuple(requested), tuple(explicit), tuple(canonical), tuple(pitch.tolist()),
+            tuple(realized.tolist()), tuple(origin_extents.tolist()),
+        ))
+        return domain
+
+    def provenance(self):
+        """Return a serializable description of the geometry and its sizing request."""
+        data = dict(repeats=self.repeats.tolist(), repeat_vectors_A=self.repeat_vectors_A.tolist(),
+                    origin_A=self.origin_A.tolist())
+        if self.sizing is not None:
+            data["sizing"] = asdict(self.sizing)
+        return data
 
     @property
     def copies(self):

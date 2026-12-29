@@ -17,7 +17,7 @@ from .ensemble import probabilities
 from .propagation import grazing_born_power, straight_attenuation
 from .qualification import recipe_scope, stable_digest
 from .qualified_recipes import read_workflow_recipe
-from .radial_aperture import RadialAperture
+from .radial_aperture import RadialAperture, _crossing, _quadratic_roots
 
 
 def _pixel_digest(value):
@@ -161,7 +161,7 @@ def _pixel_phase_model(stack, energy, groups, weights, propagation):
 
 
 def _pixel_sampling(center, axes, pitch, model, max_order):
-    """Bound along-pixel phase changes and choose a bounded rectangular subdivision."""
+    """Choose a phase subdivision and find nearby critical exit modes."""
     k, span, depths, epsilon = model
     radius = np.linalg.norm(center)
     distance = abs(np.cross(*axes) @ center)
@@ -172,6 +172,7 @@ def _pixel_sampling(center, axes, pitch, model, max_order):
     # (I - r r^T) axis / |x|. Bound its variation from the center derivative.
     change = np.minimum(1., abs(projected)+2*variation)*pitch[:, None]/distance
     phase = k*(change @ span)
+    critical = ()
     if epsilon is not None:
         # The normal mode is a passive square root of an affine function of r_z².
         # Use a Lipschitz bound away from a critical point and a square-root
@@ -184,7 +185,8 @@ def _pixel_sampling(center, axes, pitch, model, max_order):
         z_max = min(1., max(0., ray[2]+variation))
         ray_square = (min(z_min, z_max)**2, z_max**2)
         norm_gradient = abs(gradient)
-        nearest = np.clip(-(intercept*gradient.conj()).real/norm_gradient**2, *ray_square)
+        root = -intercept/gradient
+        nearest = np.clip(root.real, *ray_square)
         separation = abs(intercept+gradient*nearest)
         delta_square = 2*z_max*change[:, 2]
         delta = norm_gradient[None]*delta_square[:, None, None]
@@ -192,20 +194,90 @@ def _pixel_sampling(center, axes, pitch, model, max_order):
         linear = np.divide(delta, nonzero, out=np.full_like(delta, np.inf), where=nonzero > 0)
         sag = np.minimum(linear, np.sqrt(2*delta))
         phase += 2*(k/np.sqrt(ambient))*(sag.max(axis=1) @ depths)
+        # Inspect the full footprint, including regions missed by the first
+        # quadrature nodes. Exclude matched modes whose root at the horizon
+        # already has a linear dependence on the exit direction.
+        width = ray_square[1] - ray_square[0]
+        nearby = ((root.real > 0.) & (root.real <= 1.) & (abs(root.imag) <= width)
+                  & (abs(root.real-nearest) <= width/4))
+        critical = tuple(np.unique(root.real[nearby]))
     if not np.isfinite(phase).all():
-        return (1, 1), max_order+1
+        return (1, 1), max_order+1, critical
     target = 8*np.pi
     needed = np.maximum(1., np.ceil(phase/target))
     if np.any(needed > max_order) or needed.prod() > max_order:
-        return (1, 1), max_order+1
+        return (1, 1), max_order+1, critical
     panels = tuple(needed.astype(int))
     # Only comparisons evaluated after resolving the phase span may converge.
     # When max_order is small, it must still allow two independent comparisons.
     minimum = max(1, int(np.ceil(max(phase/needed)/np.pi)))
-    return panels, minimum
+    return panels, minimum, critical
 
 
-def _sample_pixel(center, axes, pitch, triangles, order, distance, panels, crossing=None):
+def _critical_quadrature(center, axes, pitch, order, panels, critical, crossing):
+    """Split the accepted pixel at every nearby TE and TM critical cone."""
+    vertical = np.array([0., 0., 1.])
+    hu, hv = pitch/2
+    if crossing is None:
+        crossing = _crossing(vertical, (0., 2.), center, axes, pitch, 1.)
+    # The conic footprint parameterization works for arbitrary panel tilt.
+    # The auxiliary partition is used only to locate outer-coordinate cuts.
+    levels = np.sqrt(critical)
+    q = np.sqrt(2*(1-levels))
+    cones = _crossing(vertical, q, center, axes, pitch, 1.)
+    cuts = {p for parts in (cones.parts, crossing.parts) for interval in parts for p in interval}
+    # A contour can enter an accepted sliver between two detector edges.
+    # Include its intersections with both signed aperture cones, if present.
+    ax, ay, az = crossing.axis
+    transverse = ax*ax + ay*ay
+    if transverse:
+        normal = np.cross(*axes)
+        for height in levels:
+            for edge in crossing.bounds:
+                cosine = 1-.5*(edge/crossing.k)**2
+                along = (cosine-az*height)/transverse
+                square = (1.-height*height)/transverse-along*along
+                if square < 0.:
+                    continue
+                offset = np.sqrt(square)
+                for sign in (-1., 1.):
+                    ray = np.array([along*ax-sign*offset*ay, along*ay+sign*offset*ax, height])
+                    scale = ray @ normal
+                    if scale <= 0.:
+                        continue
+                    u, v = axes @ (ray*(crossing.distance/scale)-center)
+                    if -hu < u < hu and -hv <= v <= hv:
+                        cuts.add(u)
+    sorted_cuts = sorted(cuts)
+    gauss, mass = leggauss(order)
+    sine = np.sin(np.pi/2*gauss)
+    sine_mass = mass*(np.pi/2*np.cos(np.pi/2*gauss))
+    rays, weights = [], []
+    for u0, u1 in zip(sorted_cuts[:-1], sorted_cuts[1:], strict=True):
+        splits = np.linspace(u0, u1, panels[0]+1)
+        for edge0, edge1 in zip(splits[:-1], splits[1:], strict=True):
+            half = (edge1-edge0)/2
+            for u, weight in zip((edge0+edge1)/2+half*sine, half*sine_mass, strict=True):
+                for point, low, high in crossing._intervals(u):
+                    breaks = set(np.linspace(low, high, panels[1]+1))
+                    for height in levels:
+                        breaks.update(v for v in _quadratic_roots(*cones._coefficients(point, height))
+                                      if low < v < high)
+                    edges = np.asarray(sorted(breaks))
+                    center_v, half_v = (edges[1:]+edges[:-1])/2, np.diff(edges)/2
+                    v = center_v[:, None] + half_v[:, None]*sine
+                    xyz = point+v[..., None]*axes[1]
+                    norm = np.linalg.norm(xyz, axis=-1)
+                    rays.append((xyz/norm[..., None]).reshape(-1, 3))
+                    weights.append((weight*half_v[:, None]*sine_mass*crossing.distance/norm**3).ravel())
+    if not rays:
+        return np.empty((0, 3)), np.empty(0)
+    return np.concatenate(rays), np.concatenate(weights)
+
+
+def _sample_pixel(center, axes, pitch, triangles, order, distance, panels, crossing=None, *, critical=()):
+    if critical:
+        return _critical_quadrature(center, axes, pitch, int(order), panels, critical, crossing)
     if crossing is not None:
         return crossing.quadrature(int(order), subdivisions=panels)
     if panels != (1, 1):
@@ -351,15 +423,18 @@ def layered_pixel_integral(
     attenuation = [straight_attenuation(stack, energy) if propagation == "straight" else None for energy in energies]
     tested_orders = _pixel_orders(max_order)
     centers = geometry.position_xyz_mm.values
+    critical_modes = {}
 
     def sampling(scan, v, u):
         if models[scan] is None:
             if groups[scan] is None:
                 groups[scan] = tuple(_coherent_regions(group) for group in members(float(energies[scan])))
             models[scan] = _pixel_phase_model(stack, energies[scan], groups[scan], weights, propagation)
-        panels, needed = _pixel_sampling(centers[v, u], axes, panel.pitch_mm, models[scan], max_order)
+        panels, needed, critical = _pixel_sampling(centers[v, u], axes, panel.pitch_mm, models[scan], max_order)
         panels_used[scan, v, u] = panels
         minimum_order[scan, v, u] = needed
+        if critical:
+            critical_modes[scan, v, u] = critical
 
     def evaluate(scan, rays):
         if propagation == "dwba":
@@ -386,7 +461,8 @@ def layered_pixel_integral(
     def rule(scan, pixel, triangles, order):
         crossing = None if window is None else window._boundary.get(pixel)
         panels = tuple(panels_used[(scan, *pixel)])
-        value = _sample_pixel(centers[pixel], axes, panel.pitch_mm, triangles, order, distance, panels, crossing)
+        value = _sample_pixel(centers[pixel], axes, panel.pitch_mm, triangles, order, distance, panels,
+                              crossing, critical=critical_modes.get((scan, *pixel), ()))
         nodes_used[(scan, *pixel)] += len(value[1])
         return value
 
@@ -407,7 +483,7 @@ def layered_pixel_integral(
             previous = None
             stable = 0
             for order in tested_orders[tested_orders >= minimum_order[scan, v, u]]:
-                key = (*panels_used[scan, v, u], order)
+                key = (*panels_used[scan, v, u], order, critical_modes.get((scan, v, u), ()))
                 if key not in sampled:
                     sampled[key] = rule(scan, (v, u), triangles, order)
                 else:
@@ -440,6 +516,8 @@ def layered_pixel_integral(
                     continue
                 max_panels = max(int(panels_used[(scan, *pixel)].prod()) for pixel in eligible)
                 size = max(1, ray_block//(3*max_panels*order**2))
+                if any((scan, *pixel) in critical_modes for pixel in eligible):
+                    size = 1
                 live = [pixel for pixel in pending if minimum_order[(scan, *pixel)] > order]
                 for start in range(0, len(eligible), size):
                     pixels = eligible[start:start+size]
@@ -501,6 +579,10 @@ def layered_pixel_integral(
             aperture_center_selected=(("v", "u"), window.center_selected),
             aperture_geometry_residual=(("v", "u"), window.relative_area_residual, {"units": "1"}),
         )
+    contour_count = np.zeros(shape, dtype=int)
+    for key, critical in critical_modes.items():
+        contour_count[key] = len(critical)
+    result = result.assign(pixel_critical_modes=(dims, contour_count))
     result.attrs["provenance_json"] = json.dumps(dict(solver=propagation, schema_version=1, observable="pixel_integral",
                                                      recipe=recipe, backend=backend, executed_group_tiles=routes,
                                                      rtol=relative,

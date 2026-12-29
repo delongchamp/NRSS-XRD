@@ -198,6 +198,10 @@ class PreparedDiffraction:
 
     def run(self):
         """Execute the immutable plan and return native arrays."""
+        from .coherence_window import CoherenceDomain
+
+        if isinstance(self.experiment.domain, CoherenceDomain):
+            return self._run_coherence()
         if self.panel_geometry is not None:
             return run_panel(self)
         if self.powder_geometry is not None:
@@ -297,6 +301,77 @@ class PreparedDiffraction:
         metadata = json.loads(self.metadata_json)
         metadata["timings_s"]["solve"] = perf_counter() - started
         return DiffractionResult(variables, coordinates, json.dumps(metadata, sort_keys=True), backend)
+
+    def _run_coherence(self):
+        started = perf_counter()
+        domain = self.experiment.domain
+        backend = self.backend
+        xp = backend.xp
+        q = self.q_xyz
+        norm_q_square = (q*q).sum(axis=1)/(4*np.pi)**2
+        damping = np.exp(-.5*np.einsum("qi,nij,qj->qn", q, self.displacement_A2, q, optimize=True))
+        damping *= self.crystal.occupancy
+        scalar = self.factors.ndim == 2
+        identity = 1. if scalar else np.eye(3)
+        f0 = None
+        if self.f0_model is not None:
+            coefficients, offsets = self.f0_model
+            decay = np.exp(-norm_q_square[:, None, None]*coefficients[None, :, 4:8])
+            f0 = (decay*coefficients[None, :, :4]).sum(axis=2)+offsets
+        means, by_cell, by_window, diagnostics = [], [], [], []
+        with backend.context():
+            for factor in self.factors:
+                if scalar:
+                    tensor = factor[None]
+                    if f0 is not None:
+                        tensor = tensor+f0
+                    tensor = tensor*damping
+                else:
+                    tensor = factor[None]
+                    if f0 is not None:
+                        tensor = tensor+f0[..., None, None]*identity
+                    tensor = tensor*damping[..., None, None]
+                answer = domain.born(self.crystal.cell_A, self.crystal.fractional, q, tensor,
+                                     backend=backend.name, device=backend.device,
+                                     workspace_bytes=self.options["workspace_bytes"])
+                by_cell.append(answer.per_cell)
+                diagnostics.append(answer.diagnostics)
+                if answer.per_window is not None:
+                    means.append(answer.mean_amplitude)
+                    by_window.append(answer.per_window)
+            cell = xp.stack(by_cell)
+            dimension = "ray" if self.experiment.hkl is None else "reflection"
+            dims = ("scan", dimension)
+            gram_dims = (*dims, "response_channel", "response_channel_conjugated")
+            units = {"units": "electron^2", "normalization": answer.diagnostics["normalization"]}
+            variables = {
+                "C_window_per_cell": (gram_dims, cell, units),
+                "valid": (dims, xp.ones(cell.shape[:2], dtype=bool), {}),
+                "support": (dims, xp.ones(cell.shape[:2], dtype=bool), {}),
+            }
+            if scalar:
+                variables["I_raw"] = (dims, cell[..., 0, 0].real, units)
+            if by_window:
+                variables["C_window_per_window"] = (gram_dims, xp.stack(by_window), {"units": "electron^2"})
+                variables["F_window_mean"] = (
+                    (*dims, "response_channel"), xp.stack(means), {"units": "electron"},
+                )
+            backend.synchronize()
+        channels = ["scalar"] if scalar else [a+b for a in "xyz" for b in "xyz"]
+        coords = {
+            "scan": np.arange(len(self.energies)), "energy_eV": ("scan", self.energies, {"units": "eV"}),
+            dimension: np.arange(len(q)), "xyz": list("xyz"),
+            "q_xyz": ((dimension, "xyz"), q, {"units": "A^-1", "frame": "crystal"}),
+            "response_channel": channels, "response_channel_conjugated": channels,
+        }
+        if self.experiment.hkl is not None:
+            for axis, index in zip("hkl", self.experiment.hkl.T, strict=True):
+                coords[axis] = (dimension, index)
+            coords["d_A"] = (dimension, d_spacing_A(self.crystal.cell_A, self.experiment.hkl), {"units": "A"})
+        metadata = json.loads(self.metadata_json)
+        metadata["coherence"] = diagnostics
+        metadata["timings_s"]["solve"] = perf_counter()-started
+        return DiffractionResult(variables, coords, json.dumps(metadata, sort_keys=True), backend)
 
 
 class Diffraction:
@@ -573,6 +648,8 @@ class Diffraction:
 
     def prepare(self):
         """Capture immutable inputs and reuse the plan until settings change."""
+        from .coherence_window import CoherenceDomain
+
         if self._prepared is not None:
             return self._prepared
         started = perf_counter()
@@ -630,6 +707,12 @@ class Diffraction:
         )
         response_digest = _checksum(energies, factors, *frame_factors.values(), *(() if f0_model is None else f0_model))
         workspace = self.backend_options
+        is_coherence = isinstance(self.experiment.domain, CoherenceDomain)
+        if is_coherence:
+            if self.crystal.cell_A is None:
+                raise ValueError("a statistical domain requires a periodic crystal cell")
+            if workspace["precision"] != "double":
+                raise ValueError("statistical domain calculations require double precision")
         contraction = workspace["contraction"]
         registry = workspace["recipe_registry"]
         scope = None
@@ -672,7 +755,7 @@ class Diffraction:
             self.backend_options["workspace_bytes"], self.backend_options["phase_cache"], geometry_digest,
         )
         reused_phase = not fixed_lab and self._cached_geometry is not None and self._cached_geometry[0] == key
-        if fixed_lab:
+        if fixed_lab or is_coherence:
             phases = None
         elif reused_phase:
             phases = self._cached_geometry[1]
@@ -702,10 +785,7 @@ class Diffraction:
             "texture_probability_coverage": self.texture.coverage,
             "texture_sha256": _checksum(self.texture.rotations, self.texture.weights, self.texture.valid),
             "specimen_rotation": None if self.experiment.specimen_rotation is None else self.experiment.specimen_rotation.tolist(),
-            "domain": None if domain is None else {
-                "repeats": domain.repeats.tolist(), "repeat_vectors_A": domain.repeat_vectors_A.tolist(),
-                "origin_A": domain.origin_A.tolist(),
-            },
+            "domain": None if domain is None else domain.provenance(),
             "roll_angles_deg": None if self.experiment.roll_angles_deg is None else self.experiment.roll_angles_deg.tolist(),
             "roll_weights": None if self.experiment.roll_weights is None else self.experiment.roll_weights.tolist(),
             "observable": self.experiment.observable,

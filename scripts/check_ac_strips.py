@@ -14,7 +14,7 @@ import numpy as np
 
 from NRSS_XRD import (
     Beam, DetectorPanel, DetectorResponse, LayeredPowder, LayeredScattering, OOPConvergence, OOPConvergenceError,
-    RadialAperture, ScatteringRegion, Texture,
+    RadialAperture, ScatteringRegion, Texture, layered_depth_powder,
 )
 from NRSS_XRD.conventions import wavelength_A
 from NRSS_XRD.instrument import apply_scan_response
@@ -101,7 +101,7 @@ def inputs(model, pole_block, workspace):
                 beam=model["beam"], pole_block=pole_block, workspace=workspace)
 
 
-def depth_mixture(model, rays, rule, backend, mode, slot):
+def depth_mixture(model, rays, rule, backend, mode, slot, *, method=None):
     """Share the path contraction across translated grains in one homogeneous film."""
     region = model["regions"][mode, 1, slot]
     reference_depth = -region.origin_A[2]
@@ -109,6 +109,12 @@ def depth_mixture(model, rays, rule, backend, mode, slot):
     stack, beam = model["stack"], model["beam"]
     plan = LayeredScattering(stack, model["energies"][slot], beam.k_in, rays, backend=backend,
                              trial_workspace_bytes=model["workspace"])
+    if method is not None:
+        _, mixture, diagnostics = layered_depth_powder(
+            plan, region, rule, DEPTHS, DEPTH_WEIGHTS, fields=beam.fields([0.]),
+            pole_block=model["pole_block"], method=method,
+        )
+        return mixture, diagnostics
     weights = rule.density_weights([16.], [0.], [0.])[0]
     basis = plan.incoming_basis
     fields = beam.fields([0.]) @ basis.T
@@ -311,7 +317,8 @@ def tile(indices):
                     total += mass*value
                     work.append(dict(mode=mode, slot=slot, depth=depth, diagnostics=diag))
             else:
-                total, diag = depth_mixture(model, rays, rules[mode], args.backend, mode, slot)
+                total, diag = depth_mixture(model, rays, rules[mode], args.backend, mode, slot,
+                                            method=getattr(args, "pose_method", None))
                 work.append(dict(mode=mode, slot=slot, diagnostics=diag))
             result[mode, slot] = total
     tmp = receipt.with_suffix(".tmp.npz")
@@ -420,6 +427,7 @@ def main():
     ap.add_argument("--pilot", action="store_true")
     ap.add_argument("--aperture-probe", action="store_true")
     ap.add_argument("--challenge-tiles", action="store_true")
+    ap.add_argument("--pose-method", choices=("dense_reference", "pose_reuse", "sparse_harmonics", "joint_strip"))
     args = ap.parse_args()
     if args.backend == "cupy" and args.workers != 1:
         ap.error("use one process per visible CUDA device")

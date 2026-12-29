@@ -7,6 +7,7 @@ import warnings
 import numpy as np
 
 from .aperture import PanelAperture
+from .coherence_window import CoherenceDomain, UnsupportedCoherenceModelError
 from .conventions import frozen, real_array, reciprocal_A, unit_vector
 from .domains import FiniteDomain
 from .isolated_lines import IsolatedLines
@@ -101,7 +102,7 @@ class Experiment:
     panel: object | None = None
     roi: np.ndarray | None = None
     specimen_rotation: np.ndarray | None = None
-    domain: FiniteDomain | None = None
+    domain: FiniteDomain | CoherenceDomain | None = None
     analyzer_basis: str | np.ndarray | None = None
     friedel_weight: float | None | Literal["auto"] = "auto"
     powder_grid: PowderGrid | None = None
@@ -130,8 +131,11 @@ class Experiment:
             raise ValueError("roll_method must be explicit, harmonic or auto")
         if self.observable != "track_bragg" and (self.roll_angles_deg is not None or self.roll_weights is not None or self.roll_method != "explicit"):
             raise ValueError("roll quadrature requires a tracked reflection")
-        if self.domain is not None and not isinstance(self.domain, FiniteDomain):
-            raise TypeError("domain must be a FiniteDomain")
+        if self.domain is not None and not isinstance(self.domain, (FiniteDomain, CoherenceDomain)):
+            raise TypeError("domain must be a FiniteDomain or CoherenceDomain")
+        if isinstance(self.domain, CoherenceDomain) and self.observable not in ("at_q", "structure_factors"):
+            raise UnsupportedCoherenceModelError("use ordered q or hkl for this Born coherence request; "
+                                                 "fixed-stack scans accept a window on ScatteringRegion")
         if self.lines is not None:
             if not isinstance(self.lines, IsolatedLines):
                 raise TypeError("lines must be an IsolatedLines")

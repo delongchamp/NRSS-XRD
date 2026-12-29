@@ -6,7 +6,10 @@ from uuid import UUID
 
 _DEVICE_FORMATS = ("cuda-initial-free-v1", "cuda-initial-free-v2")
 _BATCH_FIELDS = {"ray_block", "trial_workspace_bytes"}
-_FAMILY_TUNING = {family: set() for family in ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "O1", "O2", "O3", "ET")}
+_FAMILY_TUNING = {family: set() for family in (
+    "B", "M", "R", "E", "S", "H", "P172", "P075", "T", "O1", "O2", "O3", "ET",
+    "ANGLE", "SPARSE", "JOINT", "CBOX", "CGAU", "CEXP", "CDWB", "CEDIT", "CMIX",
+)}
 _FAMILY_TUNING.update(I=_BATCH_FIELDS, W=_BATCH_FIELDS)
 
 

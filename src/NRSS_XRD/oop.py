@@ -1,6 +1,7 @@
 """Layered scattering from signed inverse poles and independent specimen spins."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from time import perf_counter
 
 import numpy as np
@@ -8,7 +9,8 @@ from scipy.integrate import quad
 
 from .azimuth import _rotations
 from .backends import resolve_backend
-from .conventions import frozen, real_array
+from .coherence_window import CoherenceDomain
+from .conventions import frozen, real_array, wavelength_A
 from .cuda_memory import cuda_allocation_failure
 from .layered_scattering import (
     LayeredScattering, ScatteringRegion, _array_identity, _attenuated_repeat, _complex_expm1, _surface_basis,
@@ -95,6 +97,7 @@ class OOPConvergence:
     gamma_shift: float = 0.
     spin_shift: float = 0.
     crystal_datum: tuple = (1., 0., 0.)
+    spin_challenge_max_order: int | None = None
 
     def __post_init__(self):
         if (not 0 < self.beta_max_deg <= 180 or len(self.orders) != 3
@@ -102,6 +105,9 @@ class OOPConvergence:
                 or not np.isfinite(self.relative_tolerance) or self.relative_tolerance <= 0
                 or not np.isfinite([self.gamma_shift, self.spin_shift]).all()):
             raise ValueError("give finite angular bounds, shifts, orders and tolerance")
+        if self.spin_challenge_max_order is not None and (
+                type(self.spin_challenge_max_order) is not int or self.spin_challenge_max_order < self.orders[2]+8):
+            raise ValueError("spin_challenge_max_order must accommodate the two basic shifted challenges")
         object.__setattr__(self, "orders", tuple(self.orders))
         object.__setattr__(self, "crystal_datum", tuple(self.crystal_datum))
 
@@ -190,7 +196,90 @@ def _orient(region, rotation):
     )
     object.__setattr__(placed, "rotation", frozen(rotation @ region.rotation))
     object.__setattr__(placed, "domain", region.domain)
+    object.__setattr__(placed, "crystal", region.crystal)
+    object.__setattr__(placed, "window_reference", region.window_reference)
     return placed
+
+
+def _rotating_spread(regions, poles):
+    """Enclose every rotating site, repeat origin and volume corner."""
+    projected = poles[:, :2]
+    lows, highs = [], []
+    for region in regions:
+        sites = region._offsets
+        domain = region.domain
+        if isinstance(domain, CoherenceDomain):
+            sites = region._resolved_window().vertices_A-region.origin_A
+            domain = None
+        offset = np.zeros(3) if domain is None else region.rotation @ domain.origin_A
+        xy = (sites+offset) @ projected.swapaxes(-1, -2)
+        low, high = xy.min(axis=1), xy.max(axis=1)
+        cell = region.uniform_cell
+        if cell is not None:
+            placement = projected @ region.rotation
+            center = placement @ cell.center_A + projected @ offset
+            half = .5*abs(placement @ cell.edges_A).sum(axis=-1)
+            low = np.minimum(low, center-half)
+            high = np.maximum(high, center+half)
+        if domain is not None:
+            ends = ((projected @ region.rotation) @ domain.repeat_vectors_A)*(domain.repeats-1)
+            low += np.minimum(ends, 0.).sum(axis=-1)
+            high += np.maximum(ends, 0.).sum(axis=-1)
+        lows.append(low)
+        highs.append(high)
+    return np.linalg.norm(np.max(highs, axis=0)-np.min(lows, axis=0), axis=-1)
+
+
+def _field_envelope(stack, energy, elevation):
+    upper = []
+    for polar in "sp":
+        mode = stack.solve(energy, elevation, polar)
+        envelope = abs(mode.down)+abs(mode.up)
+        if polar == "p":
+            envelope *= np.hypot(abs(mode.tangential), abs(mode.normal))
+        upper.append(envelope)
+    # Each field starts from its passive anchor. Modulus cannot grow as the
+    # wave travels from that anchor to a supported site or volume element.
+    return np.hypot(*upper)
+
+
+def _spin_coefficient_envelope(stack, energy, beam, rays, regions, transfer):
+    incoming = _field_envelope(stack, energy, np.rad2deg(np.arcsin(-beam[2])))
+    outgoing = _field_envelope(stack, energy, np.rad2deg(np.arcsin(rays[:, 2])))
+    names = tuple(layer.name for layer in stack.layers)
+    amplitude = np.zeros(len(rays))
+    for region in regions:
+        layer = names.index(region.layer)
+        contrast = np.linalg.norm(region._contrast, axis=(-2, -1)) @ region._occupancy
+        elastic = sum((abs(weights) @ region._occupancy) *
+                      abs(atomic_f0(element, transfer)-atomic_f0(element, region._elastic_reference))
+                      for element, weights in region._elastic_terms)
+        total = contrast + np.sqrt(3)*elastic
+        if region.uniform_cell is not None:
+            total *= 2.
+        if isinstance(region.domain, CoherenceDomain):
+            box = region._resolved_window()
+            repeats = np.ceil(box.widths).prod()/np.sqrt(box.expected_cells)
+            if region.window_reference == "uniform":
+                total *= 2
+        else:
+            repeats = 1 if region.domain is None else region.domain.copies
+        amplitude += float(repeats)*total*incoming[layer]*outgoing[:, layer]
+    # Parseval and Cauchy-Schwarz bound the sum of five absolute tensor
+    # amplitude coefficients by sqrt(5) times the uniform amplitude bound.
+    return 5*amplitude**2
+
+
+def _spin_alias_tail(bandwidth, order):
+    tail = np.full_like(bandwidth, np.inf)
+    tail[(bandwidth == 0.) & (order > 4)] = 0.
+    mask = (bandwidth > 0.) & (bandwidth < order-4)
+    width = bandwidth[mask]
+    shift = np.arccosh((order-4)/width)
+    with np.errstate(under="ignore", over="ignore"):
+        exponent = np.sqrt((order-4-width)*(order-4+width))-(order-4)*shift
+        tail[mask] = 2*np.exp(exponent)/(-np.expm1(-order*shift))
+    return tail
 
 
 def _nested_paths(plan, regions, poses, spin):
@@ -210,20 +299,38 @@ def _nested_paths(plan, regions, poses, spin):
     return xp.stack(result)
 
 
-def _repeat_shapes(plan, region, poses, spins, lateral):
+def _normal_slopes(plan, index, *, compact):
+    xp = plan.backend.xp
+    cache = getattr(plan, "_oop_slopes", None)
+    if cache is None:
+        plan._oop_slopes = cache = {}
+    stream = xp.cuda.get_current_stream().ptr if plan.backend.name == "cupy" else None
+    key = index, compact, stream
+    if key not in cache:
+        hi = xp.stack([mode.depth_wave_number_Ainv[..., index] for mode in plan._modes_in])
+        ho = xp.stack([mode.depth_wave_number_Ainv[:, index] for mode in plan._modes_rev], axis=1)
+        limit = float(abs(hi.imag).max())+float(abs(ho.imag).max())
+        if compact and xp.array_equal(hi[0], hi[1]):
+            hi = hi[:1]
+        if compact and xp.array_equal(ho[:, 0], ho[:, 1]):
+            ho = ho[:, :1]
+        sign = xp.asarray([1., -1.])
+        slope = (ho[:, :, None, None, None]*sign[None, None, None, :, None]
+                 + hi[None, None, :, None, None]*sign[None, None, None, None, :])
+        cache[key] = slope, limit
+    return cache[key]
+
+
+def _repeat_shapes(plan, region, poses, spins, lateral, *, compact=False):
     xp = plan.backend.xp
     domain = region.domain
     if domain is None or domain.copies == 1:
         return 1.
     steps = poses @ region.rotation @ domain.repeat_vectors_A
     order = tuple(layer.name for layer in plan.stack.layers).index(region.layer)
-    sign = xp.asarray([1., -1.])
-    hi = xp.stack([mode.depth_wave_number_Ainv[..., order] for mode in plan._modes_in])
-    ho = xp.stack([mode.depth_wave_number_Ainv[:, order] for mode in plan._modes_rev], axis=1)
-    slope = (ho[:, :, None, None, None]*sign[None, None, None, :, None]
-             + hi[None, None, :, None, None]*sign[None, None, None, None, :])
+    slope, limit = _normal_slopes(plan, order, compact=compact)
     ends = -steps[:, 2, :]*(domain.repeats-1)
-    if np.max(abs(ends).sum(axis=-1))*(float(abs(hi.imag).max())+float(abs(ho.imag).max())) > 32:
+    if np.max(abs(ends).sum(axis=-1))*limit > 32:
         return None
     shape = 1.
     for i, count in enumerate(domain.repeats):
@@ -233,6 +340,13 @@ def _repeat_shapes(plan, region, poses, spins, lateral):
         xy = xp.asarray(np.einsum("mij,pj->pmi", spins[:, :2], steps[:, :, i]))
         phase = (xy @ lateral.T)[..., None, None, None, None]
         exponent = -1j*(phase+z)
+        if compact and count <= 8:
+            step = xp.exp(exponent)
+            series = 1+step
+            for _ in range(2, count):
+                series = 1+step*series
+            shape = shape*series
+            continue
         flip = exponent.real > 0
         shape = shape * xp.exp(xp.where(flip, (count-1)*exponent, 0.))
         shape = shape * _attenuated_repeat(xp, xp.where(flip, -exponent, exponent), int(count))
@@ -257,19 +371,45 @@ def _blocked_cell_paths(plan, regions, poses, spin, *, blocked):
     return result.reshape(len(poses), len(spin), *result.shape[1:])
 
 
-def _uniform_pole_paths(plan, region, poses, rotations, lateral):
+def _uniform_bounds(stack, region, poses, *, depth_shift=0.):
+    """Validate all site, repeat and uniform-reference depth extrema per pole."""
+    layers = tuple(layer.name for layer in stack.layers)
+    index = layers.index(region.layer)
+    z = poses[:, 2]
+    local_z = z @ region.rotation
+    cell = region.uniform_cell
+    base = -region.origin_A[2]+depth_shift
+    domain = region.domain
+    if domain is not None:
+        base = base - local_z @ domain.origin_A
+    sites = base + ((-z @ region._offsets.T).T)
+    depth = base - local_z @ cell.center_A
+    extent = abs(local_z @ cell.edges_A).sum(axis=1)/2
+    near = np.minimum(sites.min(axis=0), depth-extent)
+    far = np.maximum(sites.max(axis=0), depth+extent)
+    if domain is not None:
+        ends = -(local_z @ domain.repeat_vectors_A)*(domain.repeats-1)
+        near += np.minimum(ends, 0.).sum(axis=-1)
+        far += np.maximum(ends, 0.).sum(axis=-1)
+    invalid = ~(np.isfinite(near) & np.isfinite(far))
+    if index > 0:
+        invalid |= near < stack.interface_depth_A[index-1]
+    if index < len(layers)-1:
+        invalid |= far > stack.interface_depth_A[index]
+    if invalid.any():
+        pole = np.flatnonzero(invalid)[0]
+        raise ValueError(f"uniform cell or sites extend outside optical layer {region.layer!r} at pole {pole}")
+
+
+def _uniform_pole_paths(plan, region, poses, rotations, lateral, *, prevalidated=False, compact=False):
     """Use fixed-pole field samples and a spin-dependent uniform-cell factor."""
     xp = plan.backend.xp
     cell = region.uniform_cell
     name = region.layer
     index = tuple(layer.name for layer in plan.stack.layers).index(name)
-    for pose in poses:
-        _orient(region, pose)._cell_geometry(plan.stack)
-    sign = xp.asarray([1., -1.])
-    hi = xp.stack([mode.depth_wave_number_Ainv[..., index] for mode in plan._modes_in])
-    ho = xp.stack([mode.depth_wave_number_Ainv[:, index] for mode in plan._modes_rev], axis=1)
-    slope = (ho[:, :, None, None, None]*sign[None, None, None, :, None]
-             + hi[None, None, :, None, None]*sign[None, None, None, None, :])
+    if not prevalidated:
+        _uniform_bounds(plan.stack, region, poses)
+    slope, _ = _normal_slopes(plan, index, compact=compact)
     smallest, greatest = np.linalg.svd(cell.edges_A, compute_uv=False)[[2, 0]]
     # Use the fully anchored site-volume difference for strong attenuation or
     # near-zero momentum, where separate subtraction can lose the signal.
@@ -307,27 +447,54 @@ def _uniform_pole_paths(plan, region, poses, rotations, lateral):
     return factor*background
 
 
-def _blocked_paths(plan, regions, poses, spin, *, harmonic=True):
+def _angular_data(plan, spin, harmonic):
+    xp = plan.backend.xp
+    rotations = _rotations(spin)
+    if not harmonic:
+        return rotations, xp.asarray(rotations), None, None
+    grid = 2*np.pi*np.arange(5)/5
+    modes = np.arange(-2, 3)
+    return (rotations, xp.asarray(_rotations(grid)), xp.asarray(np.exp(-1j*np.outer(grid, modes))/5),
+            xp.asarray(np.exp(1j*np.outer(spin, modes))))
+
+
+@lru_cache(maxsize=1)
+def _cuda_spin_phase_kernel():
+    from cupy import ElementwiseKernel
+
+    return ElementwiseKernel(
+        "raw float64 sites, raw float64 angles, raw float64 rays, int32 nray, int32 nspin, int32 nsite, "
+        "float64 ox, float64 oy", "complex128 phase",
+        """
+        long long group = i / nsite;
+        long long sp = group % nspin;
+        long long ray = (group / nspin) % nray;
+        long long site = (group / ((long long)nspin*nray))*nsite + i % nsite;
+        double x = sites[2*site], y = sites[2*site+1];
+        double c = angles[2*sp], s = angles[2*sp+1];
+        double argument = -((c*x - s*y + ox)*rays[2*ray] + (s*x + c*y + oy)*rays[2*ray+1]);
+        double si, co;
+        sincos(argument, &si, &co);
+        phase = complex<double>(co, si);
+        """,
+        "nrss_xrd_spin_position_phase_f64",
+    )
+
+
+def _blocked_paths(plan, regions, poses, spin, *, harmonic=True, sparse=False, angular=None, prevalidated=False):
     # At fixed outer pole the depths are constant under the inner +Z spin.
     # Five modes describe each rotated site tensor. Its phase is evaluated at
     # every supplied spin, before summing sites and coherent propagation paths.
     xp = plan.backend.xp
     lateral = xp.asarray(plan.q_lab_Ainv[:, :2])
-    rotations = _rotations(spin)
-    if harmonic:
-        grid = 2*np.pi*np.arange(5)/5
-        rotation = xp.asarray(_rotations(grid))
-        modes = np.arange(-2, 3)
-        analysis = xp.asarray(np.exp(-1j*np.outer(grid, modes))/5)
-        synthesis = xp.asarray(np.exp(1j*np.outer(spin, modes)))
-    else:
-        rotation = xp.asarray(rotations)
+    rotations, rotation, analysis, synthesis = _angular_data(plan, spin, harmonic) if angular is None else angular
     paths = None
     cells = any(region.uniform_cell is not None for region in regions)
     for region in regions:
         background = None
         if region.uniform_cell is not None:
-            background = _uniform_pole_paths(plan, region, poses, rotations, lateral)
+            background = _uniform_pole_paths(plan, region, poses, rotations, lateral,
+                                             prevalidated=prevalidated, compact=sparse)
             if background is None:
                 return _blocked_cell_paths(plan, regions, poses, spin, blocked=harmonic)
         counts = (1, 1, 1) if region.domain is None else region.domain.repeats
@@ -346,27 +513,58 @@ def _blocked_paths(plan, regions, poses, spin, *, harmonic=True):
         parent = xp.asarray(poses)[:, None]
         factors = parent @ xp.asarray(region._contrast) @ parent.swapaxes(-1, -2)
         factors *= xp.asarray(region._occupancy)[None, :, None, None]
-        rotated = rotation[None, None] @ factors[:, :, None] @ rotation.swapaxes(-1, -2)[None, None]
-        xy = xp.asarray(np.einsum("mij,psj->pmsi", rotations[:, :2], xyz)+region.origin_A[:2])
-        phase = xp.exp(-1j*(xy @ lateral.T))
-        shape = _repeat_shapes(plan, region, poses, rotations, lateral)
+        native_phase = harmonic and sparse and plan.backend.name == "cupy"
+        if native_phase:
+            dims = len(poses), len(lateral), len(spin), region.motif_size
+            phase_by_ray = _cuda_spin_phase_kernel()(xp.ascontiguousarray(xp.asarray(xyz[..., :2])),
+                xp.ascontiguousarray(xp.asarray(rotations[:, :2, 0])), xp.ascontiguousarray(lateral),
+                *map(np.int32, dims[1:]), *map(float, region.origin_A[:2]), size=int(np.prod(dims))).reshape(dims)
+        else:
+            xy = xp.asarray(np.einsum("mij,psj->pmsi", rotations[:, :2], xyz)+region.origin_A[:2])
+            phase = xp.exp(-1j*(xy @ lateral.T))
+        shape = _repeat_shapes(plan, region, poses, rotations, lateral, compact=sparse)
         if shape is None:
             return _blocked_cell_paths(plan, regions, poses, spin, blocked=harmonic) if cells else None
+        anisotropic = np.flatnonzero(~region._isotropic) if sparse and harmonic else None
+        if anisotropic is not None and len(anisotropic) == region.motif_size:
+            anisotropic = None
+        active = factors if anisotropic is None else factors[:, anisotropic]
+        rotated = rotation[None, None] @ active[:, :, None] @ rotation.swapaxes(-1, -2)[None, None]
         if harmonic:
-            coefficients = xp.einsum("tm,pstij->psmij", analysis, rotated)
-            site = xp.einsum("psrbuq,psnqi,psavi->psnrbauv", reverse, coefficients, incident, optimize=True)
+            coefficients = None if active.shape[1] == 0 else xp.einsum("tm,pstij->psmij", analysis, rotated)
+            if anisotropic is None:
+                site = xp.einsum("psrbuq,psnqi,psavi->psnrbauv", reverse, coefficients, incident, optimize=True)
+                central = site[:, :, 2]
+            else:
+                tensor = factors.copy()
+                scalar = xp.asarray(region._contrast[:, 0, 0]*region._occupancy)
+                tensor[:, region._isotropic] = scalar[None, region._isotropic, None, None]*xp.eye(3)
+                if len(anisotropic):
+                    tensor[:, anisotropic] = coefficients[:, :, 2]
+                central = xp.einsum("psrbuq,psqi,psavi->psrbauv", reverse, tensor, incident, optimize=True)
             if region._elastic_terms:
                 q = np.linalg.norm(plan.q_lab_Ainv, axis=1)
                 isotropic = sum(weight[:, None]*(atomic_f0(element, q)-atomic_f0(element, region._elastic_reference))
                                 for element, weight in region._elastic_terms)
                 overlap = xp.einsum("psrbuq,psavq->psrbauv", reverse, incident, optimize=True)
-                site[:, :, 2] += overlap*xp.asarray(isotropic*region._occupancy[:, None])[None, ..., None, None, None, None]
-            phase_by_ray = xp.ascontiguousarray(phase.transpose(0, 3, 1, 2))
+                central += overlap*xp.asarray(isotropic*region._occupancy[:, None])[None, ..., None, None, None, None]
+            if not native_phase:
+                phase_by_ray = xp.ascontiguousarray(phase.transpose(0, 3, 1, 2))
             current = xp.zeros((len(poses), len(lateral), len(spin), 16), dtype=xp.complex128)
-            for m in range(len(modes)):
-                coefficients = xp.ascontiguousarray(site[:, :, m].transpose(0, 2, 1, 3, 4, 5, 6))
-                path_tile = phase_by_ray @ coefficients.reshape(len(poses), len(lateral), region.motif_size, 16)
-                current += path_tile*synthesis[:, m, None]
+            for m in range(5):
+                phases, source = phase_by_ray, central
+                if m != 2:
+                    if anisotropic is None:
+                        source = site[:, :, m]
+                    elif len(anisotropic):
+                        phases = phase_by_ray[..., anisotropic]
+                        source = xp.einsum("psrbuq,psqi,psavi->psrbauv", reverse[:, anisotropic],
+                                           coefficients[:, :, m], incident[:, anisotropic], optimize=True)
+                    else:
+                        continue
+                ordered = xp.ascontiguousarray(source.transpose(0, 2, 1, 3, 4, 5, 6))
+                current += (phases @ ordered.reshape(len(poses), len(lateral), source.shape[1], 16)
+                            )*synthesis[:, m, None]
             current = current.swapaxes(1, 2).reshape(len(poses), len(spin), len(lateral), 2, 2, 2, 2)
         else:
             current = xp.einsum("psrbuq,psmqi,psavi,pmsr->pmrbauv", reverse, rotated, incident,
@@ -384,19 +582,66 @@ def _blocked_paths(plan, regions, poses, spin, *, harmonic=True):
     return paths
 
 
-def _form(plan, paths, analyzer):
+def _jones(plan, paths, analyzer):
     xp = plan.backend.xp
     jones = paths.sum(axis=(-1, -2))
     if analyzer is not None and not (isinstance(analyzer, str) and analyzer == "surface"):
         projection, _ = outgoing_analyzers(plan.k_in, plan.k_out, analyzer, default="surface")
         rev = xp.asarray(projection @ plan.outgoing_basis.swapaxes(-1, -2))
         jones = xp.einsum("rab,pmrbi->pmrai", rev, jones)
+    return jones
+
+
+def _form(plan, paths, analyzer):
+    xp = plan.backend.xp
+    jones = _jones(plan, paths, analyzer)
     return xp.einsum("pmrai,pmraj->praij", jones.conj(), jones)/paths.shape[1]
 
 
-def _pack_form(xp, forms):
-    return xp.stack([forms[..., 0, 0].real, forms[..., 1, 1].real,
-                     2*forms[..., 0, 1].real, 2*forms[..., 0, 1].imag], axis=-1)
+def _jones_factor(xp, jones):
+    """Compress the spin dimension before forming any squared response."""
+    first, second = jones[..., 0], jones[..., 1]
+    r00 = xp.linalg.norm(first, axis=1)
+    unit = first / xp.where(r00 == 0, 1., r00)[:, None]
+    r01 = (unit.conj()*second).sum(axis=1)
+    residual = second - unit*r01[:, None]
+    # Reorthogonalize once so subtraction of the first direction preserves
+    # the residual vector even when the original columns almost coincide.
+    correction = (unit.conj()*residual).sum(axis=1)
+    r01 += correction
+    r11 = xp.linalg.norm(residual - unit*correction[:, None], axis=1)
+    return xp.stack((r00, r11, r01.real, r01.imag), axis=-1)/np.sqrt(first.shape[1])
+
+
+def _pack_factor(xp, components):
+    r00, r11, real, imag = xp.moveaxis(components, -1, 0)
+    return xp.stack((r00**2, r11**2+real**2+imag**2, 2*r00*real, 2*r00*imag), axis=-1)
+
+
+def _factor_power(xp, components, states):
+    r00, r11, real, imag = xp.moveaxis(components, -1, 0)[..., None, None]
+    first = r00*states[:, 0, :] + (real+1j*imag)*states[:, 1, :]
+    second = r11*states[:, 1, :]
+    return (abs(first)**2+abs(second)**2).sum(axis=-1)
+
+
+def _unstable_power(power, scale):
+    # Reserve a tenth of the 1e-7 channel tolerance for errors from the
+    # order-epsilon subtraction of the Gram terms.
+    return (scale > 0.) & (power <= 1e-6*scale)
+
+
+def _window_pole_grams(plan, regions, poses, spin, analyzer, *, method):
+    """Integrate a Jones second moment at each pose before averaging powers."""
+    xp = plan.backend.xp
+    output = xp.zeros((len(poses), len(plan.valid), 2, 2, 2), dtype=xp.complex128)
+    rotations = _rotations(spin)
+    for index, pose in enumerate(poses):
+        for turn in rotations:
+            placed = tuple(_orient(region, turn @ pose) for region in regions)
+            moments = plan.window_statistics(placed, method=method)
+            output[index] += plan._analyzed_window_gram(moments, analyzer)/len(spin)
+    return output
 
 
 def _project_density(density):
@@ -472,6 +717,12 @@ class LayeredPowder:
             return jones[..., None]*jones[:, None, :].conj()
         return basis @ coherency_matrices(self.beam.k_in, coherency) @ basis.T
 
+    def _incident_modes(self, fields, density):
+        if fields is not None:
+            return (polarization_vectors(self.beam.k_in, fields) @ _surface_basis(self.beam.k_in).T)[..., None]
+        values, vectors = np.linalg.eigh(density)
+        return vectors*np.sqrt(np.maximum(values, 0.))[:, None, :]
+
     def _scope(self, family, rule, weights, density, return_host, *, mode="finite"):
         geometry = dict(energies=_array_identity(self.energies), incidence=_array_identity(self.beam.k_in),
                         rays=_array_identity(self.rays), poles=_array_identity(rule.rotations),
@@ -494,16 +745,24 @@ class LayeredPowder:
                             stable_digest(geometry), stable_digest(dict(layers=response, analyzer=analyzer,
                                 weights=_array_identity(weights), density=_array_identity(density))))
 
-    def _forms(self, rule, recipe):
+    def _forms(self, rule, recipe, *, density=None, modes=None):
         backend = self.backend
         xp = backend.xp
         n = int(self.live.sum())
-        forms = xp.empty((len(rule.poles), len(self.energies), n, 2, 2, 2), dtype=xp.complex128)
+        width = 4 if density is None else len(density)
+        forms = xp.empty((len(rule.poles), len(self.energies), n, 2, width), dtype=xp.float64)
+        rho, states = (None, None) if density is None else (xp.asarray(density), xp.asarray(modes))
         actual, evaluations = recipe, 0
         widths = []
         slots = {}
+        corrections = 0
+        imaginary_peak = 0.
+        signed_minimum = 0.
+        window_methods = {}
         if not n:
-            return forms, "no outgoing support", 0, widths
+            return forms, dict(executed="no outgoing support", ray_pose_evaluations=0, effective_pole_blocks=widths,
+                               imaginary_peak=imaginary_peak, signed_power_min_e2=signed_minimum,
+                               stable_pole_channels=corrections)
         for e, (energy, regions) in enumerate(zip(self.energies, self.regions, strict=True)):
             key = (float(energy), tuple(id(region) for region in regions))
             if key in slots:
@@ -514,6 +773,7 @@ class LayeredPowder:
             plan = LayeredScattering(self.stack, energy, self.beam.k_in, self.rays[self.live], backend=backend.name,
                                      device=backend.device, trial_workspace_bytes=self.workspace_bytes)
             sites = max(r.motif_size for r in regions)
+            windowed = any(isinstance(region.domain, CoherenceDomain) for region in regions)
             per_pole = 16*n*(128*sites + (24+sites)*len(rule.spin_rad))
             if recipe == "oop_nested":
                 per_pole += 16*sites*len(rule.spin_rad)*16
@@ -526,14 +786,53 @@ class LayeredPowder:
             for start in range(0, len(rule.poles), block):
                 piece = slice(start, start+block)
                 poses = rule.rotations[piece]
+                if windowed:
+                    method = "path_overlap" if recipe == "oop_nested" else "path_fast"
+                    gram = _window_pole_grams(plan, regions, poses, rule.spin_rad, self.analyzer, method=method)
+                    if density is None:
+                        # The statistical pair integral is already a second
+                        # moment. Retain its two-state positive factor.
+                        a = xp.sqrt(xp.maximum(0., gram[..., 0, 0].real))
+                        b = gram[..., 0, 1]/xp.where(a > 0., a, 1.)
+                        c = xp.sqrt(xp.maximum(0., gram[..., 1, 1].real-abs(b)**2))
+                        forms[piece, e] = xp.stack((a, c, b.real, b.imag), axis=-1)
+                    else:
+                        raw = xp.einsum("praji,sij->pras", gram, rho, optimize=True)
+                        peak = float(xp.max(abs(raw.real)))
+                        imaginary_peak = max(imaginary_peak, float(xp.max(abs(raw.imag)))/(peak or 1.))
+                        signed_minimum = min(signed_minimum, float(xp.min(raw.real)))
+                        forms[piece, e] = raw.real
+                    count = len(poses)*len(rule.spin_rad)*n
+                    evaluations += count
+                    window_methods[method] = window_methods.get(method, 0)+count
+                    continue
                 paths = (_blocked_paths(plan, regions, poses, rule.spin_rad, harmonic=actual == "oop_blocked")
                          if self.workspace_bytes >= per_pole else None)
                 if paths is None:
                     paths = _nested_paths(plan, regions, poses, rule.spin_rad)
                     actual = "oop_nested"
-                forms[piece, e] = _form(plan, paths, self.analyzer)
+                jones = _jones(plan, paths, self.analyzer)
+                if density is None:
+                    forms[piece, e] = _jones_factor(xp, jones)
+                else:
+                    gram = xp.einsum("pmrai,pmraj->praij", jones.conj(), jones)/len(rule.spin_rad)
+                    raw = xp.einsum("praji,sij->pras", gram, rho, optimize=True)
+                    peak = float(xp.max(abs(raw.real)))
+                    imaginary_peak = max(imaginary_peak, float(xp.max(abs(raw.imag)))/(peak or 1.))
+                    signed_minimum = min(signed_minimum, float(xp.min(raw.real)))
+                    scale = xp.einsum("praji,sij->pras", abs(gram), abs(rho), optimize=True)
+                    unstable = _unstable_power(raw.real, scale)
+                    count = int(xp.count_nonzero(unstable))
+                    if count:
+                        projected = xp.einsum("pmrai,sik->pmrask", jones, states, optimize=True)
+                        stable = (abs(projected)**2).sum(axis=(1, -1))/len(rule.spin_rad)
+                        raw.real[...] = xp.where(unstable, stable, raw.real)
+                        corrections += count
+                    forms[piece, e] = raw.real
                 evaluations += len(poses)*len(rule.spin_rad)*n
-        return forms, actual, evaluations, widths
+        return forms, dict(executed=actual, ray_pose_evaluations=evaluations, effective_pole_blocks=widths,
+                           imaginary_peak=imaginary_peak, signed_power_min_e2=signed_minimum,
+                           stable_pole_channels=corrections, window_path_methods=window_methods)
 
     def _output(self, power, return_host):
         backend = self.backend
@@ -548,6 +847,7 @@ class LayeredPowder:
     def run(self, rule, weights, *, fields=None, coherency=None, recipe="auto", recipe_registry=None, return_host=True):
         """Evaluate finite pole/spin nodes and normalized pole rows from a cold request."""
         density = self._incident(fields, coherency)
+        modes = self._incident_modes(fields, density)
         w = _rows(weights, len(rule.poles))
         backend = self.backend
         xp = backend.xp
@@ -560,20 +860,17 @@ class LayeredPowder:
             if chosen not in ("oop_nested", "oop_blocked"):
                 raise ValueError("unknown one-request powder recipe")
             try:
-                forms, route, evaluated, widths = self._forms(rule, chosen)
+                forms, diagnostics = self._forms(rule, chosen, density=density, modes=modes)
             except Exception as error:
                 if recipe != "auto" or chosen != "oop_blocked" or not cuda_allocation_failure(backend, error):
                     raise
-                route = None
-            if route is None:
-                forms, route, evaluated, widths = self._forms(rule, "oop_nested")
-            raw = xp.einsum("dp,peraji,sij->deras", xp.asarray(w), forms, xp.asarray(density), optimize=True)
-            peak = float(xp.max(abs(raw.real))) if raw.size else 0.
-            imag = float(xp.max(abs(raw.imag)))/(peak or 1.) if raw.size else 0.
-            value = self._output(xp.maximum(raw.real, 0.), return_host)
-            return OOPResult(value, dict(executed=route, ray_pose_evaluations=evaluated, effective_pole_blocks=widths,
-                                         imaginary_peak=imag,
-                                         angular_measure="finite", orientation_mass=w.sum(axis=1).tolist()))
+                diagnostics = None
+            if diagnostics is None:
+                forms, diagnostics = self._forms(rule, "oop_nested", density=density, modes=modes)
+            raw = xp.einsum("dp,peras->deras", xp.asarray(w), forms)
+            value = self._output(xp.maximum(raw, 0.), return_host)
+            diagnostics.update(angular_measure="finite", orientation_mass=w.sum(axis=1).tolist())
+            return OOPResult(value, diagnostics)
 
     def continuous_scope(self, family, convergence, parameters, density, *, return_host=True, rule=None):
         values = _parameters(parameters)
@@ -583,7 +880,93 @@ class LayeredPowder:
         return self._scope(family, rule, _density_rows(rule, values), density, return_host,
                            mode=("continuous", convergence.relative_tolerance, convergence.orders,
                                  convergence.beta_max_deg, convergence.crystal_datum,
-                                 convergence.gamma_shift, convergence.spin_shift, panels, "support-checked-v1"))
+                                 convergence.gamma_shift, convergence.spin_shift, panels,
+                                 convergence.spin_challenge_max_order, "physical-spin-v2"))
+
+    def _spin_certificate(self, rules, convergence):
+        live = self.rays[self.live]
+        shape = (len(self.energies), len(live))
+        norms = np.linalg.norm(live[:, :2]-self.beam.k_in[:2], axis=-1)
+        wave = np.asarray([2*np.pi/wavelength_A(e)*np.sqrt(self.stack.layers[0].permittivity(e)[0].real)
+                           for e in self.energies])
+        bounds = np.zeros((len(rules), *shape))
+        budget = np.zeros_like(bounds)
+        if not len(live):
+            return bounds, budget
+        spans = {}
+        for energy, regions in enumerate(self.regions):
+            key = tuple(map(id, regions))
+            if key not in spans:
+                spans[key] = np.asarray([_rotating_spread(regions, rule.rotations).max() for _, rule in rules])
+            bounds[:, energy] = spans[key][:, None]*wave[energy]*norms
+        for rule_index, (label, rule) in enumerate(rules):
+            order = len(rule.spin_rad)
+            tail = _spin_alias_tail(bounds[rule_index], order)
+            missing = np.argwhere(~np.isfinite(tail))
+            if len(missing):
+                energy, local = missing[0]
+                ray = np.flatnonzero(self.live)[local]
+                raise OOPConvergenceError(
+                    f"{label} uniform spin support exhausted at energy {energy}, ray {ray}; "
+                    f"phase bandwidth {bounds[rule_index, energy, local]:.8g}, "
+                    f"attempted orders {convergence.orders}, spin order {order}; "
+                    "uncertified Fourier tail"
+                )
+            budget[rule_index] = tail
+        for i, (energy, regions) in enumerate(zip(self.energies, self.regions, strict=True)):
+            if budget[:, i].any():
+                transfer = wave[i]*np.linalg.norm(live-self.beam.k_in, axis=-1)
+                coefficients = _spin_coefficient_envelope(
+                    self.stack, energy, self.beam.k_in, live, regions, transfer,
+                )
+                budget[:, i] *= coefficients
+        return bounds, budget
+
+    def _check_spin(self, result, certificate, convergence):
+        bounds, tails = certificate
+        if not self.live.any():
+            return []
+        power = result.power[:, :, self.live]
+        local = power.sum(axis=-2)
+        scale = local.max(axis=(0, 2), keepdims=True)
+        # Use the polarization-pair power for the spin absolute allowance.
+        # Independent cross-channel comparisons still apply to weak powers.
+        allowance = np.minimum(1e-8, min(1e-11, convergence.relative_tolerance)*scale)/4
+        limits = allowance[0, :, 0].min(axis=-1)
+        invalid = (~np.isfinite(tails)) | (tails > limits[None, :, None])
+        misses = np.argwhere(invalid)
+        if len(misses):
+            rule, energy, index = misses[0]
+            ray = np.flatnonzero(self.live)[index]
+            raise OOPConvergenceError(
+                f"uniform spin tail above the absolute budget at challenge {rule}, energy {energy}, ray {ray}; "
+                f"phase bandwidth {bounds[rule, energy, index]:.8g}, attempted orders {convergence.orders}, "
+                f"absolute residual bound {tails[rule, energy, index]:.8g} e²"
+            )
+        return [dict(max_phase_bandwidth=float(width.max()), max_absolute_alias_e2=float(tail.max()))
+                for width, tail in zip(bounds, tails, strict=True)]
+
+    def _continuous_rules(self, convergence, panels):
+        rules = convergence.rules(_panels=panels)
+        certificate = self._spin_certificate(rules, convergence)
+        width = certificate[0][0].max(initial=0.)
+        beta, gamma, spin = convergence.orders
+        if width < .62*(spin-4):
+            return rules, certificate
+        # A nearby periodic grid is not an independent check when many
+        # positional harmonics remain near the Nyquist order of the rule.
+        order = max(spin+17, (5*spin+3)//4)
+        cap = order if convergence.spin_challenge_max_order is None else convergence.spin_challenge_max_order
+        if order > cap:
+            raise OOPConvergenceError(f"wide spin check needs order {order} above caller cap {cap}; "
+                                      f"phase bandwidth {width:.8g}, attempted orders {convergence.orders}")
+        wider = OOPRule.solid_angle(convergence.beta_max_deg, beta, gamma, order,
+                                    crystal_datum=convergence.crystal_datum,
+                                    gamma_shift=convergence.gamma_shift, spin_shift=convergence.spin_shift+.283,
+                                    _panels=panels)
+        bound, residual = self._spin_certificate((("wide_spin", wider),), convergence)
+        return (*rules, ("wide_spin", wider)), (np.concatenate([certificate[0], bound]),
+                                                np.concatenate([certificate[1], residual]))
 
     def run_continuous(self, convergence, parameters, *, fields=None, coherency=None, recipe="auto",
                        recipe_registry=None):
@@ -591,7 +974,7 @@ class LayeredPowder:
         density = self._incident(fields, coherency)
         values = _parameters(parameters)
         panels = convergence._panels(values)
-        rules = convergence.rules(_panels=panels)
+        rules, certificate = self._continuous_rules(convergence, panels)
         moments = _check_support(rules, convergence, values)
         chosen = recipe
         if recipe == "auto":
@@ -613,27 +996,20 @@ class LayeredPowder:
             observations = None
         if observations is None:
             observations = evaluate("oop_nested")
-        return _continuous_result(observations, convergence.relative_tolerance, panels, moments)
+        result = _continuous_result(observations, convergence.relative_tolerance, panels, moments)
+        result.diagnostics["uniform_spin_certificate"] = self._check_spin(result, certificate, convergence)
+        return result
 
     def prepare(self, rule, *, fields=None, coherency=None):
         """Retain the full pole basis for linear edits, optionally at fixed polarization."""
         density = self._incident(fields, coherency) if fields is not None or coherency is not None else None
+        modes = None if density is None else self._incident_modes(fields, density)
         started = perf_counter()
         with self.backend.context():
-            forms, method, pairs, widths = self._forms(rule, "oop_blocked")
-            xp = self.backend.xp
-            hermitian = abs(forms-forms.swapaxes(-1, -2).conj())
-            scale = float(xp.max(abs(forms))) if forms.size else 0.
-            error = float(xp.max(hermitian))/(scale or 1.) if forms.size else 0.
-            if error > 1e-11:
-                raise ArithmeticError("per-pole polarization response is not Hermitian")
-            components = _pack_form(xp, forms)
-            if density is not None:
-                components = components @ xp.asarray(_project_density(density)).T
+            components, diagnostics = self._forms(rule, "oop_blocked", density=density, modes=modes)
             self.backend.synchronize()
-        return PreparedOOPSweep(self, rule, density, components,
-                                dict(preparation_seconds=perf_counter()-started, executed=method,
-                                     ray_pose_evaluations=pairs, effective_pole_blocks=widths, imaginary_peak=error))
+        diagnostics["preparation_seconds"] = perf_counter()-started
+        return PreparedOOPSweep(self, rule, density, components, diagnostics)
 
     def prepare_continuous(self, convergence, *, fields=None, coherency=None, parameters=None):
         """Prepare angular grids, optionally for known continuous density widths.
@@ -681,34 +1057,48 @@ class PreparedOOPSweep:
             if chosen not in (baseline, candidate):
                 raise ValueError("recipe does not implement this prepared powder observable")
             native = xp.asarray(weights)
-            target = None if fixed else xp.asarray(_project_density(density)).T
+            modes = None if fixed else xp.asarray(request._incident_modes(fields, density))
             try:
-                power = self._contract(native, target, chosen)
+                power, corrected, signed = self._contract(native, density, modes, chosen)
             except Exception as error:
                 if recipe != "auto" or chosen != candidate or not cuda_allocation_failure(request.backend, error):
                     raise
                 chosen = baseline
                 power = None
             if power is None:
-                power = self._contract(native, target, chosen)
+                power, corrected, signed = self._contract(native, density, modes, chosen)
             value = request._output(xp.maximum(power, 0.), return_host)
             return OOPResult(value, dict(executed=chosen, ray_pose_evaluations=0,
                                          imaginary_peak=self.diagnostics["imaginary_peak"],
+                                         signed_power_min_e2=min(signed, self.diagnostics["signed_power_min_e2"]),
+                                         stable_output_channels=corrected,
                                          resident_bytes=self.resident_bytes, orientation_mass=weights.sum(axis=1).tolist()))
 
-    def _contract(self, weights, density, recipe):
+    def _contract(self, weights, density, modes, recipe):
         xp = self._request.backend.xp
         data = self._data
         shape = (len(weights), *data.shape[1:-1])
         if recipe == "oop_fixed_retained":
-            return (weights @ data.reshape(len(data), -1)).reshape(*shape, data.shape[-1])
+            return (weights @ data.reshape(len(data), -1)).reshape(*shape, data.shape[-1]), 0, 0.
         if recipe == "oop_power":
-            return xp.einsum("dp,peras->deras", weights, data)
+            return xp.einsum("dp,peras->deras", weights, data), 0, 0.
         if recipe == "oop_multi_retained":
-            projected = data @ density
-            return (weights @ projected.reshape(len(data), -1)).reshape(*shape, density.shape[1])
-        form = (weights @ data.reshape(len(data), -1)).reshape(*shape, 4)
-        return form @ density
+            projected = _factor_power(xp, data, modes)
+            return (weights @ projected.reshape(len(data), -1)).reshape(*shape, len(density)), 0, 0.
+        packed = _pack_factor(xp, data)
+        form = (weights @ packed.reshape(len(data), -1)).reshape(*shape, 4)
+        target = xp.asarray(_project_density(density)).T
+        power = form @ target
+        signed = min(0., float(xp.min(power))) if power.size else 0.
+        # A bound from the diagonal terms also covers cancellation in the
+        # off-diagonal sum over poles, by the Cauchy-Schwarz inequality.
+        scale = 2*(form[..., :2] @ target[:2])
+        unstable = _unstable_power(power, scale)
+        count = int(xp.count_nonzero(unstable))
+        if count:
+            stable, _, _ = self._contract(weights, density, modes, "oop_multi_retained")
+            power = xp.where(unstable, stable, power)
+        return power, count, signed
 
 
 def _parameters(parameters):
@@ -777,6 +1167,9 @@ def _continuous_result(observations, tolerance, panels, moments):
     diagnostics["ray_pose_evaluations"] = sum(result.diagnostics["ray_pose_evaluations"]
                                               for _, result in observations)
     diagnostics["imaginary_peak"] = max(result.diagnostics["imaginary_peak"] for _, result in observations)
+    diagnostics["signed_power_min_e2"] = min(result.diagnostics["signed_power_min_e2"] for _, result in observations)
+    for name in ("stable_pole_channels", "stable_output_channels"):
+        diagnostics[name] = sum(result.diagnostics.get(name, 0) for _, result in observations)
     routes = sorted({result.diagnostics["executed"] for _, result in observations})
     diagnostics["executed"] = routes[0] if len(routes) == 1 else routes
     return OOPResult(observations[0][1].power, diagnostics)
@@ -791,7 +1184,7 @@ class PreparedContinuousOOP:
         self._coherency = None if coherency is None else frozen(np.asarray(coherency))
         values = None if parameters is None else _parameters(parameters)
         self._panels = convergence._panels(values)
-        self._rules = convergence.rules(_panels=self._panels)
+        self._rules, self._spin = request._continuous_rules(convergence, self._panels)
         if values is not None:
             _check_support(self._rules, convergence, values)
         self._sweeps = self._prepare(self._rules)
@@ -816,7 +1209,10 @@ class PreparedContinuousOOP:
         values = _parameters(parameters)
         panels = self._convergence._panels(values)
         rebuild = panels != self._panels
-        rules = self._convergence.rules(_panels=panels) if rebuild else self._rules
+        if rebuild:
+            rules, certificate = self._request._continuous_rules(self._convergence, panels)
+        else:
+            rules, certificate = self._rules, self._spin
         moments = _check_support(rules, self._convergence, values)
         if rebuild:
             for _, sweep in self._sweeps:
@@ -828,6 +1224,7 @@ class PreparedContinuousOOP:
                 self._released = True
                 raise
             self._panels, self._rules = panels, rules
+            self._spin = certificate
         reference = self._sweeps[0][1]
         request = self._request
         fixed = reference._density is not None
@@ -855,6 +1252,11 @@ class PreparedContinuousOOP:
         if observations is None:
             observations = evaluate(baseline)
         result = _continuous_result(observations, self._convergence.relative_tolerance, panels, moments)
+        result.diagnostics["uniform_spin_certificate"] = request._check_spin(result, self._spin, self._convergence)
         result.diagnostics["angular_support_rebuilt"] = rebuild
+        if rebuild:
+            result.diagnostics["ray_pose_evaluations"] += sum(
+                sweep.diagnostics["ray_pose_evaluations"] for _, sweep in self._sweeps
+            )
         result.diagnostics["resident_bytes"] = self.resident_bytes
         return result

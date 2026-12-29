@@ -68,8 +68,9 @@ def freeze(config, mandatory):
         options, env = shard_command(shard)
         command = [*options, str(SCRIPTS/"run_fc_qualification.py"), "freeze", str(manifest),
                    "--backend", shard["backend"], "--mandatory", str(mandatory)]
-        for key in ("packet", "fc", "wheel", "source", "hardening", "release_science"):
-            command.extend(("--"+key.replace("_", "-"), config[key]))
+        for key in ("packet", "fc", "wheel", "source", "hardening", "release_science", "sp2"):
+            if key in config:
+                command.extend(("--"+key.replace("_", "-"), config[key]))
         if shard["backend"] == "cupy":
             command.extend(("--trace-library", config["trace_library"]))
         for nominee in shard["contenders"]:

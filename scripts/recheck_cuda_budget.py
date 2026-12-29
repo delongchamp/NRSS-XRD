@@ -174,7 +174,7 @@ def score(plan, record, rules, *, only=None):
             require(isinstance(plan[key],str) and plan[key] and plan[key]==record[key],"identity "+key)
         if "physical_inputs_sha256" in plan:
             require(re.fullmatch("[a-f0-9]{64}", plan["physical_inputs_sha256"])
-                    and record["physical_inputs_sha256"] == plan["physical_inputs_sha256"], "OOP physical input fingerprint")
+                    and record["physical_inputs_sha256"] == plan["physical_inputs_sha256"], "physical input fingerprint")
         require(contract in ("exact","sampled") and plan["explicit_sampling"] is (contract=="sampled"),"sampling consent")
         require(type(plan["harmonic"]) is bool and plan["candidate"]!=plan["baseline"],"distinct comparison")
     caps=plan["memory_cap"]
@@ -189,10 +189,26 @@ def score(plan, record, rules, *, only=None):
     roles = plan["cases"]
     ordered = plan.get("ordered_cases", list(roles))
     if checking("identity"):
-        families = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3", "ET") if v2 or not cuda else ("I", "W")
+        additional = ("ANGLE", "SPARSE", "JOINT", "CBOX", "CGAU", "CEXP", "CDWB", "CEDIT", "CMIX")
+        legacy = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3", "ET")
+        families = (*legacy, *additional) if v2 or not cuda else ("I", "W")
         require(family in families and len(roles) == 3 and set(roles.values()) == {"primary", "held_out", "sentinel"},
                 "workflow coverage")
         require(len(ordered) == len(roles) and set(ordered) == set(roles), "distinct ordered roles")
+        if family in additional:
+            descriptor = plan["physical_descriptor"]
+            require(fingerprint(descriptor) == plan["physical_inputs_sha256"] and descriptor["family"] == family,
+                    "canonical SP2 physical descriptor")
+            ordered_roles = descriptor["ordered_roles"]
+            reference = descriptor["roles"]
+            require(ordered_roles == ordered and reference.keys() == roles.keys(), "SP2 physical role sequence")
+            digests = {role: fingerprint(reference[role]) for role in ordered}
+            require(len(set(digests.values())) == len(ordered) and digests == plan["role_digests"],
+                    "distinct canonical SP2 roles")
+            for session in record["sessions"]:
+                require(session["cases"].keys() == roles.keys()
+                        and all(session["cases"][role]["role_sha256"] == digests[role] for role in ordered),
+                        "recorded SP2 physical role identities")
     namespace = f"{backend}/{family}/{plan['scope']}/{plan['point_id']}/" if "point_id" in plan else ""
     if checking("memory") and cuda:
         cap = policy["budget_bytes"]

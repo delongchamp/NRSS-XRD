@@ -3,10 +3,12 @@
 from collections import Counter
 from dataclasses import dataclass, field, fields
 from hashlib import sha256
+from itertools import product
 from math import fsum
 
 import numpy as np
 
+from .coherence_window import CoherenceDomain, CoherenceMoments, UnsupportedCoherenceModelError, box_moments
 from .conventions import frozen, real_array, unit_vector, wavelength_A
 from .crystal import Crystal
 from .cuda_memory import working_space
@@ -17,6 +19,7 @@ from .optics import atomic_f0
 from .polarization import analyzer_reference, coherency_matrices, outgoing_analyzers, polarization_vectors, surface_azimuth
 from .qualification import LAYERED_REGISTRY_FORMAT, recipe_scope, selected_layered_recipe, stable_digest
 from .results import DiffractionResult
+from .sp2_dispatch import array_identity, physical_layered, workflow_call
 from .texture import Texture
 
 
@@ -68,12 +71,14 @@ class ScatteringRegion:
     _occupancy: np.ndarray = field(repr=False)
     _elastic_terms: tuple = field(repr=False)
     _elastic_reference: float | None
+    _isotropic: np.ndarray = field(repr=False)
     origin_A: np.ndarray
     rotation: np.ndarray
     crystal: Crystal | None
-    domain: FiniteDomain | None
+    domain: FiniteDomain | CoherenceDomain | None
     motif_contrast: np.ndarray | None
     uniform_cell: UniformCell | None
+    window_reference: str | None
 
     def __init__(self, layer, positions_A, contrast, *, origin_A=(0, 0, 0), rotation=None, occupancy=None,
                  elastic_terms=None, elastic_reference_Ainv=None, uniform_cell=None):
@@ -95,6 +100,7 @@ class ScatteringRegion:
             f = f[:, None, None] * np.eye(3)
         if not np.allclose(f, f.swapaxes(-1, -2), rtol=0, atol=1e-13):
             raise ValueError("site contrast tensors must be symmetric")
+        isotropic = (f == f[:, :1, :1]*np.eye(3)).all(axis=(1, 2))
         terms = tuple((key, frozen(real_array(value, "elastic term"))) for key, value in (elastic_terms or {}).items())
         reference = None
         if terms:
@@ -110,7 +116,10 @@ class ScatteringRegion:
         offsets = frozen(p @ pose.T)
         object.__setattr__(self, "_offsets", offsets)
         object.__setattr__(self, "_positions", frozen(offsets + origin))
-        object.__setattr__(self, "_contrast", frozen(np.asarray(pose @ f @ pose.T, dtype=np.complex128)))
+        rotated = np.asarray(pose @ f @ pose.T, dtype=np.complex128)
+        rotated[isotropic] = f[isotropic]
+        object.__setattr__(self, "_contrast", frozen(rotated))
+        object.__setattr__(self, "_isotropic", frozen(isotropic))
         object.__setattr__(self, "_occupancy", frozen(weights))
         object.__setattr__(self, "_elastic_terms", terms)
         object.__setattr__(self, "_elastic_reference", reference)
@@ -121,28 +130,41 @@ class ScatteringRegion:
         object.__setattr__(self, "domain", None)
         object.__setattr__(self, "motif_contrast", None)
         object.__setattr__(self, "uniform_cell", uniform_cell)
+        object.__setattr__(self, "window_reference", None)
 
     @classmethod
     def from_crystal(cls, layer, crystal, contrast, *, domain=None, origin_A=(0, 0, 0), rotation=None,
-                     elastic_terms=None, elastic_reference_Ainv=None, uniform_cell=None):
+                     elastic_terms=None, elastic_reference_Ainv=None, uniform_cell=None, window_reference=None):
         """Place a motif and any finite repeats as one coherent object in a layer.
 
         The domain origin and repeat vectors rotate with the crystal. Each
         motif contrast and elastic basis use the Crystal site order.
+        For a CoherenceDomain, origin_A specifies the fixed box center.
+        Set window_reference to 'uniform' for a signed mean-density reference.
         """
         if not isinstance(crystal, Crystal):
             raise TypeError("crystal must be a Crystal")
         if np.any(crystal.displacement_A2):
             raise ValueError("static DWBA regions require an explicit atomic motion model for nonzero displacement")
         factors = np.asarray(contrast)
-        if domain is not None and not isinstance(domain, FiniteDomain):
-            raise TypeError("domain must be a FiniteDomain")
+        if domain is not None and not isinstance(domain, (FiniteDomain, CoherenceDomain)):
+            raise TypeError("domain must be a FiniteDomain or CoherenceDomain")
+        if isinstance(domain, CoherenceDomain):
+            if crystal.cell_A is None:
+                raise ValueError("a statistical domain requires a periodic crystal cell")
+            if domain.envelope != "box":
+                raise UnsupportedCoherenceModelError("a smooth bulk correlation needs finite layer support")
+            if uniform_cell is not None or window_reference not in (None, "uniform"):
+                raise ValueError("use window_reference='uniform' for a fixed box reference")
+        elif window_reference is not None:
+            raise ValueError("window_reference requires a CoherenceDomain")
         region = cls(layer, crystal.positions_A, factors, origin_A=origin_A,
                      rotation=rotation, occupancy=crystal.occupancy, elastic_terms=elastic_terms,
                      elastic_reference_Ainv=elastic_reference_Ainv, uniform_cell=uniform_cell)
         object.__setattr__(region, "crystal", crystal)
         object.__setattr__(region, "domain", domain)
         object.__setattr__(region, "motif_contrast", frozen(factors))
+        object.__setattr__(region, "window_reference", window_reference)
         return region
 
     def _response_terms(self, transfer_Ainv):
@@ -159,6 +181,8 @@ class ScatteringRegion:
             for entry in fields(self):
                 object.__setattr__(term, entry.name, getattr(self, entry.name))
             object.__setattr__(term, "_contrast", tensor)
+            if coefficient is not None:
+                object.__setattr__(term, "_isotropic", frozen(np.ones(len(tensor), bool)))
             object.__setattr__(term, "motif_contrast", motif)
             object.__setattr__(term, "_elastic_terms", ())
             object.__setattr__(term, "_elastic_reference", None)
@@ -172,9 +196,16 @@ class ScatteringRegion:
     @property
     def site_count(self):
         """Logical site count after all copies."""
+        if isinstance(self.domain, CoherenceDomain):
+            raise UnsupportedCoherenceModelError("a statistical box has a variable realization site count")
         return self.motif_size * (1 if self.domain is None else self.domain.copies)
 
+    def _resolved_window(self):
+        return self.domain.resolve(self.crystal.cell_A, center_A=self.origin_A, rotation=self.rotation)
+
     def _geometry(self):
+        if isinstance(self.domain, CoherenceDomain):
+            return self._resolved_window().vertices_A, np.eye(3), (1, 1, 1)
         if self.domain is None:
             return self._positions, np.eye(3), (1, 1, 1)
         return (
@@ -257,6 +288,9 @@ class ScatteringRegion:
     def _domain_identity(self):
         if self.domain is None:
             return None
+        if isinstance(self.domain, CoherenceDomain):
+            return (self._resolved_window().provenance(), self.window_reference,
+                    _array_identity(np.remainder(self.crystal.fractional, 1.)))
         return (self.domain.repeats.tolist(), self.domain.repeat_vectors_A.tolist(),
                 self.domain.origin_A.tolist(), self.rotation.tolist())
 
@@ -645,6 +679,8 @@ class LayeredScattering:
         Independent grain or center populations require separate solves.
         """
         regions = _coherent_regions(regions)
+        if any(isinstance(region.domain, CoherenceDomain) for region in regions):
+            return self.window_statistics(regions, return_paths=return_paths)
         recipe = self.recipe
         if recipe == "auto" and self.recipe_registry is not None:
             scope = self.jones_recipe_scope(regions, return_paths=return_paths)
@@ -677,6 +713,158 @@ class LayeredScattering:
                 self.last_stable_regions, self.last_fused_tiles = stable, fused
                 return result
         return self._jones_static(regions, recipe, return_paths)
+
+    def _window_inputs(self, regions, return_paths=False, max_lags=257):
+        return dict(layered=physical_layered(self, [_coherent_regions(regions)]),
+                    return_paths=bool(return_paths), max_lags=max_lags)
+
+    def _window_power_inputs(self, regions, fields, coherency, analyzer_basis, max_lags):
+        return self._window_inputs(regions, max_lags=max_lags) | dict(
+            fields=array_identity(fields), coherency=array_identity(coherency), analyzer=array_identity(analyzer_basis))
+
+    def window_power(self, regions, *, fields=None, coherency=None, analyzer_basis=None, method="auto", max_lags=257,
+                     recipe_registry=None):
+        """Return analyzed per-cell and per-window powers with the signed mean Jones matrix."""
+        regions = _coherent_regions(regions)
+        physical = lambda: self._window_power_inputs(regions, fields, coherency, analyzer_basis, max_lags)
+
+        def execute(route):
+            from dataclasses import replace
+
+            stats = self._window_statistics(regions, route, False, max_lags)
+            raw = self.intensity(replace(stats, per_cell=stats.per_window), fields=fields, coherency=coherency,
+                                 analyzer_basis=analyzer_basis)
+            normalized = raw/stats.diagnostics["expected_cells"]
+            return normalized, raw, stats.mean_amplitude.reshape(-1, 2, 2), stats.diagnostics | {
+                "imaginary_peak": max((tile["max_hermitian_residual_e2"]/max(1., float(abs(normalized).max()))
+                                       for tile in stats.diagnostics.get("tiles", ())), default=0.)}
+
+        return workflow_call("CDWB", self.backend, self.trial_workspace_bytes, physical, method, recipe_registry, execute)
+
+    def window_statistics(self, regions, *, method="auto", return_paths=False, max_lags=257, recipe_registry=None):
+        """Return the mean and second moment of one fixed-layer coherence box.
+
+        The default channels are flattened Jones elements in outgoing,
+        incoming order. The optional path result retains the signed reciprocal
+        and incident mode axes in the same order as the deterministic solver.
+        """
+        regions = _coherent_regions(regions)
+        return workflow_call("CDWB", self.backend, self.trial_workspace_bytes,
+                             lambda: self._window_inputs(regions, return_paths, max_lags), method, recipe_registry,
+                             lambda route: self._window_statistics(regions, route, return_paths, max_lags))
+
+    def _window_statistics(self, regions, method, return_paths, max_lags):
+        if not all(isinstance(region.domain, CoherenceDomain) for region in regions):
+            raise UnsupportedCoherenceModelError("coherent statistical groups must share a registered box")
+        first = regions[0]
+        box = first._resolved_window()
+        expected = box.provenance()
+        if any(r.layer != first.layer or r.window_reference != first.window_reference or
+               r._resolved_window().provenance() != expected for r in regions[1:]):
+            raise UnsupportedCoherenceModelError("coherent statistical regions must share phase, geometry and host")
+        layers = tuple(layer.name for layer in self.stack.layers)
+        if first.layer not in layers:
+            raise ValueError(f"unknown optical layer {first.layer!r}")
+        layer = layers.index(first.layer)
+        vertices = box.vertices_A
+        depths = -vertices[:, 2]
+        interfaces = self.stack.interface_depth_A
+        if ((layer and depths.min() < interfaces[layer-1]) or
+                (layer < len(layers)-1 and depths.max() > interfaces[layer])):
+            index = int(np.argmax(depths) if layer < len(layers)-1 and depths.max() > interfaces[layer]
+                        else np.argmin(depths))
+            raise UnsupportedCoherenceModelError(
+                f"coherence box vertex {index} at depth {depths[index]:.9g} Å crosses layer {first.layer!r}"
+            )
+        if method == "auto":
+            method = "path_overlap"
+        channels = 16 if return_paths else 4
+        site_count = sum(region.motif_size for region in regions)
+        per_ray = 16*site_count*16*(9+channels)
+        width = self.trial_workspace_bytes//per_ray
+        if not width:
+            raise MemoryError(f"statistical DWBA needs {per_ray} bytes for one ray of path coefficients")
+        xp = self.backend.xp
+        with self.backend.context():
+            mean = xp.full((len(self.valid), channels), xp.nan, dtype=xp.complex128)
+            power = xp.full((len(self.valid), channels, channels), xp.nan, dtype=xp.complex128)
+            live = np.flatnonzero(self.valid)
+            diagnostics = expected | dict(executed=method, normalization="per_expected_cell", ray_block=width,
+                                          precision="complex128", layer=first.layer, backend=self.backend.name,
+                                          path_axes=["outgoing", "incoming", "reciprocal", "incident"])
+            for start in range(0, len(live), width):
+                ids = live[start:start+width]
+                plan = self if len(ids) == len(self.valid) else self._with_rays(self.k_out[ids])
+                data, rates = plan._window_paths(regions, box, vertices, depths, layer, return_paths)
+                fractions = np.concatenate([region.crystal.fractional for region in regions])
+                result = box_moments(plan.backend, box, fractions, data, rates, reference=first.window_reference,
+                                     method=method, workspace_bytes=self.trial_workspace_bytes, max_lags=max_lags)
+                mean[ids], power[ids] = result.mean_amplitude, result.per_window
+                diagnostics.setdefault("tiles", []).append(result.diagnostics)
+            self.last_recipe = method if len(live) else "no outgoing support"
+            self.backend.synchronize()
+            return CoherenceMoments(mean, power/box.expected_cells, power, diagnostics)
+
+    def _window_paths(self, regions, box, vertices, depths, layer, return_paths):
+        xp = self.backend.xp
+        channels = 16 if return_paths else 4
+        incoming, reverse = self._fields(regions[0].layer, depths, paths=True)
+        sign = xp.asarray([1., -1.])
+        slope_in = xp.stack([m.depth_wave_number_Ainv[..., layer] for m in self._modes_in])[:, None]*sign
+        slope_out = xp.stack([m.depth_wave_number_Ainv[..., layer] for m in self._modes_rev], axis=1)[..., None]*sign
+        lateral = xp.asarray(self.q_lab_Ainv[:, :2])
+        transfer = np.linalg.norm(self.q_lab_Ainv, axis=-1)
+        lat_by_axis = lateral @ xp.asarray(box.direct_A[:2])
+        lab = xp.asarray(vertices)
+        axis_code = xp.asarray([4, 2, 1])
+        factors = []
+        for region in regions:
+            tensor = xp.asarray(region._contrast)[None]
+            if region._elastic_terms:
+                scalar = sum(weights[None, :]*(atomic_f0(element, transfer)[:, None]-
+                                               atomic_f0(element, region._elastic_reference))
+                             for element, weights in region._elastic_terms)
+                tensor = tensor + xp.asarray(scalar)[..., None, None]*xp.eye(3)
+            factors.append(xp.broadcast_to(tensor, (len(lateral), *tensor.shape[1:])) *
+                           xp.asarray(region._occupancy)[None, :, None, None])
+        tensor = xp.concatenate(factors, axis=1)
+        rates, coefficients, shared = [], [], {}
+        same_propagation = (bool(xp.array_equal(slope_in[0], slope_in[1])) and
+                            bool(xp.array_equal(slope_out[:, 0], slope_out[:, 1])))
+        ray = xp.arange(len(lateral))
+        for out_pol, in_pol, out_path, in_path in product(range(2), repeat=4):
+            depth = slope_out[:, out_pol, out_path]+slope_in[in_pol, in_path]
+            exponent = -1j*(lat_by_axis+depth[:, None]*xp.asarray(box.direct_A[2]))
+            at = (exponent.real > 0.) @ axis_code
+            rv = reverse[at, ray, out_pol, out_path]
+            iv = incoming[at, in_pol, in_path]
+            if not bool(xp.any(rv)) or not bool(xp.any(iv)):
+                continue
+            values = xp.einsum("rx,rsxy,ry->rs", rv, tensor, iv, optimize=True)
+            values *= xp.exp(-1j*(lateral*lab[at, :2]).sum(axis=-1))[:, None]
+            component = np.ravel_multi_index((out_pol, in_pol, out_path, in_path), (2, 2, 2, 2))
+            if not return_paths:
+                component //= 4
+            key = (out_path, in_path)
+            if same_propagation and key in shared:
+                coefficients[shared[key]][..., component] = values
+                continue
+            shared[key] = len(rates)
+            plane = xp.zeros((*values.shape, channels), dtype=xp.complex128)
+            plane[..., component] = values
+            rates.append(exponent)
+            coefficients.append(plane)
+        if not coefficients:
+            return (xp.zeros((len(ray), 1, tensor.shape[1], channels), dtype=xp.complex128),
+                    xp.zeros((len(ray), 1, 3), dtype=xp.complex128))
+        return xp.stack(coefficients, axis=1), xp.stack(rates, axis=1)
+
+    def _analyzed_window_gram(self, moments, analyzer_basis):
+        xp = self.backend.xp
+        target, _ = outgoing_analyzers(self.k_in, self.k_out, analyzer_basis, default="surface")
+        analyzer = xp.asarray(target @ self.outgoing_basis.swapaxes(-1, -2))
+        basis = moments.per_cell.reshape(-1, 2, 2, 2, 2)
+        return xp.einsum("rao,roibj,rab->raji", analyzer, basis, analyzer.conj(), optimize=True)
 
     def _jones_static(self, regions, recipe, return_paths):
         with self.backend.context():
@@ -765,6 +953,22 @@ class LayeredScattering:
             raise ValueError("provide exactly one of fields or coherency")
         with self.backend.context():
             xp = self.backend.xp
+            if isinstance(jones, CoherenceMoments):
+                if jones.per_cell.shape != (len(self.valid), 4, 4):
+                    raise ValueError("statistical intensity requires the coherent sum of signed paths")
+                if fields is not None:
+                    vectors = polarization_vectors(self.k_in, fields) @ self.incoming_basis.T
+                    modes = vectors[..., None]
+                else:
+                    density = self.incoming_basis @ coherency_matrices(self.k_in, coherency) @ self.incoming_basis.T
+                    values, vectors = np.linalg.eigh(density)
+                    modes = vectors*np.sqrt(np.maximum(0., values))[:, None, :]
+                requested, _ = outgoing_analyzers(self.k_in, self.k_out, selection, default="surface")
+                analyzer = xp.asarray(requested @ self.outgoing_basis.swapaxes(-1, -2))
+                contraction = xp.einsum("rao,sik->raskoi", analyzer, xp.asarray(modes))
+                contraction = contraction.reshape(*contraction.shape[:-2], 4)
+                return xp.einsum("rasku,ruv,raskv->ras", contraction, jones.per_cell, contraction.conj(),
+                                 optimize=True).real
             jones = xp.asarray(jones)
             if jones.shape != (len(self.valid), 2, 2):
                 raise ValueError("Jones array must have shape (ray, analyzer, incoming)")
@@ -779,7 +983,8 @@ class LayeredScattering:
             polarizations = basis @ density @ basis.T
             return xp.einsum("rbi,cij,rbj->rbc", jones, polarizations, jones.conj()).real
 
-    def population(self, members, *, weights=None, fields=None, coherency=None, analyzer_basis=None):
+    def population(self, members, *, weights=None, fields=None, coherency=None, analyzer_basis=None,
+                   window_method="auto"):
         """Average intensities over independent groups of explicitly placed coherent regions."""
         members = tuple(members)
         probability, _ = probabilities(weights, len(members))
@@ -788,13 +993,63 @@ class LayeredScattering:
         with self.backend.context():
             for group, mass in zip(members, probability, strict=True):
                 if mass > 0:
+                    regions = _coherent_regions(group)
+                    if any(isinstance(region.domain, CoherenceDomain) for region in regions):
+                        response = self.window_statistics(regions, method=window_method)
+                    else:
+                        response = self.jones(regions)
                     term = mass * self.intensity(
-                        self.jones(group), fields=fields, coherency=coherency, analyzer_basis=analyzer_basis,
+                        response, fields=fields, coherency=coherency, analyzer_basis=analyzer_basis,
                     )
                     out = term if out is None else out + term
                 route = self.last_recipe
                 self.population_recipes[route] = self.population_recipes.get(route, 0) + 1
         return out
+
+    def _termination_inputs(self, groups, mixtures, fields, coherency, analyzer_basis):
+        return dict(layered=physical_layered(self, groups), mixtures=array_identity(mixtures),
+                    fields=array_identity(fields), coherency=array_identity(coherency),
+                    analyzer=array_identity(analyzer_basis))
+
+    def termination_mixture(self, members, mixtures, *, fields=None, coherency=None, analyzer_basis=None,
+                            method="auto", recipe_registry=None):
+        """Return independent finite-cut powers and normalized mixtures of them."""
+        groups = tuple(_coherent_regions(group) for group in members)
+        physical = lambda: self._termination_inputs(groups, mixtures, fields, coherency, analyzer_basis)
+        return workflow_call("CMIX", self.backend, self.trial_workspace_bytes, physical, method, recipe_registry,
+                             lambda route: self._termination_mixture(groups, mixtures, fields, coherency,
+                                                                    analyzer_basis, route))
+
+    def _termination_mixture(self, groups, mixtures, fields, coherency, analyzer_basis, method):
+        if method not in ("termination_loop", "termination_batch"):
+            raise ValueError("unknown termination mixture method")
+        if not groups or any(isinstance(region.domain, CoherenceDomain) for group in groups for region in group):
+            raise ValueError("termination mixtures require explicit deterministic groups")
+        weights = np.atleast_2d(real_array(mixtures, "termination mixtures"))
+        if weights.ndim != 2 or weights.shape[1] != len(groups) or not len(weights):
+            raise ValueError("provide one mass per termination in every mixture")
+        mass = np.stack([probabilities(row, len(groups))[0] for row in weights])
+        xp = self.backend.xp
+        with self.backend.context():
+            if method == "termination_loop":
+                values = [self.jones(group) for group in groups]
+            else:
+                from .experiments import Beam
+                from .spectral_batch import SpectralBatch
+
+                if not self.valid.all():
+                    raise ValueError("termination batching needs supported outgoing rays")
+                beam = Beam(self.k_in, fields=fields, coherency=coherency)
+                batch = SpectralBatch(self.backend, self.stack, [self.energy_eV], [self.k_in], [groups],
+                                      np.ones(len(groups)), [beam], self.k_out, analyzer_basis,
+                                      pose_block=len(groups), workspace_bytes=self.trial_workspace_bytes)
+                _, paths = batch.evaluate(return_paths=True)
+                values = [paths[entry][0].sum(axis=(-1, -2)) for entry in range(len(groups))]
+            power = xp.stack([self.intensity(jones, fields=fields, coherency=coherency,
+                                            analyzer_basis=analyzer_basis) for jones in values])
+            mixed = xp.einsum("dt,trai->drai", xp.asarray(mass), power)
+            self.backend.synchronize()
+            return power, mixed, dict(executed=method, normalized_weights=mass.tolist(), imaginary_peak=0.)
 
     def jones_momentum(self, region):
         """Return four coherent paths using each path's complex depth momentum.

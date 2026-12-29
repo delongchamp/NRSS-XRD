@@ -7,6 +7,7 @@ __version__ = version("NRSS-XRD")
 from .backends import available_backends, get_backend_info, known_backends
 from .aperture import PanelAperture
 from .coherence import GaussianCoherence, binary_occupation_intensity, partially_coherent_intensity
+from .coherence_window import CoherenceConvergenceError, CoherenceDomain, CoherenceMoments, UnsupportedCoherenceModelError
 from .diffraction import (
     Beam,
     Crystal,
@@ -23,6 +24,7 @@ from .detector import DetectorPanel, reciprocal_detector
 from .domains import FiniteDomain, PeakProfile
 from .energy import EnergySchedule
 from .ensemble import Ensemble, coherent_sum
+from .finite_texture import layered_chart_powder, layered_depth_powder, layered_pose_paths
 from .frames import ChemicalFrame, bond_frame, dft_axes, euler_zyz, plane_frame, topology_frame
 from .azimuth import AzimuthResult, PreparedAzimuth
 from .azimuth_convergence import AzimuthConvergenceError, PreparedAzimuthQuadrature
@@ -48,6 +50,8 @@ from .results import read_netcdf, read_run_config, select_energy
 from .sweeps import disjoint_mixtures, forward_sweep, sensitivity_rank, weighted_residuals
 from .tensors import combine_tensors, dipole_moment, moment_from_Q, uniaxial_Q
 from .texture import joint_tilt_directions
+from .terminations import ConnectedTermination, layered_termination_series
+from .window_edits import PreparedWindowEdits, WindowEditResult
 
 __all__ = [
     "Beam", "Crystal", "Diffraction", "DiffractionResult", "Experiment", "Material",
@@ -62,11 +66,15 @@ __all__ = [
     "DetectorResponse", "reduce_scan_peak",
     "LayeredPowder", "OOPConvergence", "OOPConvergenceError", "OOPResult", "OOPRule", "PreparedContinuousOOP",
     "PreparedOOPSweep",
+    "layered_chart_powder", "layered_depth_powder", "layered_pose_paths",
     "PixelApertureGeometry", "RadialAperture",
     "AzimuthConvergenceError", "AzimuthResult", "PreparedAzimuth", "PreparedAzimuthQuadrature",
     "LatticeMomentCache", "PathPower", "path_pair_intensity",
     "Ensemble", "coherent_sum",
     "GaussianCoherence", "binary_occupation_intensity", "partially_coherent_intensity",
+    "CoherenceDomain", "CoherenceMoments", "CoherenceConvergenceError", "UnsupportedCoherenceModelError",
+    "ConnectedTermination", "PreparedWindowEdits", "WindowEditResult",
+    "layered_termination_series",
     "MolecularFrame", "read_molecular_frames",
     "disjoint_mixtures", "forward_sweep", "sensitivity_rank", "weighted_residuals",
     "joint_tilt_directions",

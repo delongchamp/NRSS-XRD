@@ -15,7 +15,8 @@ from .qualification import _locked, installed_wheel_digest, package_code_digest,
 from .qualified_recipes import _canonical, _publish, _sync, recover_qualified_recipes, restore_qualified_recipe
 
 
-FAMILIES = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3", "ET")
+SP2_FAMILIES = ("ANGLE", "SPARSE", "JOINT", "CBOX", "CGAU", "CEXP", "CDWB", "CEDIT", "CMIX")
+FAMILIES = ("B", "M", "R", "E", "S", "H", "P172", "P075", "T", "I", "W", "O1", "O2", "O3", "ET", *SP2_FAMILIES)
 SESSION_SEEDS = (672413, 913987)
 ROLES = {"primary", "held_out", "sentinel"}
 

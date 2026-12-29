@@ -10,7 +10,7 @@ from statistics import median
 from .cuda_memory import validate_cuda_budget, validate_cuda_envelope
 from .qualification import stable_digest
 from .qualified_recipes import _valid_digest
-from .qualification_runner import FAMILIES, SESSION_SEEDS, validate_sessions
+from .qualification_runner import FAMILIES, SESSION_SEEDS, SP2_FAMILIES, validate_sessions
 
 
 def paired_statistics(wall_ms):
@@ -153,6 +153,17 @@ def _check_identity(plan, record, rules, ordered):
     if "physical_inputs_sha256" in plan and (not _valid_digest(plan["physical_inputs_sha256"])
             or plan["physical_inputs_sha256"] != record["physical_inputs_sha256"]):
         raise ValueError("physical input digest changed")
+    if plan["family"] in SP2_FAMILIES:
+        descriptor = plan["physical_descriptor"]
+        role_digests = {name: stable_digest(value) for name, value in descriptor["roles"].items()}
+        if (descriptor["family"] != plan["family"] or descriptor["ordered_roles"] != ordered
+                or set(role_digests) != set(ordered) or len(set(role_digests.values())) != len(ordered)
+                or stable_digest(descriptor) != plan["physical_inputs_sha256"]
+                or role_digests != plan["role_digests"]):
+            raise ValueError("SP2 physical inputs or ordered role hashes changed")
+        for session in record["sessions"]:
+            if {name: case["role_sha256"] for name, case in session["cases"].items()} != role_digests:
+                raise ValueError("SP2 measured role digest changed")
 
 
 def _check_execution(plan, record, rules, ordered):

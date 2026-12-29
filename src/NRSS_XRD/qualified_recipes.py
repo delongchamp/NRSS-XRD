@@ -12,7 +12,9 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 _FORMAT = "layered-convergence-1"
 _LAYERED = frozenset({"incident_reuse", "compact", "compact_fused"})
 _RECIPES = _LAYERED | {"matmul", "harmonic", "angular_gram", "compact_batch", "species_broadcast",
-                       "oop_blocked", "oop_power", "oop_gram", "spectral_batch"}
+                       "oop_blocked", "oop_power", "oop_gram", "spectral_batch", "pose_reuse",
+                       "sparse_harmonics", "joint_strip", "box_fast", "gaussian_fast", "exponential_fast",
+                       "path_fast", "window_prepared", "termination_batch"}
 
 
 def _canonical(record):

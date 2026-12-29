@@ -12,7 +12,7 @@ import numpy as np
 
 from NRSS_XRD.backends import resolve_backend
 from NRSS_XRD.qualification import stable_digest
-from NRSS_XRD.qualification_runner import FrozenCampaign, SESSION_SEEDS, paired_order
+from NRSS_XRD.qualification_runner import FrozenCampaign, SESSION_SEEDS, SP2_FAMILIES, paired_order
 from NRSS_XRD.qualified_recipes import stage_qualified_recipes
 from cuda_allocation_trace import DeviceTrace
 from cuda_budget_device import compute_residency, device_memory, trace_charge
@@ -20,11 +20,17 @@ from qualification_cases import comparison
 from qualify_cv import host_peak_rss
 
 
-FAMILIES = ("B", "M", "R", "H", "I", "W", "O1", "O2", "O3", "ET")
+FAMILIES = ("B", "M", "R", "H", "I", "W", "O1", "O2", "O3", "ET", *SP2_FAMILIES)
 ROLES = ("primary", "held_out", "sentinel")
 
 
-def cases(family, backend, packet, cuda_tuning=None, hardening=None, variant=None, pole_widths=None):
+def cases(family, backend, packet, cuda_tuning=None, hardening=None, variant=None, pole_widths=None, sp2=None):
+    if family in SP2_FAMILIES:
+        if sp2 is None:
+            raise ValueError("SP2 workloads require the verified SP2 input packet")
+        from qualification_sp2_cases import comparisons
+
+        return comparisons(family, backend, packet, sp2)
     return {f"{family}-{role}": comparison(family, backend, packet, index, cuda_tuning=cuda_tuning,
                                           hardening=hardening, variant=variant, pole_widths=pole_widths)
             for index, role in enumerate(ROLES)}
@@ -169,6 +175,8 @@ def run_session(args, campaign, plan, comparisons):
         receipt["cases"][name] = dict(warmups=[3, 3], pairs=pairs, skips=[], failures=[],
                                        fallbacks=fallbacks, errors=errors, signed_errors=signed,
                                        workflow_details=workflow_details)
+        if plan["family"] in SP2_FAMILIES:
+            receipt["cases"][name]["role_sha256"] = case.context["role_sha256"]
         print(name, backend, "public median ms", np.median(raw, axis=0), errors, flush=True)
     put(output/"session.json", receipt)
 
@@ -266,6 +274,9 @@ def replay(args, plan, case, policy):
                                         explicit_route=explicit[1], no_registry=no_proof[1],
                                         executed_group_tiles=counters, scientific_errors=metrics, signed_errors=signed,
                                         preparation=result[2].get("preparation"), retained=args.retained,
+                                        **({"physical_inputs_sha256": case.context["physical_inputs_sha256"],
+                                            "role_sha256": case.context["role_sha256"]}
+                                           if plan["family"] in SP2_FAMILIES else {}),
                                         **fallback))
 
 
@@ -373,12 +384,15 @@ def main():
     hardening = campaign.plan.get("hardening")
     recipe_cases = cases(args.family, plan["backend"], Path(campaign.plan["data"]), cuda_tuning=plan.get("cuda_tuning"),
                          hardening=None if hardening is None else Path(hardening), variant=plan.get("variant"),
-                         pole_widths=plan.get("pole_widths"))
+                         pole_widths=plan.get("pole_widths"), sp2=campaign.plan.get("sp2"))
     if "guard_for" in plan:
         recipe_cases = {name: with_fields(case, names=("compact", case.names[1])) for name, case in recipe_cases.items()}
     for name, case in recipe_cases.items():
         if plan["point_scopes"][name] != case.scope or (plan["baseline"], plan["candidate"]) != case.names:
             raise ValueError(f"physical input or recipe definitions changed for {name}")
+        if args.family in SP2_FAMILIES and (case.context["physical_inputs_sha256"] != plan["physical_inputs_sha256"]
+                or case.context["role_sha256"] != plan["role_digests"][name]):
+            raise ValueError(f"resolved scientific inputs changed for {name}")
     args.output.mkdir()
     if args.seed:
         ordered_cases = {name: recipe_cases[name] for name in plan.get("ordered_cases", plan["cases"])}
