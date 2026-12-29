@@ -434,11 +434,21 @@ if __name__=="__main__":
     p.add_argument("rules",type=Path)
     p.add_argument("--all-gates", action="store_true")
     p.add_argument("--arrays", type=Path)
+    p.add_argument("--sp2", type=Path)
+    p.add_argument("--release-science", type=Path)
     args=p.parse_args()
     data=json.loads(args.proof.read_text())
     scorer = adjudicate if args.all_gates else evaluate
     rules = json.loads(args.rules.read_text())
     decision = scorer(data["plan"], data["record"], rules)
+    plan = data["plan"]
+    if "release_science_sha256" in plan or args.sp2 is not None or args.release_science is not None:
+        from sp2_science import sha, verify_science
+
+        require(args.sp2 is not None and args.release_science is not None and args.all_gates,
+                "SP2 proof needs the frozen installed scientific inputs")
+        require(sha(args.release_science) == plan.get("release_science_sha256"), "changed scientific receipt")
+        verify_science(args.release_science,args.sp2,plan["revision"],plan["build"])
     if args.arrays:
         if not args.all_gates:
             p.error("--arrays requires --all-gates")

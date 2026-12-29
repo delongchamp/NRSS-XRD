@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from launch_hardening import sha
+from sp2_science import verify_science
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -20,6 +21,9 @@ def configure(config):
     accepted = json.loads(science.read_bytes())
     if accepted["scientific_acceptance"] != "passed" or accepted["wheel_sha256"] != sha(Path(config["wheel"])):
         raise ValueError("install and verify the exact candidate before freezing timing")
+    if "sp2" in config:
+        revision = subprocess.check_output(["git", "-C", config["source"], "rev-parse", "HEAD"], text=True).strip()
+        verify_science(science, Path(config["sp2"]), revision, accepted["wheel_sha256"])
     primary = {}
     guard = {}
     for shard in config["shards"]:

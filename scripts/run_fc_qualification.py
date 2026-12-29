@@ -17,6 +17,7 @@ from NRSS_XRD.qualified_recipes import publish_qualified_recipe
 from qualify_exact_jones import ARMS, CASES, _case
 from qualify_finite_workflows import FAMILIES as FINITE_WORKFLOWS, ROLES, cases as finite_cases
 from cuda_budget_device import make_budget
+from sp2_science import verify_science
 
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -78,11 +79,21 @@ def _selected_tuning(path, budget, family):
 
 def freeze(args):
     job = args.manifest.resolve().parent
-    job.mkdir()
     backend, e = args.backend, args.packet.resolve()
     fc, wheel, source = args.fc.resolve(), args.wheel.resolve(), args.source.resolve()
     hardening = args.hardening.resolve() if args.hardening else None
     sp2 = args.sp2.resolve() if args.sp2 else None
+    revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    if subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"], text=True).strip():
+        raise ValueError("freeze the committed source")
+    wheel_sha = sha(wheel)
+    science = None
+    science_inputs = []
+    if sp2 is not None:
+        if args.release_science is None:
+            raise ValueError("SP2 qualification requires sealed installed science")
+        science_inputs = verify_science(args.release_science, sp2, revision, wheel_sha)
+        science = sha(args.release_science)
     policy = fc/"inputs/cv/policy/gates.json"
     recorded = _environment(backend)
     budget = make_budget(recorded["CUDA_VISIBLE_DEVICES"], args.cuda_budget_bytes, version=2) if backend == "cupy" else None
@@ -97,9 +108,6 @@ def freeze(args):
         identity["pci"] = cp.cuda.Device(0).pci_bus_id
         identity["default_stream"] = cp.cuda.get_current_stream().ptr
         identity["initial_free_bytes"] = cp.cuda.runtime.memGetInfo()[0]
-    revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
-    if subprocess.check_output(["git", "-C", str(source), "status", "--porcelain"], text=True).strip():
-        raise ValueError("freeze the committed source")
     entries = [wheel, source/"uv.lock", policy, fc/"SHA256SUMS", fc/"policy/recheck.py",
                fc/"inputs/cv/policy/decision.py", e/"SOURCE.sha256"]
     for line in (e/"SOURCE.sha256").read_text().splitlines():
@@ -123,7 +131,7 @@ def freeze(args):
         entries.append(args.mandatory.resolve())
     if sp2 is not None:
         entries.extend((sp2/"SHA256SUMS", sp2/"plans"/"window_workloads.json"))
-    wheel_sha = sha(wheel)
+        entries.extend(science_inputs)
     primary = next(iter(CASES))
     case_scopes = {}
     for name in (CASES if args.qualify_e else ()):
@@ -172,6 +180,8 @@ def freeze(args):
                 contract="exact", harmonic=False, explicit_sampling=False,
                 boundary="prepared path Jones to synchronized host", baseline=ARMS[0], candidate=ARMS[1],
                 cases={name: row[0] for name, row in CASES.items()}, memory_cap=caps)
+    if science is not None:
+        plan["release_science_sha256"] = science
     active = job/"qualified"/wheel_sha/backend/"active.json"
     registry = str(active.relative_to(job))
     activations = ([dict(registry=registry, scope=scope, family="E", point_id="E", score="score-replay-E")]
@@ -349,6 +359,7 @@ def freeze(args):
             stage(item["family"], item["activation"], Path(__file__).name,
                   ("activate", args.manifest.resolve(), "--family", item["family"], "--point", item["point_id"]),
                   ["result/publication.json"], needs=[item["score"], *([item["guard_score"]] if "guard_score" in item else [])])
+    job.mkdir()
     put(args.manifest, dict(format=1, implementation=package_code_digest(), interpreter=sys.executable,
                             revision=revision, tree=tree,
                             wheel_sha256=wheel_sha, inputs=[dict(path=str(x), sha256=sha(x)) for x in dict.fromkeys(entries)],
@@ -435,7 +446,7 @@ def score(args):
     else:
         put(here/"output-arrays.json", output_arrays)
         production = adjudicate_scope(plan, record, get(policy))
-        checker = independent_command(target, policy)
+        checker = independent_command(target, policy, manifest)
     independent = get_independent(checker)
     if (production["decision"] != independent["decision"]
             or production.get("stats") != independent.get("stats")
@@ -454,9 +465,12 @@ def get_independent(command):
     return json.loads(completed.stdout)
 
 
-def independent_command(proof, policy):
-    return [str(SCRIPTS/"recheck_cuda_budget.py"), str(proof), str(policy), "--all-gates",
-            "--arrays", str(proof.parent/"output-arrays.json")]
+def independent_command(proof, policy, manifest):
+    command = [str(SCRIPTS/"recheck_cuda_budget.py"), str(proof), str(policy), "--all-gates",
+               "--arrays", str(proof.parent/"output-arrays.json")]
+    if manifest.plan.get("sp2"):
+        command.extend(("--sp2", manifest.plan["sp2"], "--release-science", manifest.plan["release_science"]))
+    return command
 
 
 def activate(args):
@@ -477,7 +491,7 @@ def activate(args):
     fc = Path(manifest.plan["fc"])
     policy = fc/"inputs/cv/policy/gates.json"
     audited = (score_scope if family == "E" else adjudicate_scope)(plan, record, get(policy))
-    checker = (independent_command(target, policy) if family != "E" else [str(fc/"policy/recheck.py"), str(target)])
+    checker = (independent_command(target, policy, manifest) if family != "E" else [str(fc/"policy/recheck.py"), str(target)])
     checked = get_independent(checker)
     if audited != report["production"] or checked != report["independent"] or audited["decision"] != checked["decision"]:
         raise ValueError("activation requires two consistent adjudications of the exact proof")
@@ -493,7 +507,7 @@ def activate(args):
         if guard["plan"] != guard_plan or guard_plan.get("guard_for") != point_id:
             raise ValueError("compact guard no longer identifies its frozen parent")
         guard_review = adjudicate_scope(guard_plan, guard["record"], get(policy))
-        guard_check = get_independent(independent_command(guard_file, policy))
+        guard_check = get_independent(independent_command(guard_file, policy, manifest))
         if (guard_review != guard_report["production"] or guard_check != guard_report["independent"]
                 or guard_review["decision"] != guard_check["decision"]):
             raise ValueError("compact guard adjudication disagrees")
@@ -507,6 +521,8 @@ def activate(args):
     written = get(gate)
     if written["wheel_sha256"] != plan["build"] or written["scientific_acceptance"] != "passed":
         raise ValueError("publish only a scientifically accepted wheel")
+    if manifest.plan.get("sp2") and sha(gate) != plan.get("release_science_sha256"):
+        raise ValueError("publication requires the SP2 evidence used for the matched timing")
     activation, = [item for item in manifest.plan["activations"] if item.get("point_id", item["family"]) == point_id]
     registry = manifest.root/activation["registry"]
     root_env = os.environ.copy()
