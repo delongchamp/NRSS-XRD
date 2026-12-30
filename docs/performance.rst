@@ -83,3 +83,13 @@ Use ``scripts/launch_hardening.py index`` with the frozen manifest paths to
 bind the shards to one Git tree and wheel. Use its ``resume``, ``audit``
 and ``undo`` commands with that index. ``inspect`` prints the pinned
 interpreter, affinity and private registry paths for user calls.
+
+Private Born profiles
+---------------------
+
+A verified private installation can try a qualified implementation for an
+unforced Born request when its output contract, work shape, backend and live
+memory match the profile. An absent, invalid or inapplicable profile keeps the
+original resolver. Explicit methods and caller registries retain control. Set
+``NRSS_XRD_BORN_AUTO=0`` to disable the private profile. Provenance reports the
+executed route and any allocation retry to the original solver.

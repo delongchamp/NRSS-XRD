@@ -6,6 +6,7 @@ from numbers import Real
 
 import numpy as np
 
+from ._born_dispatch import born_dispatch
 from .backends import resolve_backend
 from .conventions import cell_matrix, complex_expm1, frozen, real_array
 from .polarization import outgoing_analyzers, polarization_vectors
@@ -131,7 +132,7 @@ class CoherenceDomain:
                                  center_A, rotation, reference, medium, route, rtol, atol, workspace_bytes, max_lags))
 
     def _born(self, cell_A, fractional, q_Ainv, factors, center_A, rotation, reference,
-              medium, method, rtol, atol, workspace_bytes, max_lags):
+              medium, method, rtol, atol, workspace_bytes, max_lags, dispatch=None, channels=None):
         q = real_array(q_Ainv, "q_Ainv")
         if q.ndim != 2 or q.shape[1] != 3 or not len(q):
             raise ValueError("q_Ainv must contain ordered Cartesian q rows")
@@ -161,7 +162,7 @@ class CoherenceDomain:
                                method="box_fast" if method == "auto" else method,
                                workspace_bytes=workspace_bytes, max_lags=max_lags)
         return _smooth_moments(medium, self, cell, pose, u, q, x, reference, method,
-                               rtol, atol, workspace_bytes, max_lags)
+                               rtol, atol, workspace_bytes, max_lags, dispatch, channels)
 
     def born_power(self, cell_A, fractional, q_Ainv, factors, *, k_in, k_out, fields, analyzer_basis=None,
                    rotation=None, reference=None, backend="numpy", device=None, method="auto",
@@ -172,17 +173,35 @@ class CoherenceDomain:
         physical = lambda: self._born_power_inputs(cell_A, fractional, q_Ainv, factors, k_in, k_out, fields,
                                                    analyzer_basis, rotation, reference, rtol, atol, max_lags)
 
-        def execute(route):
-            anchors, _ = outgoing_analyzers(k_in, k_out, analyzer_basis, default="surface")
-            incident = polarization_vectors(k_in, fields)
-            project = np.einsum("rai,sj->rasij", anchors, incident).reshape(len(anchors), 2, len(incident), 9)
-            moments = self._born(cell_A, fractional, q_Ainv, factors, center, rotation, reference, medium, route,
-                                 rtol, atol, workspace_bytes, max_lags)
-            normalized, raw, imaginary = self._project(medium, project, moments)
-            return normalized, raw, moments.mean_amplitude, moments.diagnostics | {"imaginary_peak": imaginary}
+        family = BORN_WINDOW_FAMILIES[self.envelope]
+        eligible = (recipe_registry is None and isinstance(reference, str) and reference == "uniform"
+                    and analyzer_basis is None and self.envelope != "box"
+                    and isinstance(rtol, Real) and isinstance(atol, Real) and (rtol, atol) == (1e-11, 1e-13))
+        with born_dispatch(medium, family, method, method, eligible=eligible) as dispatch:
+            def evaluate(route, decision):
+                anchors, _ = outgoing_analyzers(k_in, k_out, analyzer_basis, default="surface")
+                incident = polarization_vectors(k_in, fields)
+                project = np.einsum("rai,sj->rasij", anchors, incident).reshape(len(anchors), 2, len(incident), 9)
+                moments = self._born(cell_A, fractional, q_Ainv, factors, center, rotation, reference, medium, route,
+                                     rtol, atol, workspace_bytes, max_lags, decision, len(incident))
+                normalized, raw, imaginary = self._project(medium, project, moments)
+                diagnostics = moments.diagnostics | {"imaginary_peak": imaginary}
+                if self.envelope != "box":
+                    diagnostics["born_policy"] = dispatch.observed(diagnostics["executed"])
+                    if recipe_registry is not None and method == "auto" and diagnostics["executed"] != f"{self.envelope}_pair":
+                        diagnostics["born_policy"]["source"] = "explicit-registry"
+                return normalized, raw, moments.mean_amplitude, diagnostics
 
-        return workflow_call(BORN_WINDOW_FAMILIES[self.envelope], medium, workspace_bytes, physical, method,
-                             recipe_registry, execute)
+            def execute(route):
+                try:
+                    return evaluate(route, dispatch)
+                except (MemoryError, RuntimeError) as error:
+                    if not dispatch.retry(error):
+                        raise
+                dispatch.check_retry()
+                return evaluate(route, None)
+
+            return workflow_call(family, medium, workspace_bytes, physical, method, recipe_registry, execute)
 
     def _born_power_inputs(self, cell, fractional, q, factors, k_in, k_out, fields, analyzer_basis,
                            rotation, reference, rtol, atol, max_lags):
@@ -653,7 +672,8 @@ def _exponential_plane(xp, delta, frame, coordinate, radius, batch):
     return output
 
 
-def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol, atol, workspace, max_lags):
+def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol, atol, workspace, max_lags,
+                    dispatch=None, channels=None):
     envelope = domain.envelope
     baseline, faster = f"{envelope}_pair", f"{envelope}_fast"
     if method not in ("auto", baseline, faster):
@@ -681,6 +701,11 @@ def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol
     algorithm = "separable" if exact_axes else "direct"
     if isolated:
         algorithm = "finite_plane" if gaussian else "geometric_axis"
+    if dispatch is not None and dispatch.record is not None and max_power and x.shape[-1] == 9 and channels == 3:
+        selected = _choose_smooth(dispatch, algorithm, x, cell, domain, real_frame, max_power, target,
+                                  prefactor, workspace, max_lags, isolated)
+        if selected is not None:
+            chosen = selected
     if chosen == faster and gaussian and not exact_axes and max_power:
         reciprocal = 2*np.pi*np.linalg.inv(cell).T
         spectral_frame = (domain.axes.T*domain.lengths_A[:, None]) @ reciprocal
@@ -746,6 +771,55 @@ def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol
         gram = _hermitian_moment(xp, result, diagnostics, absolute_floor=target)
         medium.synchronize()
         return CoherenceMoments(None, gram, None, diagnostics)
+
+
+def _choose_smooth(dispatch, algorithm, x, cell, domain, frame, power, target, prefactor, workspace, max_lags, isolated):
+    """Classify only bounded shapes whose effective work can be computed before allocation."""
+    gaussian = domain.envelope == "gaussian"
+    cap = max_lags//2
+    rays, sites, tensor = x.shape
+    real_tile = min(sites, max(1, int(np.sqrt(workspace/4096))))
+    try:
+        if gaussian:
+            singular = np.linalg.svd(frame, compute_uv=False)[-1]
+            real_radius, _ = _certified_radius(singular, True, 1., power, target, cap)
+        elif algorithm == "separable":
+            real_radius = 0
+        elif isolated:
+            _, pitch, _, remaining = isolated
+            sigma = np.linalg.svd(remaining, compute_uv=False)[-1] / np.sqrt(2)
+            scale = power * (1+2/np.expm1(pitch)) * (1+2/np.expm1(sigma))
+            scale *= 2/(-np.expm1(-sigma))
+            real_radius = max(0, int(np.ceil((np.log(scale)-np.log(target))/sigma)))
+            if real_radius > cap:
+                return None
+        else:
+            return None
+        tile, radius, work = real_tile, real_radius, algorithm
+        if gaussian and algorithm != "separable":
+            reciprocal = 2*np.pi*np.linalg.inv(cell).T
+            spectral = (domain.axes.T*domain.lengths_A[:, None]) @ reciprocal
+            singular = np.linalg.svd(spectral, compute_uv=False)[-1]
+            radius, _ = _certified_radius(singular, True, .5, power*prefactor, target, cap)
+            tile = max(1, min(256, workspace//(128*sites)))
+            work = "reciprocal"
+    except CoherenceConvergenceError:
+        dispatch.provenance["reason"] = "unsupported-tail"
+        return None
+
+    plan = dict(revision=1, method=f"{domain.envelope}_fast", layout="ray-site-tensor",
+                precision="complex128", output="analyzed-per-cell", rtol=1e-11, atol=1e-13,
+                reference="uniform", workspace=workspace, max_lags=max_lags)
+    bucket = dict(rays=rays, sites=sites, tensor=tensor, channels=3, analyzers=2, frame=algorithm,
+                  work=work, tile=tile, radius=radius, real_tile=real_tile, real_radius=real_radius)
+    # Reserve both routes including operand copies, projections, outputs and overlapping work arrays.
+    fixed = 64*2**20 + 1024*rays*(sites*tensor + tensor**2)
+    incumbent = fixed + 256*real_tile**2*max(8, 2*real_radius+1)
+    if work == "reciprocal":
+        extra = fixed + 256*tile*(sites+tensor)
+    else:
+        extra = fixed + 256*tile**2*max(16, 2*radius+1)
+    return dispatch.choose(plan, bucket, extra=extra, incumbent_extra=incumbent)
 
 
 def _smooth_real(xp, state, sites, frame, coordinate, radius, tile, gaussian, separable, batch, *,

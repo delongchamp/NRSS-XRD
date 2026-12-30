@@ -26,6 +26,7 @@ from .reflections import ReflectionTable
 from .qualification import recipe_scope, selected_contraction, stable_digest
 from .cuda_memory import cuda_allocation_failure
 from .qualified_recipes import read_workflow_recipe
+from ._born_dispatch import born_dispatch
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
 from .tracking import finish_tracking, prepare_tracking, project_tracked
@@ -210,7 +211,14 @@ class PreparedDiffraction:
         backend = self.backend
         xp = backend.xp
         direct = self._direct_inputs
-        with backend.context():
+        requested = self.options["roll_method"]
+        eligible = (self.tracking_geometry is not None and backend.name == "cupy"
+                    and self.options["recipe_registry"] is None and self.options["precision"] == "double"
+                    and self.experiment.domain is None
+                    and not direct.frame_factors and self.factors.ndim == 4
+                    and self.tracking_geometry["fields"] is not None
+                    and np.count_nonzero(self.experiment.roll_weights) > 9)
+        with born_dispatch(backend, "R", requested, "explicit", eligible=eligible) as dispatch, backend.context():
             amplitude = direct_amplitudes(
                 backend, direct.positions, direct.occupancy, direct.displacement,
                 direct.q, direct.factors, self.options["precision"], self.options["workspace_bytes"],
@@ -252,13 +260,14 @@ class PreparedDiffraction:
                     variables[f"F_{frame}"] = (
                         dims + ("cartesian_out", "cartesian_in"), fixed[frame], {"units": "electron"},
                     )
-                requested = self.options["roll_method"]
                 method = requested
                 if method == "auto":
                     method = read_workflow_recipe(
                         self.options["recipe_registry"], self.options["roll_scope"], allowed={"harmonic"},
                         default="explicit", medium=backend, tuning={}, cuda_family="R",
                     )
+                if dispatch.record is not None and method == "explicit":
+                    method = self._scoped_roll(dispatch) or method
                 projection_inputs = (backend, variables["F_crystal"][1], self.tracking_geometry,
                                      self.experiment, self.angles_deg)
                 projection_options = dict(specimen=fixed.get("specimen"), laboratory=fixed.get("lab"))
@@ -273,9 +282,14 @@ class PreparedDiffraction:
                         raise
                     retry = True
                 if retry:
+                    if dispatch.forecast is not None:
+                        dispatch.check_retry()
                     projected, tracked_coordinates = project_tracked(
                         *projection_inputs, **projection_options, roll_method="explicit",
                     )
+                roll_provenance = dispatch.observed(tracked_coordinates["roll_method_used"][1])
+                if requested == "auto" and self.options["recipe_registry"] is not None and method == "harmonic":
+                    roll_provenance.update(source="explicit-registry")
                 variables.update(projected)
                 finish_tracking(xp, variables, tracked_coordinates, self.energies, self.experiment)
             backend.synchronize()
@@ -300,7 +314,24 @@ class PreparedDiffraction:
             )
         metadata = json.loads(self.metadata_json)
         metadata["timings_s"]["solve"] = perf_counter() - started
+        if self.tracking_geometry is not None:
+            metadata["born_policy"] = roll_provenance
         return DiffractionResult(variables, coordinates, json.dumps(metadata, sort_keys=True), backend)
+
+    def _scoped_roll(self, dispatch):
+        geometry = self.tracking_geometry
+        scans, reflections = geometry["live"].shape
+        fields = geometry["fields"].shape
+        plan = dict(revision=1, method="harmonic", precision="complex128",
+                    output="signed-powers-and-mean-jones", layout="scan-reflection-tensor",
+                    nodes=9, workspace=self.options["workspace_bytes"], contraction=self.options["contraction"],
+                    phase_cache=self._phase_cache is not None, paired=self.experiment.friedel_weight is not None)
+        bucket = dict(scans=scans, reflections=reflections, sites=len(self._direct_inputs.positions),
+                      distinct_energies=len(np.unique(self.energies)), fields=list(fields),
+                      active_rolls=int(np.count_nonzero(self.experiment.roll_weights)),
+                      surviving_rays=int(np.count_nonzero(geometry["live"])))
+        extra = 64*2**20 + 2048*scans*reflections*(1+fields[-2])
+        return dispatch.choose(plan, bucket, extra=extra, incumbent_extra=extra)
 
     def _run_coherence(self):
         started = perf_counter()
