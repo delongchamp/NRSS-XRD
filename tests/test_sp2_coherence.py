@@ -38,6 +38,26 @@ def test_overlap_pairs_preserve_signed_exchange(backend):
     np.testing.assert_allclose(arrays[0],arrays[2],rtol=1e-13,atol=5e-14)
 
 
+def test_uniform_box_reference_has_exactly_zero_mean(backend):
+    from NRSS_XRD.coherence_window import box_moments
+
+    widths_nm = (.217, .129, .172)
+    rng = np.random.default_rng(7129)
+    fractional = rng.random((7, 3))
+    values = rng.normal(size=(2, 2, 7, 4)) + 1j*rng.normal(size=(2, 2, 7, 4))
+    rates = .006*rng.normal(size=(2, 2, 3)) + 1j*rng.normal(size=(2, 2, 3))
+    random = CoherenceDomain(widths_nm).resolve(np.eye(3))
+    partially_locked = CoherenceDomain(widths_nm, phase=(None, .3, None)).resolve(np.eye(3))
+
+    def mean(box, reference):
+        result = box_moments(backend, box, fractional, values, rates, reference=reference)
+        return backend.to_host(result.mean_amplitude)
+
+    np.testing.assert_array_equal(mean(random, "uniform"), np.zeros((2, 4)))
+    assert np.linalg.norm(mean(random, None)) > 1.
+    assert np.linalg.norm(mean(partially_locked, "uniform")) > 1e-3
+
+
 def test_projected_whole_repeats_tie_and_metadata():
     a = np.array([[4., 2., 0.], [0., 4., 0.], [0., 0., 3.]])
     domain = FiniteDomain.from_lengths((10., None, 3.), a, counts=(None,2,None), origin_A=(1,2,3))

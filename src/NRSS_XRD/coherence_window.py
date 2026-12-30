@@ -392,8 +392,13 @@ def box_moments(medium, box, fractional, values, rates, *, reference=None, metho
             uniform *= _axis_expectation(xp, None, width, None, a, edge)
             expectation = _axis_expectation(xp, u[:, d], width, locked, a[..., None], edge[..., None])
             moments.append(xp.broadcast_to(expectation, (rays, paths, sites)))
-        mean = xp.einsum("rps,rpsc->rc", moments[0]*moments[1]*moments[2], x)
         ideal = xp.einsum("rp,rpsc->rc", uniform, x)
+        random_axes = [axis for axis, phase in enumerate(box.phase) if phase is None]
+        if isinstance(reference, str) and reference == "uniform" and len(random_axes) == 3:
+            # Uniform registration makes each site's expectation the same as the reference.
+            mean = ideal
+        else:
+            mean = xp.einsum("rps,rpsc->rc", moments[0]*moments[1]*moments[2], x)
         fixed = _reference(xp, reference, ideal, mean)
         shifted = mean+fixed
         if method == "box_explicit":
@@ -412,7 +417,6 @@ def box_moments(medium, box, fractional, values, rates, *, reference=None, metho
                         if fast and p != q:
                             result[ray] += arm.T.conj()
         repaired = 0
-        random_axes = [axis for axis, phase in enumerate(box.phase) if phase is None]
         if method != "box_explicit" and len(random_axes) == 1:
             size = xp.linalg.norm(result, axis=(-2, -1))
             # If the pair sum cancels below its arithmetic conditioning,

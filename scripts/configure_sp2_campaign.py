@@ -78,7 +78,7 @@ def main():
             shard = dict(backend=backend, cpu=int(cpu), interpreter=str(args.build/f"venv-{backend}/bin/python"),
                          manifest=str(root/name/"manifest.json"), contenders=[])
             if device is not None:
-                shard.update(device=device, cupy_cache=str(root/name/"kernel-cache"))
+                shard.update(device=device, cupy_cache=str(root/"cupy-caches"/name))
             shards[name] = shard
             for label, row in rows[index::len(devices)]:
                 family = row["family"]
