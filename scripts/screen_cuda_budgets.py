@@ -1,10 +1,13 @@
 """Screen eligible CUDA workflows over independent device-workspace ranges."""
 
 import argparse
+from hashlib import file_digest
 import json
 from pathlib import Path
 import subprocess
 import sys
+
+import numpy as np
 
 from cuda_allocation_trace import DeviceTrace
 from cuda_budget_device import compute_residency, device_memory, make_budget, trace_charge
@@ -13,14 +16,42 @@ from qualify_cv import host_peak_rss
 
 
 def write(path, value):
+    def json_value(value):
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        raise TypeError(f"Cannot encode {type(value).__name__} in {path}")
+
     with path.open("x") as stream:
-        json.dump(value,stream,indent=2,allow_nan=False)
+        json.dump(value,stream,indent=2,allow_nan=False,default=json_value)
         stream.write("\n")
 
 
-def probe(args):
-    import numpy as np
+def archive_detector_response(report, output):
+    for arm, (_, diagnostic) in enumerate(report["observed"]):
+        if not isinstance(diagnostic, dict) or "response" not in diagnostic:
+            continue
+        receipts = []
+        for label, dataset in zip(("detector", "reduction"), diagnostic["response"], strict=True):
+            filename = output/f"{label}-arm-{arm}.npz"
+            arrays = {}
+            for name, variable in dataset.variables.items():
+                values = np.asarray(variable)
+                if values.dtype.hasobject:
+                    if not all(isinstance(value, str) for value in values.flat):
+                        raise TypeError(f"Invalid detector coordinate dtype for {name}")
+                    values = values.astype(str)
+                arrays[name] = values
+            with filename.open("xb") as stream:
+                np.savez_compressed(stream, **arrays)
+            with filename.open("rb") as stream:
+                digest = file_digest(stream, "sha256").hexdigest()
+            receipts.append(dict(archive=filename.name, sha256=digest, schema=dataset.to_dict(data=False)))
+        diagnostic["response"] = receipts
 
+
+def probe(args):
     initial = device_memory(args.uuid)
     processes = compute_residency(args.uuid)
     tuning = dict(ray_block=args.rays,trial_workspace_bytes=args.workspace) if args.rays is not None else {}
@@ -49,6 +80,7 @@ def probe(args):
         peak["unverified"] = str(error)
     observed, arrays = screen(sample,"cupy",3)
     np.savez_compressed(args.output/"arrays.npz", **arrays)
+    archive_detector_response(observed, args.output)
     write(args.output/"screen.json",dict(tuning=tuning,arm=arm,peak=peak,screen=observed))
 
 
