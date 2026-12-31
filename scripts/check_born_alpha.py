@@ -119,7 +119,9 @@ def main():
             continue
         failure = row["capacity"].get("failure")
         if not failure:
-            raise RuntimeError("Preflight passed. Further measured qualification is required before activation.")
+            # A successful preflight has no authority to publish a recipe.
+            print(json.dumps(dict(stage="preflight", backend=backend, worker=row)), flush=True)
+            continue
         sys.path.insert(0, str(args.packet.resolve() / "tools"))
         from qualify import ARM, save
 

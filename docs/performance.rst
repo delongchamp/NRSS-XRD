@@ -93,3 +93,17 @@ memory match the profile. An absent, invalid or inapplicable profile keeps the
 original resolver. Explicit methods and caller registries retain control. Set
 ``NRSS_XRD_BORN_AUTO=0`` to disable the private profile. Provenance reports the
 executed route and any allocation retry to the original solver.
+
+On Linux, set ``NRSS_XRD_HOST_BUDGET_MIB`` to the worker's total resident-memory
+allocation in MiB. OS free memory, readable cgroup limits and finite process
+address-space headroom constrain additional allocations separately. This
+explicit cap also lets an eligible worker use its allocation when the cgroup
+hierarchy is hidden. CUDA checks its own pre-context device budget and current
+free memory. The Glados profile applies to a single numerical worker pinned
+to one CPU with numerical thread counts set to one. Both the candidate and
+the compatible fallback must fit before the profile can select the candidate.
+
+From the prepared recovery environment, run
+``bash scripts/run_born_recovery.sh /absolute/path/to/recovery-packet`` to
+perform the matched comparisons, profile publication and verified readback
+with the supplied recovery tools.

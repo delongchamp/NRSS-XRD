@@ -266,7 +266,7 @@ class PreparedDiffraction:
                         self.options["recipe_registry"], self.options["roll_scope"], allowed={"harmonic"},
                         default="explicit", medium=backend, tuning={}, cuda_family="R",
                     )
-                if dispatch.record is not None and method == "explicit":
+                if (dispatch.record is not None or dispatch.observer is not None) and method == "explicit":
                     method = self._scoped_roll(dispatch) or method
                 projection_inputs = (backend, variables["F_crystal"][1], self.tracking_geometry,
                                      self.experiment, self.angles_deg)

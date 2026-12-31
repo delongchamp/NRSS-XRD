@@ -1,6 +1,7 @@
 """Resource admission and provenance for the private Born profile."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from uuid import UUID
 import numpy as np
 
 from . import _born_policy as policy
+from ._host_view import available as _available, host_row as _host_row
 from .cuda_memory import cuda_allocation_failure
 
 _THREADS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
@@ -33,7 +35,7 @@ def host_remaining():
     remaining = None
     if limit != resource.RLIM_INFINITY:
         remaining = max(0, limit - _proc_bytes("/proc/self/status", "VmSize"))
-    return policy.host_available(job_remaining=remaining)
+    return _available(remaining)
 
 
 @lru_cache(maxsize=1)
@@ -78,6 +80,38 @@ def _device_baseline():
     return uuid, int(free) * 2**20, int(total) * 2**20
 
 
+@lru_cache(maxsize=4)
+def _initial_device(pid, visible):
+    # Save the initial free-space ceiling only. Live pressure is checked per call.
+    try:
+        policy.need(pid == os.getpid() and visible == os.getenv("CUDA_VISIBLE_DEVICES", ""),
+                    "CUDA baseline identity changed")
+        return _device_baseline()
+    except _RESOURCE_ERRORS:
+        return None
+
+
+def prime_if_profiled():
+    """Capture the assignment before importing CuPy or initializing the CUDA runtime."""
+    profile, _ = _profile()
+    if profile and any(entry["key"].startswith("cupy-") for entry in profile["entries"]):
+        _initial_device(os.getpid(), os.getenv("CUDA_VISIBLE_DEVICES", ""))
+
+
+_OBSERVER = ContextVar("born_cost_observer", default=None)
+
+
+@contextmanager
+def observe_cost():
+    """Collect the genuine cost descriptors without authorizing a solver."""
+    rows = []
+    token = _OBSERVER.set(rows)
+    try:
+        yield rows
+    finally:
+        _OBSERVER.reset(token)
+
+
 def _one_worker():
     policy.need(len(os.sched_getaffinity(0)) == 1 and all(os.getenv(k) == "1" for k in _THREADS),
                 "unmeasured thread configuration")
@@ -114,6 +148,7 @@ class BornDispatch:
         self.backend = backend
         self.key = f"{backend.name}-{family}"
         self.record = None
+        self.observer = None
         self.initial = None
         self.device = None
         self.forecast = None
@@ -127,7 +162,7 @@ class BornDispatch:
         _one_worker()
         free = host_remaining()
         rss = _proc_bytes("/proc/self/smaps_rollup", "Rss")
-        rows = dict(host=dict(initial=self.initial, free=free, current=rss, extra=extra))
+        rows = dict(host=_host_row(initial=self.initial, free=free, current=rss, extra=extra))
         if self.device is not None:
             uuid, initial, total = self.device
             cuda = self.backend.xp.cuda
@@ -152,6 +187,9 @@ class BornDispatch:
         return rows
 
     def choose(self, plan, bucket, *, extra, incumbent_extra):
+        if self.observer is not None:
+            self.observer.append(dict(key=self.key, plan=plan, bucket=bucket,
+                                      extra=int(extra), incumbent_extra=int(incumbent_extra)))
         if self.record is None:
             return None
         self.provenance.update(plan=policy.digest(plan), bucket=policy.digest(bucket))
@@ -207,6 +245,7 @@ def born_dispatch(backend, family, requested, incumbent, *, eligible):
     if not eligible or requested != "auto" or choice.key not in policy.ARM:
         yield choice
         return
+    choice.observer = _OBSERVER.get()
     record, reason = _profile()
     choice.provenance["reason"] = reason
     if not record or not any(entry["key"] == choice.key for entry in record["entries"]):
@@ -230,7 +269,8 @@ def _reserve(choice, record):
         choice.initial = host_remaining()
         policy.allowance(choice.initial)
         if choice.backend.name == "cupy":
-            choice.device = _device_baseline()
+            choice.device = _initial_device(os.getpid(), os.getenv("CUDA_VISIBLE_DEVICES", ""))
+            policy.need(choice.device is not None, "no verified pre-context CUDA baseline")
         choice.record = record
     except _RESOURCE_ERRORS as exc:
         choice.provenance["reason"] = "resource: " + str(exc)

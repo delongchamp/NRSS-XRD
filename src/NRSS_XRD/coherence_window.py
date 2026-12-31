@@ -701,7 +701,7 @@ def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol
     algorithm = "separable" if exact_axes else "direct"
     if isolated:
         algorithm = "finite_plane" if gaussian else "geometric_axis"
-    if dispatch is not None and dispatch.record is not None and max_power and x.shape[-1] == 9 and channels == 3:
+    if dispatch is not None and (dispatch.record is not None or dispatch.observer is not None) and max_power and x.shape[-1] == 9 and channels == 3:
         selected = _choose_smooth(dispatch, algorithm, x, cell, domain, real_frame, max_power, target,
                                   prefactor, workspace, max_lags, isolated)
         if selected is not None:
