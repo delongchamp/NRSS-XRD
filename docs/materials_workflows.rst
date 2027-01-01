@@ -46,7 +46,7 @@ executor. Use a fresh output basename.
   100 expanded sites, S1/C1/C2/C3/C4 as ring parents and .8 ion per cell.
   The notebook adds the ionic IT92 finite-q correction and an assumed
   isotropic host displacement.
-  `Structure <https://api.crossref.org/works/10.1002/anie.201205075>`__ ·
+  `Structure <https://pubmed.ncbi.nlm.nih.gov/23038051/>`__ ·
   `Meli et al. data <https://datadryad.org/dataset/doi:10.5061/dryad.b8gtht7q0>`__.
 * **18** reads ``coordinates/Kayunkid.cif`` from the SI SHELX listing,
   ``coordinates/Dudenko.cif``, and the independently checked geometry
@@ -94,7 +94,7 @@ executor. Use a fresh output basename.
   source settings are 100 atoms per motif, 5 × 2 × 4 whole cells,
   64 spins per pole, 32 Gauss depth nodes, and refinement enabled.
   The source lesson runs in about two minutes on one CPU thread.
-  `Dudenko et al. <https://api.crossref.org/works/10.1002/anie.201205075>`__ ·
+  `Dudenko et al. <https://pubmed.ncbi.nlm.nih.gov/23038051/>`__ ·
   `Freychet et al. (2022), Figure 5 <https://api.crossref.org/works/10.1039/D2MH00244B>`__.
 
 When source artwork is available, stage the matching figure in the
