@@ -1,0 +1,24 @@
+{
+  "input_kind": "synthetic",
+  "label": "Independent synthetic structural and optical fixtures",
+  "sha256": {
+    "coordinates/Dudenko.cif": "1574cb0286b310a21f67ce2db0fa8ba0e6ae87cfbfd64cbd24dc026fea10b8bf",
+    "coordinates/Kayunkid.cif": "f67f47e8660316508fd3ce26ae4650172a42c6c4cf9a5cc056250d1962a11f0a",
+    "coordinates/adjusted_20.cif": "34da18a3de8082be27f25600997113fa6db9debf8ffd7d9d0db0388406674ef9",
+    "coordinates/adjusted_30.cif": "c6e5b35680d5e621d32a9a8031e96b666fc649c618e4b439f39960b461968b8d",
+    "coordinates/rigid_20.cif": "789f994826253a8e4585d7dd4b0999f455422d6146551a1eb34b2f846f999092",
+    "coordinates/rigid_30.cif": "c7ffe492bb35d30d9a271ee34c8c6b0f96f9f1ee34ccf4ca8c8855da7fbae0ee",
+    "data/Fig7_calculated_spot_checks.csv": "7db2f62e77894ec354cc26cca733424c70d04fcc6fd112940f37bce4328e98b5",
+    "data/P3HT_forward_factors.csv": "842c78e980b00964ea7ce9b5278b3434830f2eb19fb70c7a6da29e7601cea28b",
+    "data/S_P3HT_Fig5_anomalous.csv": "b257d7b64ce9a2a8e57f551140fabaa836327446de4059c9ccdc25b30722acf3",
+    "data/experiment.csv": "ea07ad201a1554e636179ed817d127abfd334496824ebc6cd146dbac87a64e37",
+    "data/p3ht.h5": "eef085f862d740dfbcd2588b25b0728973d6d0812e0390763dc410bcb57b98d9",
+    "data/sites.yaml": "17abc26bdc325caea9f1d7c3dc83d965d065d4cbcc46736a3b43b23575dad792",
+    "data/torsion_increments.csv": "4a1c24b5d353299b200e5427c93574115124c5fd3000c013e78c26baca713e90",
+    "figures/contacts.png": "c6dac05f599f6580711f76d520795e3266bdfd4fab66b7372e314a77901f9a2c",
+    "figures/hexyl.png": "9b4d5523cc8b3a5a8741b5dae8f3154646b40d1f0ad821088e864885bd54c215",
+    "figures/packing.png": "9c4ad2fe6adc115d184d8e25b420b3ffea25b2dc9a2fd05daad23a345c688d23",
+    "figures/tensor.png": "eef9842b76308b78f831e7e8a1b49e08466d8de85e9af4a7dd3d3f2c9bebfd8d",
+    "figures/turn.png": "eacd45dc69a4247f111024f8e13037a4ae03ae9b1cb0ae7404941f609e632f08"
+  }
+}

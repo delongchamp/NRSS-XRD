@@ -55,8 +55,9 @@ Lessons 08 and 19 also need the `md` extra. Start with the
 [P3HT backbone tilt tutorial](src/NRSS_XRD/data/tutorials/18-p3ht-backbone-tilt.ipynb)
 to go from a CIF and optical table to signed amplitudes and a spectrum.
 Follow the linked chloride, N2200 snapshot, pgBTTT ensemble or layered film
-lessons for those measurements. The default examples run offline. The
-[materials input guide](docs/materials_workflows.rst) gives local data
-formats and full calculation commands for lessons 17–20.
+lessons for those measurements. The bundled examples and their relative assets run offline on CPU. Lesson 21
+computes a finite-domain grazing-exit strip for two detector pitches.
+The [materials input guide](docs/materials_workflows.rst) describes how to
+run the same lessons with independently supplied source files.
 The [result guide](docs/results.rst) describes dimensions, units and masks.
 See [AGENTS.md](AGENTS.md) for locked test, documentation and tutorial commands.

@@ -2,106 +2,120 @@ Materials workflow inputs
 =========================
 
 Start with :doc:`tutorials` and lesson 18 for a structure-to-spectrum example.
-The five lessons run small offline examples with synthetic input files. The
-local commands below use independently supplied materials data. Keep the
-input and output trees separate from the checkout.
+Lessons 17–21 bundle independent synthetic fixtures in their relative
+``assets/`` directories. The code cells read these files and calculate new
+results on CPU. Figures and observations that depend on source data require
+the corresponding local inputs.
 
-Input conventions
------------------
+Read a CIF with its declared operators and setting. Lessons 17, 18 and 21
+align x with reciprocal (100) and z with [001]. The GRO format uses nm
+and the MD reader returns Å, with direct cell vectors in columns.
+Compute :math:`q=2\pi hA^{-1}` for a row of indices and use
+:math:`\exp(-iq\cdot r)` for each site. Give energies in eV, factors in
+electrons and nonnegative absorptive terms. Site amplitudes use
+:math:`f_1-i f_2`. If the table contains real anomalous corrections, add
+the elastic baseline specified in the lesson before passing total factors.
 
-Read a CIF with its declared operators and unique setting. The example
-uses reciprocal (100) for Cartesian x and direct [001] for z. Use
-``Crystal.from_file`` for GRO snapshots with the molecular extra installed.
-The GRO format uses nm, and the reader returns Å with direct cell vectors
-in columns. Check species against the topology or atom names.
-Compute the scattering vector as :math:`q=2\pi hA^{-1}` for row indices and
-use :math:`\exp(-iq\cdot r)` for the site phases.
+Run with local source inputs
+----------------------------
 
-The notebook CSV has ``energy_eV`` and paired columns for each named axis
-such as ``x_f1,x_f2,y_f1,y_f2,z_f1,z_f2``. Use strictly increasing energies,
-electron units and nonnegative absorptive f2. The complex factor is
-:math:`f_1-i f_2`. An anomalous correction requires a matching elastic
-factor before use as a total. The source tilt donor uses 16 plus the
-sulfur real correction. No additional finite-q correction is applied in
-the paper-style projection. Interpolation stops at the input limits.
-CIF parent labels specify which tensors are rotated. Rerun the signed
-projection and inspect the raw pre-edge reference after replacing a file.
+Use Python 3.12 and the ``tutorials`` extra. Install ``md`` as well for lesson
+19. Copy the notebooks as described in :doc:`tutorials`, then replace the
+entire ``assets/NN/`` directory for the selected case in your working copy.
+Keep the relative names, column schemas and pre-edge and scan conventions
+shown in the notebook. Set the corresponding values in ``settings.json``
+or in the structured manifest for 18. Hash each staged input, including
+settings and any linked figure, into ``manifest.json``. Lessons 17 and
+19–21 use a JSON mapping from relative path to SHA-256. Lesson 18 nests
+this mapping under ``sha256`` and includes a description in ``label``.
 
-Local material calculations
----------------------------
-
-From a checkout with the tutorial and molecular extras installed, run the
-case-specific selector with a local donor root and a new output directory.
-
-.. code-block:: bash
-
-   uv run --no-sync python scripts/regenerate_materials_tutorials.py 18 /path/to/inputs /path/to/results-18
-
-Use each selector with these relative files, preserving table headers.
-
-* **17** uses ``P3HT_McNeill/P3HT_Dudenko.cif`` and
-  ``pgBTTT_GIRXRD/inputs/Cl-_f1_f2.xlsx`` (sheet Cl-, energy and total forward
-  f1 and f2 in A:C). The reconstruction adds the Gemmi ionic IT92
-  q-dependent difference to the tabulated Cl proxy. The host uses neutral
-  IT92, Cromer–Liberman corrections and an assumed isotropic 0.08 Å² host
-  displacement. The output includes signed and shared-reference slab-corrected
-  powers. Use both positive and negative orders in an asymmetric-site check.
-  `Dudenko et al. (2012) <https://api.crossref.org/works/10.1002/anie.201205075>`__ and
-  `Meli et al. data <https://datadryad.org/dataset/doi:10.5061/dryad.b8gtht7q0>`__.
-* **18** uses ``P3HT_Tilt_Controls/coordinates/Kayunkid.cif`` and the
-  corresponding ``rigid_20.cif``, ``adjusted_20.cif``, ``rigid_30.cif`` and
-  ``adjusted_30.cif``. The ``data`` subdirectory contains
-  ``P3HT_forward_factors.csv`` (energy, pairs for x/y/z then C/H total
-  factors) and the named ``principal`` responses in ``p3ht.h5``. Supply
-  ``P3HT_Dudenko.cif``, ``S_P3HT_Fig5_anomalous.csv`` and
-  ``Fig7_calculated_spot_checks.csv`` under ``P3HT_McNeill``.
-  The latter has energy and the digitized calculated values for 0°, 30°
-  and 40° with unreadable entries missing. Keep Figure 6/7 observations on
-  their independent original scales before deriving ratios.
-  `Kayunkid et al. SI deposit record <https://api.figshare.com/v2/articles/2762989>`__ and
-  `Freychet et al. (2022), Figures 5–7 <https://api.crossref.org/works/10.1039/D2MH00244B>`__.
-* **19** uses one each of ``N2200/paper/*_anti.gro`` and
-  ``N2200/paper/*_syn.gro``. In ``N2200/calc/optics.csv``, give energy,
-  the sulfur anomalous and absorptive pairs along u/v/w, then C/H/N/O
-  total pairs. In ``N2200/calc/points.csv``, give energy and parallel/
-  perpendicular values in that order for the two reflections. The local
-  generator computes all four signed tensors in blocks. The sector and
-  observed-data scales are set independently by each reflection's
-  pre-edge mean. Use actual observed energies for residuals.
-  `Freychet et al. (2021), Figures 2–3 <https://pubmed.ncbi.nlm.nih.gov/33844538/>`__
-  and `Karunasena et al. data <https://api.datacite.org/dois/10.5281/zenodo.14047170>`__.
-* **20** uses both single-sheet XLSX tables and all P1 CIFs under
-  ``pgBTTT_GIRXRD/inputs``. ``tables/factors.csv`` specifies ion, request_eV,
-  table_eV, f1, f2, excel_row, workbook and sheet. The row selections are
-  validated against the workbook. ``tables/structures.csv`` gives ion, state,
-  seed, tilt_degrees, file, atoms and sha256 for each CIF. The exact source
-  conventions use six states named end025 through end150. The exports preserve
-  repeated donor energies and normalize after averaging across seeds.
-  `Meli et al. data <https://datadryad.org/dataset/doi:10.5061/dryad.b8gtht7q0>`__.
-
-P3HT film feasibility
----------------------
-
-Use the local Dudenko CIF and the same total forward factor table as lesson
-18. The GPU extra supplies CuPy. On an allocated CUDA device use
+A copied lesson is a writable working document. Start its kernel in the
+notebook directory or run it with the tutorial environment's command-line
+executor. Use a fresh output basename.
 
 .. code-block:: bash
 
-   uv run --no-sync python scripts/regenerate_p3ht_dwba.py /path/to/inputs /path/to/feasibility
-   uv run --no-sync python scripts/regenerate_p3ht_dwba.py --controls /path/to/inputs /path/to/controls
-   uv run --no-sync python scripts/regenerate_p3ht_dwba.py --convergence /path/to/inputs /path/to/convergence
+   jupyter execute --timeout=600 --output='{notebook_name}-executed' 18-p3ht-backbone-tilt.ipynb
 
-The controls also read the independent optics and sulfur angular trace
-under ``P3HT_Yoneda_test``. The feasibility run compares CuPy and NumPy
-over small critical-angle and wide-angle patches at both pitches. The
-controls check matched vacuum, Beer–Lambert, a deterministic film and the
-reciprocal probe. The lesson runs an offline synthetic CPU calculation.
-Detector-scale random-phase convergence and the production cube remain open.
+* **17** uses ``cell.cif`` from model 2 of Dudenko et al., SI section 5.
+  Export the fractional sites and listed symmetry, using unit occupancies
+  and no source displacements. ``chloride.xlsx`` is the single worksheet
+  ``Cl-`` with energy, total forward f1 and f2 in A:C. The Meli et al.
+  pgBTTT donor supplies the illustrative chloride correction. The loaded
+  P3HT model is an independent calculation. For the source motif, specify
+  100 expanded sites, S1/C1/C2/C3/C4 as ring parents and .8 ion per cell.
+  The notebook adds the ionic IT92 finite-q correction and an assumed
+  isotropic host displacement.
+  `Structure <https://doi.org/10.1002/anie.201205075>`__ ·
+  `Meli et al. data <https://doi.org/10.5061/dryad.b8gtht7q0>`__.
+* **18** reads ``coordinates/Kayunkid.cif`` from the SI SHELX listing,
+  ``coordinates/Dudenko.cif``, and the independently checked geometry
+  endpoints ``rigid_20.cif``, ``adjusted_20.cif``, ``rigid_30.cif`` and
+  ``adjusted_30.cif`` in the same directory. Preserve the parent site order,
+  pivot, space-group operations and 25-site asymmetry assumed in the torsion
+  section. The ``data/`` directory contains ``S_P3HT_Fig5_anomalous.csv``
+  with anomalous and absorptive pairs for x/y/z and
+  ``P3HT_forward_factors.csv`` with the matching total pairs for S x/y/z
+  and C/H. Digitize the calculated 0°, 30° and 40° markers on the left scale
+  of Figure 7 for ``Fig7_calculated_spot_checks.csv``, preserving unreadable
+  entries as missing. For ``experiment.csv`` use the right scale of Figure
+  7 for parallel observations and the Figure 6 scale for perpendicular observations. Preserve their
+  independent original scales and mark the graphical precision. Use the
+  named principal responses in ``p3ht.h5`` and matching ``sites.yaml`` for
+  the archive round trip. In ``torsion_increments.csv`` use an explicit
+  target tilt and the six ordered bond increments in degrees.
+  `Kayunkid et al. SI <https://acs.figshare.com/articles/2762989>`__ ·
+  `Freychet et al. (2022), Figures 5–7 <https://doi.org/10.1039/D2MH00244B>`__.
+* **19** uses the raw Karunasena snapshots ``Form_1_Alpha_PR20ns_anti.gro``
+  and ``Form_1_Alpha_PR20ns_syn.gro`` (stage them as ``anti.gro`` and
+  ``syn.gro``). The source cells have 71,190 sites each. The paper (100)
+  and (001) orders map to signed 003 and 10 0 0 in those snapshots.
+  ``optics.csv`` uses ``E_eV``, sulfur anomalous and absorptive pairs
+  along u/v/w from Figure 3 and tabulated C/H/N/O total factors, with
+  shape-preserving interpolation in the reconstruction. The source
+  configuration samples every fifth row. In ``points.csv`` place the
+  Figure 2 parallel and perpendicular symbols for each order on the
+  corresponding scale in the notebook. The graphics supply approximate
+  energies and powers, including overlaps.
+  `Freychet et al. (2021), Figures 2–3 <https://doi.org/10.1021/acs.jpclett.1c00532>`__ ·
+  `Karunasena et al. data <https://doi.org/10.5281/zenodo.14047170>`__.
+* **20** uses the two single-sheet XLSX workbooks and fully expanded P1
+  CIFs below ``inputs/``. ``tables/factors.csv`` specifies ion, request_eV,
+  table_eV, f1, f2, excel_row, workbook and sheet. Keep repeated selections.
+  ``tables/structures.csv`` gives ion, state, seed, tilt_degrees, file,
+  atoms and sha256 for every snapshot. The source case uses 24 chloride
+  and 23 perchlorate seeds for each state end025 through end150. The
+  notebook applies the inclusive sulfur projection crop, rewraps sites,
+  rotates them and records the retained K omissions. The worked ensemble
+  compares three estimators on common inputs. `Meli et al. data
+  <https://doi.org/10.5061/dryad.b8gtht7q0>`__.
+* **21** uses ``P3HT_Dudenko.cif`` and the ``P3HT_forward_factors.csv``
+  layout from 18, with the Dudenko structure from 17. The demonstrated
+  source settings are 100 atoms per motif, 5 × 2 × 4 whole cells,
+  64 spins per pole, 32 Gauss depth nodes, and refinement enabled.
+  The source lesson runs in about two minutes on one CPU thread.
+  `Dudenko et al. <https://doi.org/10.1002/anie.201205075>`__ ·
+  `Freychet et al. (2022), Figure 5 <https://doi.org/10.1039/D2MH00244B>`__.
 
-The P3HT geometry assumes a smooth 100 nm film with the full crystal
-number density on Si and a 30° optical tilt. A cosh fiber of concentration
-24 has antipodal a* poles for edge-on and b* poles for face-on. The
-coherence box lengths are 9, 1.7 and 3 nm as full lattice-face separations.
-The solver subtracts the uniform cell reference once and uses independent
-intensity averages over depths and poses. A change to the structure,
-response, stack, geometry or sampling requires recomputation.
+When source artwork is available, stage the matching figure in the
+relative path referenced by the notebook, with the source coordinates,
+view and units in its caption. A large public notebook can keep the
+analyses unchanged while substituting synthetic coordinates, optics and
+observations. Update the data description and captions when changing inputs.
+
+Finite P3HT film
+----------------
+
+Lesson 21 uses ideal edge-on and face-on fibers, a finite smooth 100 nm
+film on silicon, and a fixed complete-cell termination. The reciprocal
+field probe compares the film and matching vacuum stack. The diffraction
+then performs a joint depth and spin average and integrates a shared set
+of rays into 75 µm and 172 µm detector rows. Integrated row powers retain
+the accepted solid angle. Cell-normalized row means divide by that angle.
+The 2 × 6 common-grid rule has checks against finer vertical sampling
+and independent per-pixel integration for the source configuration.
+
+The historical replay scripts in ``scripts/`` provide independent
+comparisons, including a separate random-registration film model.
+The tutorial uses its own public calls. Detector-scale random-registration
+convergence and a larger multi-view sweep remain separate research work.

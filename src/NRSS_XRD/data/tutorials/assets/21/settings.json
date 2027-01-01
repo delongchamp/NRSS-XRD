@@ -1,0 +1,13 @@
+{
+  "input_kind": "synthetic",
+  "text": "Synthetic four-ring lamellar motif and analytic site factors",
+  "atoms": 32,
+  "counts": [
+    3,
+    2,
+    2
+  ],
+  "spins": 32,
+  "depths": 24,
+  "refine": false
+}

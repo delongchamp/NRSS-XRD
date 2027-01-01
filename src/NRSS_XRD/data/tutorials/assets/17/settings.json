@@ -1,0 +1,28 @@
+{
+  "input_kind": "synthetic",
+  "structure": "Synthetic four-ring lamellar motif",
+  "count": 32,
+  "loading": 0.8,
+  "ring_parents": [
+    "S1",
+    "C11",
+    "C21",
+    "C31",
+    "C41",
+    "S2",
+    "C12",
+    "C22",
+    "C32",
+    "C42",
+    "S3",
+    "C13",
+    "C23",
+    "C33",
+    "C43",
+    "S4",
+    "C14",
+    "C24",
+    "C34",
+    "C44"
+  ]
+}

@@ -1,0 +1,21 @@
+schema: nrss_xrd_assignments
+version: 0.1-draft
+crystal:
+  file: ../coordinates/Kayunkid.cif
+  x_hkl: [1, 0, 0]
+  z_uvw: [0, 0, 1]
+  symmetry: expand
+optics:
+  file: p3ht.h5
+  variant: principal
+scalar_by_element:
+  H: hydrogen
+  C: carbon
+sites:
+  S1:
+    materialID: 1
+    response: thiophene_S
+    frame: local_to_crystal
+    active_axis_xyz: [0, 0, 1]
+    angle_deg: 30.0
+    apply_symmetry_once: true

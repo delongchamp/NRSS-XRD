@@ -3,6 +3,7 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+from pathlib import PurePosixPath
 import re
 
 
@@ -51,3 +52,27 @@ def lesson_names(directory):
     if any(not re.fullmatch(rf"{i:02d}-[a-z0-9-]+\.ipynb", name) for i, name in enumerate(names, 1)):
         raise ValueError("tutorial filenames must be flat and numbered in order from 01")
     return names
+
+
+def lesson_assets(directory):
+    """Return the relative file dependencies declared for each lesson."""
+    names = lesson_names(directory)
+    catalog = json.loads(directory.joinpath("index.json").read_bytes())
+    resources = {}
+    for name, entry in zip(names, catalog, strict=True):
+        paths = entry.get("assets", [])
+        if not isinstance(paths, list):
+            raise ValueError(f"{name} assets must be a list")
+        for path in paths:
+            if not isinstance(path, str) or not re.fullmatch(r"assets/(?:[\w.-]+/)*[\w.-]+", path):
+                raise ValueError(f"{name} has an invalid asset path: {path!r}")
+            if any(part in (".", "..") for part in path.split("/")):
+                raise ValueError(f"{name} has an unsafe asset path: {path!r}")
+        if len(paths) != len(set(paths)):
+            raise ValueError(f"{name} has duplicate assets")
+        resources[name] = tuple(paths)
+    files = {PurePosixPath(path) for paths in resources.values() for path in paths}
+    for path in files:
+        if files.intersection(path.parents):
+            raise ValueError(f"asset path has a file as a parent: {path}")
+    return resources

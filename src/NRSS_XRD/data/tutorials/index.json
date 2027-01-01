@@ -9,7 +9,7 @@
   },
   {
     "filename": "02-friedel-pairs.ipynb",
-    "question": "Which 50–50 average does a diffraction peak measure?",
+    "question": "Which 50\u201350 average does a diffraction peak measure?",
     "unit": "First experiments",
     "extras": [
       "tutorials"
@@ -130,43 +130,143 @@
   },
   {
     "filename": "17-p3ht-chloride.ipynb",
-    "question": "Can two chloride distributions give the same (100) signal?",
+    "question": "What survives a Friedel average of chloride-loaded P3HT?",
     "unit": "From measured optical inputs to diffraction",
     "extras": [
       "tutorials"
+    ],
+    "assets": [
+      "assets/17/cell.cif",
+      "assets/17/chloride.xlsx",
+      "assets/17/figures/synthetic.png",
+      "assets/17/manifest.json",
+      "assets/17/settings.json"
     ]
   },
   {
     "filename": "18-p3ht-backbone-tilt.ipynb",
-    "question": "What does a sulfur-edge tilt scan actually constrain?",
+    "question": "What does sulfur-edge diffraction tell us about P3HT backbone tilt?",
     "unit": "From measured optical inputs to diffraction",
     "extras": [
       "tutorials"
+    ],
+    "assets": [
+      "assets/18/coordinates/Dudenko.cif",
+      "assets/18/coordinates/Kayunkid.cif",
+      "assets/18/coordinates/adjusted_20.cif",
+      "assets/18/coordinates/adjusted_30.cif",
+      "assets/18/coordinates/rigid_20.cif",
+      "assets/18/coordinates/rigid_30.cif",
+      "assets/18/data/Fig7_calculated_spot_checks.csv",
+      "assets/18/data/P3HT_forward_factors.csv",
+      "assets/18/data/S_P3HT_Fig5_anomalous.csv",
+      "assets/18/data/experiment.csv",
+      "assets/18/data/p3ht.h5",
+      "assets/18/data/sites.yaml",
+      "assets/18/data/torsion_increments.csv",
+      "assets/18/figures/contacts.png",
+      "assets/18/figures/hexyl.png",
+      "assets/18/figures/packing.png",
+      "assets/18/figures/tensor.png",
+      "assets/18/figures/turn.png",
+      "assets/18/manifest.json"
     ]
   },
   {
     "filename": "19-n2200-from-md.ipynb",
-    "question": "Why does N2200 reverse its anisotropy between two reflections?",
+    "question": "Can an MD snapshot predict the reversal of N2200 anisotropy?",
     "unit": "From measured optical inputs to diffraction",
     "extras": [
       "tutorials",
       "md"
+    ],
+    "assets": [
+      "assets/19/anti.gro",
+      "assets/19/figures/synthetic.png",
+      "assets/19/manifest.json",
+      "assets/19/optics.csv",
+      "assets/19/points.csv",
+      "assets/19/settings.json",
+      "assets/19/syn.gro"
     ]
   },
   {
     "filename": "20-pgbttt-ensemble.ipynb",
-    "question": "Why can a pgBTTT resonance change sign when the analysis changes?",
+    "question": "Why can the predicted pgBTTT signal change sign twice?",
     "unit": "From measured optical inputs to diffraction",
     "extras": [
       "tutorials"
+    ],
+    "assets": [
+      "assets/20/figures/synthetic.png",
+      "assets/20/inputs/cl/end025_seed_01.cif",
+      "assets/20/inputs/cl/end025_seed_02.cif",
+      "assets/20/inputs/cl/end025_seed_03.cif",
+      "assets/20/inputs/cl/end025_seed_04.cif",
+      "assets/20/inputs/cl/end050_seed_01.cif",
+      "assets/20/inputs/cl/end050_seed_02.cif",
+      "assets/20/inputs/cl/end050_seed_03.cif",
+      "assets/20/inputs/cl/end050_seed_04.cif",
+      "assets/20/inputs/cl/end075_seed_01.cif",
+      "assets/20/inputs/cl/end075_seed_02.cif",
+      "assets/20/inputs/cl/end075_seed_03.cif",
+      "assets/20/inputs/cl/end075_seed_04.cif",
+      "assets/20/inputs/cl/end100_seed_01.cif",
+      "assets/20/inputs/cl/end100_seed_02.cif",
+      "assets/20/inputs/cl/end100_seed_03.cif",
+      "assets/20/inputs/cl/end100_seed_04.cif",
+      "assets/20/inputs/cl/end125_seed_01.cif",
+      "assets/20/inputs/cl/end125_seed_02.cif",
+      "assets/20/inputs/cl/end125_seed_03.cif",
+      "assets/20/inputs/cl/end125_seed_04.cif",
+      "assets/20/inputs/cl/end150_seed_01.cif",
+      "assets/20/inputs/cl/end150_seed_02.cif",
+      "assets/20/inputs/cl/end150_seed_03.cif",
+      "assets/20/inputs/cl/end150_seed_04.cif",
+      "assets/20/inputs/cl-synthetic.xlsx",
+      "assets/20/inputs/clo4/end025_seed_01.cif",
+      "assets/20/inputs/clo4/end025_seed_02.cif",
+      "assets/20/inputs/clo4/end025_seed_03.cif",
+      "assets/20/inputs/clo4/end025_seed_04.cif",
+      "assets/20/inputs/clo4/end050_seed_01.cif",
+      "assets/20/inputs/clo4/end050_seed_02.cif",
+      "assets/20/inputs/clo4/end050_seed_03.cif",
+      "assets/20/inputs/clo4/end050_seed_04.cif",
+      "assets/20/inputs/clo4/end075_seed_01.cif",
+      "assets/20/inputs/clo4/end075_seed_02.cif",
+      "assets/20/inputs/clo4/end075_seed_03.cif",
+      "assets/20/inputs/clo4/end075_seed_04.cif",
+      "assets/20/inputs/clo4/end100_seed_01.cif",
+      "assets/20/inputs/clo4/end100_seed_02.cif",
+      "assets/20/inputs/clo4/end100_seed_03.cif",
+      "assets/20/inputs/clo4/end100_seed_04.cif",
+      "assets/20/inputs/clo4/end125_seed_01.cif",
+      "assets/20/inputs/clo4/end125_seed_02.cif",
+      "assets/20/inputs/clo4/end125_seed_03.cif",
+      "assets/20/inputs/clo4/end125_seed_04.cif",
+      "assets/20/inputs/clo4/end150_seed_01.cif",
+      "assets/20/inputs/clo4/end150_seed_02.cif",
+      "assets/20/inputs/clo4/end150_seed_03.cif",
+      "assets/20/inputs/clo4/end150_seed_04.cif",
+      "assets/20/inputs/clo4-synthetic.xlsx",
+      "assets/20/manifest.json",
+      "assets/20/settings.json",
+      "assets/20/tables/factors.csv",
+      "assets/20/tables/structures.csv"
     ]
   },
   {
     "filename": "21-p3ht-dwba.ipynb",
-    "question": "How do film fields and detector sampling change the P3HT pattern?",
+    "question": "What determines a grazing-exit peak?",
     "unit": "From measured optical inputs to diffraction",
     "extras": [
       "tutorials"
+    ],
+    "assets": [
+      "assets/21/P3HT_Dudenko.cif",
+      "assets/21/P3HT_forward_factors.csv",
+      "assets/21/manifest.json",
+      "assets/21/settings.json"
     ]
   }
 ]

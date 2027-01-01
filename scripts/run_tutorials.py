@@ -1,10 +1,12 @@
 """Run clean tutorial notebooks, verify saved outputs, or explicitly refresh them."""
 
 import argparse
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
@@ -15,23 +17,17 @@ from nbclient import NotebookClient
 
 import NRSS_XRD
 from NRSS_XRD import tutorials
-from NRSS_XRD._notebook import clean_notebook, notebook_bytes, publication_digest
+from NRSS_XRD._notebook import clean_notebook, lesson_assets, notebook_bytes, publication_digest
 
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 SOURCE = CHECKOUT / "src/NRSS_XRD/data/tutorials"
 _LINK = re.compile(r"\]\(([^)\s]+\.ipynb)(?:#[^)]+)?\)")
-_EXAMPLE_INPUTS = {
-    "17-p3ht-chloride.ipynb": ("chloride.csv", "lamella.cif"),
-    "18-p3ht-backbone-tilt.ipynb": ("lamella.cif", "sulfur.csv"),
-    "19-n2200-from-md.ipynb": ("anti.gro", "sulfur.csv", "syn.gro"),
-    "20-pgbttt-ensemble.ipynb": ("chloride.csv", "lamella.cif", "perchlorate.csv"),
-    "21-p3ht-dwba.ipynb": ("lamella.cif", "sulfur.csv"),
-}
 
 
 def original_inputs():
-    for path in sorted(path for path in SOURCE.rglob("*") if path.suffix in {".cif", ".xyz"}):
+    for path in sorted(path for path in SOURCE.rglob("*")
+                       if path.suffix in {".cif", ".xyz"} and "assets" not in path.relative_to(SOURCE).parts):
         yield path.name.encode()
         yield path.read_bytes()
     style = SOURCE.parents[1] / "_tutorial_style.py"
@@ -40,34 +36,35 @@ def original_inputs():
 
 
 def authored_inputs():
-    catalog = json.loads((SOURCE / "index.json").read_bytes())
     original = tuple(original_inputs())
-    examples = SOURCE.parent / "workflow_examples"
-    manifest = json.loads((examples / "manifest.json").read_bytes())
-    shared = []
-    for name in ("_tutorial_style.py", "_tutorial_workflows.py"):
-        path = SOURCE.parents[1] / name
-        shared.extend((path.relative_to(CHECKOUT).as_posix().encode(), path.read_bytes()))
-    result = {}
-    for lesson in catalog:
-        filename = lesson["filename"]
-        if filename not in _EXAMPLE_INPUTS:
-            result[filename] = original
-            continue
-        payloads = shared.copy()
-        for name in _EXAMPLE_INPUTS[filename]:
-            path = examples / name
-            payloads.extend((path.relative_to(CHECKOUT).as_posix().encode(), path.read_bytes(),
-                             manifest[name].encode()))
-        result[filename] = tuple(payloads)
-    return result
+    return {
+        filename: (tuple(payload for name in sorted(resources)
+                        for payload in (name.encode(), (SOURCE / name).read_bytes()))
+                   if resources else original)
+        for filename, resources in lesson_assets(SOURCE).items()
+    }
 
 
-def publication_figures(document, names):
+class FigureLinks(HTMLParser):
+    def __init__(self, assets):
+        super().__init__()
+        self.assets = assets
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "img":
+            attributes = dict(attrs)
+            path = attributes.get("src", "")
+            if path not in self.assets or not attributes.get("alt", "").strip():
+                raise ValueError(f"linked image must be a declared asset with alt text: {path!r}")
+
+
+def publication_figures(document, names, assets=()):
     figures = []
     for cell in document["cells"]:
         if cell["cell_type"] == "markdown":
-            for target in _LINK.findall("".join(cell["source"])):
+            source = "".join(cell["source"])
+            FigureLinks(assets).feed(source)
+            for target in _LINK.findall(source):
                 if "://" not in target and target not in names:
                     raise ValueError(f"broken sibling link {target}")
         for output in cell.get("outputs", ()):
@@ -84,7 +81,7 @@ def publication_figures(document, names):
     return figures
 
 
-def execute(document, working):
+def execute(document, working, *, timeout=180):
     # The probe runs in the kernel and is removed before publishing.
     probe = nbformat.v4.new_code_cell(
         f"import sys, NRSS_XRD\n"
@@ -98,7 +95,7 @@ def execute(document, working):
         ipc = Path(sockets) / "zmq"
         manager = KernelManager(kernel_name="nrss-xrd-tutorial", transport="ipc", ip=str(ipc),
                                 connection_file=f"{ipc}.json")
-        client = NotebookClient(document, km=manager, startup_timeout=120, timeout=180,
+        client = NotebookClient(document, km=manager, startup_timeout=120, timeout=timeout,
                                 resources={"metadata": {"path": str(working)}})
         env = {**os.environ, "IPYTHONDIR": str(Path(sockets) / "ipython")}
         client.execute(cleanup_kc=True, env=env)
@@ -138,6 +135,7 @@ def main():
     if any(destination.iterdir()):
         parser.error("output directory must be empty")
     paths = tutorials.copy(destination / "input")
+    resources = lesson_assets(tutorials._directory())
     kernels = destination / "jupyter/kernels/nrss-xrd-tutorial"
     kernels.mkdir(parents=True)
     (kernels / "kernel.json").write_text(json.dumps({
@@ -156,16 +154,21 @@ def main():
         original = SOURCE / notebook.name
         raw = original.read_bytes() if args.check or args.refresh else None
         authored = json.loads(raw) if raw is not None else None
+        assets = resources[notebook.name]
         if args.check:
-            saved_figures = publication_figures(authored, lessons)
+            saved_figures = publication_figures(authored, lessons, assets)
             if authored["metadata"].get("publication_sha256") != publication_digest(authored, inputs[notebook.name]):
                 raise ValueError(f"{original.name} has stale published content. Run --refresh.")
         document = nbformat.read(notebook, as_version=4)
         nbformat.validate(document)
         working = destination / notebook.stem
         working.mkdir()
+        for name in assets:
+            target = working / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(notebook.parent / name, target)
         executed = execute(document, working)
-        figures = publication_figures(executed, lessons)
+        figures = publication_figures(executed, lessons, assets)
         if args.check and figures != saved_figures:
             raise ValueError(f"{original.name} changed its published figure cells")
         if authored is not None and clean_notebook(executed) != clean_notebook(authored):

@@ -50,14 +50,16 @@ Films, measurement and computation
 From measured optical inputs to diffraction
 -------------------------------------------
 
-* `17 Can two chloride distributions give the same (100) signal? <../src/NRSS_XRD/data/tutorials/17-p3ht-chloride.ipynb>`_
-* `18 What does a sulfur-edge tilt scan actually constrain? <../src/NRSS_XRD/data/tutorials/18-p3ht-backbone-tilt.ipynb>`_
-* `19 Why does N2200 reverse its anisotropy between two reflections? <../src/NRSS_XRD/data/tutorials/19-n2200-from-md.ipynb>`_
-* `20 Why can a pgBTTT resonance change sign when the analysis changes? <../src/NRSS_XRD/data/tutorials/20-pgbttt-ensemble.ipynb>`_
-* `21 How do film fields and detector sampling change the P3HT pattern? <../src/NRSS_XRD/data/tutorials/21-p3ht-dwba.ipynb>`_
+* `17 What survives a Friedel average of chloride-loaded P3HT? <../src/NRSS_XRD/data/tutorials/17-p3ht-chloride.ipynb>`_
+* `18 What does sulfur-edge diffraction tell us about P3HT backbone tilt? <../src/NRSS_XRD/data/tutorials/18-p3ht-backbone-tilt.ipynb>`_
+* `19 Can an MD snapshot predict the reversal of N2200 anisotropy? <../src/NRSS_XRD/data/tutorials/19-n2200-from-md.ipynb>`_
+* `20 Why can the predicted pgBTTT signal change sign twice? <../src/NRSS_XRD/data/tutorials/20-pgbttt-ensemble.ipynb>`_
+* `21 What determines a grazing-exit peak? <../src/NRSS_XRD/data/tutorials/21-p3ht-dwba.ipynb>`_
 
 Start with 18 for your own CIF and forward factors. See
-:doc:`materials_workflows` for local source layouts and regeneration.
+:doc:`materials_workflows` for input formats and the CPU film model. The bundled cases
+typically take tens of seconds per lesson on a single CPU thread. Keep the
+relative ``assets/`` tree with a copied or moved notebook.
 
 Execution and publication
 -------------------------
@@ -72,14 +74,15 @@ From a checkout, use a fresh empty destination for every command.
 
 Omit the selector to run every lesson. Repeat ``--lesson`` for multiple
 selections. The runner places clean copies in ``input/`` and executed copies
-in individual lesson directories. Optional ``--html`` requires nbconvert
+with their declared assets in individual lesson directories. Optional ``--html`` requires nbconvert
 in the same environment.
 
 The checkout and source distribution contain the canonical executed notebooks.
 Wheels and ``tutorials.copy()`` provide the same authored cells with empty
 outputs. Use ``--refresh`` to update selected canonical files after successful
 execution. The ``--check`` mode checks the saved content fingerprint, checks
-sibling links and runs clean copies without editing the source. Review
+sibling links, fingerprints declared assets and runs clean copies
+without editing the source. Review
 numeric checks and figures before committing refreshed output. For a dense
 figure whose embedded raster is dropped in GitHub previews, tag the figure
 cell ``dense-png`` and publish the PNG.

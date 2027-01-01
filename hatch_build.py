@@ -18,7 +18,10 @@ class CustomBuildHook(BuildHookInterface):
         spec.loader.exec_module(notebooks)
         source = package / "data" / "tutorials"
         self._staging = TemporaryDirectory(prefix="nrss-xrd-wheel-")
-        for name in notebooks.lesson_names(source):
+        for name, assets in notebooks.lesson_assets(source).items():
+            for asset in assets:
+                if not (source / asset).is_file():
+                    raise FileNotFoundError(f"{name} asset {asset}")
             document = json.loads((source / name).read_bytes())
             target = Path(self._staging.name) / name
             target.write_bytes(notebooks.notebook_bytes(notebooks.clean_notebook(document)))

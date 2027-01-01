@@ -7,6 +7,17 @@ The three-dimensional Debye average weights each intersite cross term by :math:`
 
 Use ``uv run --locked pytest -m 'not gpu'`` for the CPU test suite. The packet replay scripts take extracted input and output paths explicitly. A full replay requires the matching hashed study inputs.
 
+Materials notebooks
+-------------------
+
+Use the clean runner in :doc:`tutorials` to verify the saved code, assets
+and figures. Each materials lesson includes an independent calculation or
+explicit limit at the point where it introduces a new observable. In lesson
+21 the equality of strip power at both pitches follows from a common ray set.
+The source-input run checks finer vertical quadrature and integrates each
+clipped pixel independently. These checks cover the ideal fiber and fixed
+whole-cell termination on its specified detector strip.
+
 Local alpha workflow changes
 ----------------------------
 

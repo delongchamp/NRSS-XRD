@@ -1,0 +1,18 @@
+{
+  "input_kind": "synthetic",
+  "states": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "groups": {
+    "cl": 4,
+    "clo4": 4
+  },
+  "k_sites": 24,
+  "k_snapshots": 24,
+  "text": "Independent synthetic seeds, six indexed populations and two synthetic optical workbooks"
+}

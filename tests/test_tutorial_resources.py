@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -138,3 +139,119 @@ def test_workflow_structure_and_optical_substitution(tmp_path):
         (fixture / "lamella.cif").write_text("damaged")
         with pytest.raises(ValueError, match="failed its SHA256 check"):
             example_bytes("lamella.cif")
+
+
+@pytest.fixture
+def linked_lessons(tmp_path, monkeypatch):
+    package = tmp_path / "installed"
+    names = ("01-first.ipynb", "02-second.ipynb")
+    asset = "assets/common/views/structure.png"
+    path = package / asset
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"image")
+    payload = '{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'
+    for name in names:
+        (package / name).write_text(payload)
+    catalog = [{"filename": name, "assets": [asset]} for name in names]
+    (package / "index.json").write_text(json.dumps(catalog))
+    monkeypatch.setattr(tutorials, "_directory", lambda: package)
+    return package, names, asset
+
+
+def test_linked_asset_copy_is_nested_and_deduplicated(linked_lessons, tmp_path):
+    package, names, asset = linked_lessons
+    destination = tmp_path / "copied"
+    target = destination / asset
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"destination asset")
+    with pytest.raises(FileExistsError):
+        tutorials.copy(destination)
+    assert not (destination / names[0]).exists()
+    assert target.read_bytes() == b"destination asset"
+    assert tutorials.copy(destination, overwrite=True) == tuple(destination / name for name in names)
+    assert target.read_bytes() == (package / asset).read_bytes()
+
+
+def test_linked_asset_copy_rejects_a_symlink_parent(linked_lessons, tmp_path):
+    _, names, asset = linked_lessons
+    destination = tmp_path / "copied"
+    destination.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    (destination / "assets").symlink_to(external, target_is_directory=True)
+    with pytest.raises(FileExistsError):
+        tutorials.copy(destination, overwrite=True)
+    assert not (destination / names[0]).exists()
+    assert not (external / asset.removeprefix("assets/")).exists()
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_linked_asset_copy_rolls_back_on_publish_error(linked_lessons, tmp_path, monkeypatch, overwrite):
+    _, names, asset = linked_lessons
+    destination = tmp_path / "copied"
+    name = "replace" if overwrite else "link"
+    original = getattr(tutorials.os, name)
+    case = destination / names[0]
+    if overwrite:
+        destination.mkdir()
+        case.write_bytes(b"local edits")
+
+    def refused(source, target, *args, **kwargs):
+        if target == destination / asset:
+            raise PermissionError(target)
+        return original(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(tutorials.os, name, refused)
+    with pytest.raises(PermissionError):
+        tutorials.copy(destination, overwrite=overwrite)
+    assert not (destination / names[1]).exists()
+    assert not (destination / "assets").exists()
+    if overwrite:
+        assert case.read_bytes() == b"local edits"
+    else:
+        assert not case.exists()
+
+
+@pytest.mark.parametrize("invalid", ["assets/../hidden", "assets//nested/x", "/assets/x", "assets/a/./x"])
+def test_linked_asset_manifest_rejects_unsafe_paths(linked_lessons, invalid):
+    from NRSS_XRD._notebook import lesson_assets
+
+    source, names, _ = linked_lessons
+    (source / "index.json").write_text(json.dumps([
+        {"filename": names[0], "assets": [invalid]}, {"filename": names[1]},
+    ]))
+    with pytest.raises(ValueError, match="asset path"):
+        lesson_assets(source)
+
+
+def test_linked_asset_changes_only_the_fingerprints_of_its_users(tmp_path, monkeypatch):
+    import runpy
+
+    from NRSS_XRD._notebook import publication_digest
+
+    checkout = Path(__file__).resolve().parents[1]
+    file = checkout / "scripts" / "run_tutorials.py"
+    if not file.exists():
+        pytest.skip("requires the source runner")
+    authored_inputs = runpy.run_path(str(file))["authored_inputs"]
+    source = tutorials._directory()
+    target = tmp_path / "data" / "tutorials"
+    target.mkdir(parents=True)
+    for name in ("_tutorial_style.py", "_tutorial_film.py"):
+        (tmp_path / name).write_bytes(source.parents[1].joinpath(name).read_bytes())
+    names = ("01-first.ipynb", "02-second.ipynb", "03-third.ipynb")
+    asset = "assets/common/views/structure.png"
+    (target / "index.json").write_text(json.dumps([
+        {"filename": n, "assets": [asset] if i != 1 else []} for i, n in enumerate(names)
+    ]))
+    image = target / asset
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"old drawing")
+    monkeypatch.setitem(authored_inputs.__globals__, "SOURCE", target)
+    monkeypatch.setitem(authored_inputs.__globals__, "CHECKOUT", tmp_path)
+    before = authored_inputs()
+    image.write_bytes(b"new drawing")
+    after = authored_inputs()
+    empty = {"cells": [], "metadata": {}}
+    changed = {n for n in names if publication_digest(empty, before[n]) != publication_digest(empty, after[n])}
+    assert changed == {names[0], names[2]}
