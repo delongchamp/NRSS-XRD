@@ -58,7 +58,7 @@ Use each selector with these relative files, preserving table headers.
   The latter has energy and the digitized calculated values for 0°, 30°
   and 40° with unreadable entries missing. Keep Figure 6/7 observations on
   their independent original scales before deriving ratios.
-  `Kayunkid et al. SI <https://acs.figshare.com/articles/2762989>`__ and
+  `Kayunkid et al. SI deposit record <https://api.figshare.com/v2/articles/2762989>`__ and
   `Freychet et al. (2022), Figures 5–7 <https://api.crossref.org/works/10.1039/D2MH00244B>`__.
 * **19** uses one each of ``N2200/paper/*_anti.gro`` and
   ``N2200/paper/*_syn.gro``. In ``N2200/calc/optics.csv``, give energy,
