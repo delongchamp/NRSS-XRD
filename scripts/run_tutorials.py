@@ -43,9 +43,10 @@ def publication_figures(document, names):
             if output["output_type"] == "error":
                 raise ValueError(f"error output in {cell['id']}")
             if any(mime.startswith("image/") for mime in data):
-                if not data.get("image/png") or not data.get("image/svg+xml"):
-                    raise ValueError(f"expected SVG and PNG in {cell['id']}")
-                figures.append(cell["id"])
+                dense = "dense-png" in cell.get("metadata", {}).get("tags", [])
+                if not data.get("image/png") or (not dense and not data.get("image/svg+xml")):
+                    raise ValueError(f"expected {'PNG' if dense else 'SVG and PNG'} in {cell['id']}")
+                figures.append((cell["id"], bool(data.get("image/svg+xml"))))
     if not figures:
         raise ValueError("no saved figures")
     return figures

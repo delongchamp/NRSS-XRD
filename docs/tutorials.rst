@@ -67,7 +67,9 @@ Wheels and ``tutorials.copy()`` provide the same authored cells with empty
 outputs. Use ``--refresh`` to update selected canonical files after successful
 execution. The ``--check`` mode checks the saved content fingerprint, checks
 sibling links and runs clean copies without editing the source. Review
-numeric checks and figures before committing refreshed output.
+numeric checks and figures before committing refreshed output. For a dense
+figure whose embedded raster is dropped in GitHub previews, tag the figure
+cell ``dense-png`` and publish the PNG.
 
 .. autofunction:: NRSS_XRD.tutorials.list
 
