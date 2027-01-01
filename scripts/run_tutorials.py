@@ -67,7 +67,8 @@ def execute(document, working):
                                 connection_file=f"{ipc}.json")
         client = NotebookClient(document, km=manager, startup_timeout=120, timeout=180,
                                 resources={"metadata": {"path": str(working)}})
-        client.execute(cleanup_kc=True)
+        env = {**os.environ, "IPYTHONDIR": str(Path(sockets) / "ipython")}
+        client.execute(cleanup_kc=True, env=env)
     document.cells.pop(0)
     document.metadata = metadata
     for cell in document.cells:
@@ -112,7 +113,6 @@ def main():
     }))
     os.environ["JUPYTER_PATH"] = str(destination / "jupyter")
     os.environ.setdefault("MPLBACKEND", "Agg")
-    os.environ.setdefault("IPYTHONDIR", str(destination / "ipython"))
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     inputs = tuple(authored_inputs()) if args.check or args.refresh else ()
     refreshed = {}
