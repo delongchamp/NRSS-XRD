@@ -44,9 +44,9 @@ S1 S 0.1 0.2 0.3 0.8 0.1
     rotated = frame @ factors @ frame.T
     expected_tensors = np.stack([rotated, screw @ rotated @ screw])
     experiment = Experiment.at_q(q, f0_mode="as_tabulated", apply_displacements=False)
-    materials = [Material(1, "S", OpticalConstants.constant(factors))]
+    materials = {1: Material(1, "S", OpticalConstants.constant(factors))}
     assignments = SiteMap({first: 1, second: 1}, frames={first: frame, second: frame})
-    sim = Diffraction(cut, {1: materials[0]}, assignments, {"Energies": [2477.6]}, experiment=experiment)
+    sim = Diffraction(cut, materials, assignments, {"Energies": [2477.6]}, experiment=experiment)
     actual = sim.run().F_crystal.isel(scan=0)
     expected = np.einsum("rs,s,sij->rij", np.exp(-1j * q @ cut.positions_A.T),
                          parent.occupancy, expected_tensors)
@@ -65,6 +65,7 @@ S1 S 0.1 0.2 0.3 0.8 0.1
     metadata = read_run_config(path)
     assert metadata["structure_source_sha256"] == parent.provenance.source_sha256
     assert metadata["site_ids"] == list(parent.site_ids)
+    assert metadata["phase_cache"]["reused"]
     history = metadata["structure_transformations"]
     assert [step["name"] for step in history] == ["forward", "audit"]
     assert history[0]["groups"][1] == ["b", [second], [2, 0, 0]]
@@ -74,14 +75,15 @@ S1 S 0.1 0.2 0.3 0.8 0.1
     special.write_text(cif.read_text().replace("P 1 21 1", "P 1 2 1").replace("0.1 0.2 0.3", "0 0.2 0"))
     fixed = Crystal.from_cif(special)
     shifted = ConnectedTermination("special", {"a": fixed.site_ids}, {"a": (1, 0, 0)}).apply(fixed)
-    invalid = Diffraction(shifted, {1: materials[0]}, {fixed.site_ids[0]: 1},
+    invalid = Diffraction(shifted, materials, {fixed.site_ids[0]: 1},
                           {"Energies": [2477.6]}, experiment=experiment)
     with pytest.raises(ValueError, match="violates stabilizer"):
         invalid.prepare()
 
 
 @pytest.mark.parametrize("move", [0, 1])
-def test_signed_complex_amplitude_from_actual_cuts(move):
+@pytest.mark.parametrize("backend", ["numpy", pytest.param("cupy", marks=pytest.mark.gpu)])
+def test_signed_complex_amplitude_from_actual_cuts(move, backend):
     cell = np.diag([8., 7., 7.])
     frac = np.array([[.1, .1, .2], [.25, .2, .3], [.6, .5, .3], [.75, .6, .4]])
     ids = ["C1", "S1", "C2", "S2"]
@@ -96,7 +98,7 @@ def test_signed_complex_amplitude_from_actual_cuts(move):
     materials = {i: Material(i, ids[i-1], OpticalConstants.constant(factors[i-1])) for i in (1, 2)}
     experiment = Experiment.at_q(q, domain=FiniteDomain((4, 1, 1), cell), f0_mode="as_tabulated")
     sim = Diffraction(cut, materials, dict(zip(ids, [1, 2, 1, 2], strict=True)),
-                      {"Energies": [2477.6]}, experiment=experiment)
+                      {"Energies": [2477.6]}, experiment=experiment, backend=backend)
     data = sim.run().isel(scan=0)
     motif = frac[:, 0] + np.array([0, 0, move, move])
     repeats = np.arange(4)
