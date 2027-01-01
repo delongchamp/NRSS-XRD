@@ -200,7 +200,15 @@ class PreparedDiffraction:
     _direct_inputs: DirectInputs
 
     def run(self):
-        """Execute the immutable plan and return native arrays."""
+        """Execute this captured plan and return a native :class:`DiffractionResult`.
+
+        The result owns its backend arrays. Inspect ``native`` in the selected
+        NumPy or CUDA context. Call ``to_xarray()`` to copy device arrays to host
+        memory and apply dimension and coordinate labels. A later edit to the
+        owning Diffraction object does not change this plan. Solvers preserve
+        ordered scan slots, including repeated energies, and expose validity and
+        support for the requested observable.
+        """
         from .coherence_window import CoherenceDomain
 
         if isinstance(self.experiment.domain, CoherenceDomain):
@@ -497,6 +505,7 @@ class Diffraction:
 
     @property
     def crystal(self):
+        """Current immutable site geometry in Å. Assignment checks precede replacement."""
         return self._crystal
 
     @crystal.setter
@@ -512,6 +521,7 @@ class Diffraction:
 
     @property
     def experiment(self):
+        """Current observable and geometry request. Replacement invalidates the prepared run."""
         return self._experiment
 
     @experiment.setter
@@ -525,6 +535,7 @@ class Diffraction:
 
     @property
     def beam(self):
+        """Current lab-frame incident direction and polarization state or states."""
         return self._beam
 
     @beam.setter
@@ -536,6 +547,7 @@ class Diffraction:
 
     @property
     def texture(self):
+        """Current independent crystal orientations and their population weights."""
         return self._texture
 
     @texture.setter
@@ -547,14 +559,17 @@ class Diffraction:
 
     @property
     def materials(self):
+        """Read-only material registry, keyed by material ID. Use ``update_material`` to edit it."""
         return self._materials
 
     @property
     def numMaterial(self):
+        """Number of entries in the material registry."""
         return len(self._materials)
 
     @property
     def assignments(self):
+        """Current site-to-material bindings and tensor-frame definitions."""
         return self._assignments
 
     @assignments.setter
@@ -579,6 +594,7 @@ class Diffraction:
 
     @property
     def config(self):
+        """A copy of the current configuration, including ordered energies in eV and field angles."""
         return MappingProxyType({"Energies": self.Energies, "EAngleRotation": self.EAngleRotation})
 
     @config.setter
@@ -609,6 +625,7 @@ class Diffraction:
 
     @property
     def backend(self):
+        """Name of the selected NumPy or CuPy compute backend."""
         return self._backend.name
 
     @backend.setter
@@ -619,6 +636,7 @@ class Diffraction:
 
     @property
     def backend_options(self):
+        """Read-only backend settings for precision, device, workspace and solver selection."""
         return self._backend_options
 
     @backend_options.setter
@@ -631,10 +649,12 @@ class Diffraction:
 
     @property
     def backend_info(self):
+        """Execution backend, device and precision metadata."""
         return get_backend_info(self.backend, device=self._backend.device)
 
     @property
     def backend_timings(self):
+        """Timing measurements in seconds from the last successful run."""
         return MappingProxyType(dict(self._timings))
 
     def update_material(self, material):
@@ -921,7 +941,20 @@ class Diffraction:
         return self._prepared
 
     def run(self, return_xarray=True, validate=False):
-        """Run the current experiment and publish the result after successful execution."""
+        """Evaluate the current configuration and retain its last successful result.
+
+        By default, return a host xarray Dataset with one ordered ``scan`` slot per
+        requested energy, including duplicates. Geometry supplies the remaining
+        dimensions: ``ray``, ``reflection``, detector ``v/u`` or powder bins.
+        Fixed fields and analyzed outputs add ``incident`` and ``analyzer`` axes
+        when applicable. Unsupported observations retain their masks and NaNs.
+
+        With ``return_xarray=False``, keep the arrays native in a
+        :class:`DiffractionResult` and convert explicitly with ``to_xarray()``.
+        ``validate=True`` runs validation before execution. Configuration edits
+        invalidate the last result and the captured plan. A previously obtained
+        plan remains usable. Use ``release_runtime()`` to detach cached results.
+        """
         if validate:
             self.validate_all()
         result = self.prepare().run()
@@ -948,6 +981,7 @@ class Diffraction:
 
     @property
     def simulated(self):
+        """Whether the current configuration has a retained diffraction result."""
         return self._result is not None
 
     def scattering_to_xarray(self):

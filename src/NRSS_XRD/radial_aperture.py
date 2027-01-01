@@ -43,6 +43,7 @@ class RadialAperture:
             object.__setattr__(self, "reference_k_in", frozen(unit_vector(self.reference_k_in, "reference_k_in")))
 
     def identity(self):
+        """Return the angular Å⁻¹ bounds, footprint method and optional fixed reference geometry."""
         return dict(bounds_Ainv=self.bounds_Ainv, method=self.method, reference_energy_eV=self.reference_energy_eV,
                     reference_k_in=None if self.reference_k_in is None else self.reference_k_in.tolist(),
                     stage="before_response")
@@ -170,11 +171,13 @@ class PixelApertureGeometry:
 
     @property
     def accepted_fraction(self):
+        """Fraction of each full pixel solid angle accepted by the aperture."""
         return np.divide(self.accepted_solid_angle_sr, self.full_solid_angle_sr,
                          out=np.zeros_like(self.full_solid_angle_sr), where=self.full_solid_angle_sr > 0)
 
     @property
     def lost_solid_angle_sr(self):
+        """Removed solid angle per pixel, in steradians."""
         return self.full_solid_angle_sr-self.accepted_solid_angle_sr
 
 

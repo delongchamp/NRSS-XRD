@@ -26,3 +26,11 @@ def test_public_api_has_documentation_and_signatures():
         value = getattr(NRSS_XRD, name)
         assert inspect.getdoc(value), name
         assert isinstance(inspect.signature(value), inspect.Signature), name
+
+
+        if inspect.isclass(value):
+            for member, definition in vars(value).items():
+                if member.startswith("_"):
+                    continue
+                if isinstance(definition, (property, classmethod, staticmethod)) or inspect.isfunction(definition):
+                    assert inspect.getdoc(getattr(value, member)), f"{name}.{member}"

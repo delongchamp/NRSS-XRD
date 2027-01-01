@@ -97,7 +97,19 @@ class Crystal:
 
     @classmethod
     def from_cif(cls, path, *, symmetry="expand", x_hkl=None, z_uvw=None, block_name=None):
-        """Read a CIF and record parent labels, symmetry mates and input provenance."""
+        """Read a CIF and retain parent labels, expansion and source identity.
+
+        The default ``symmetry="expand"`` applies the declared or explicit
+        space group and consolidates coincident special-position mates.
+        Use ``symmetry="p1"`` for a structure declared P1. Fractional positions
+        are kept without wrapping. Direct cell vectors are columns in Å.
+
+        Supply both ``x_hkl`` and ``z_uvw`` to orient the crystal Cartesian frame.
+        The former chooses a reciprocal direction for x; the latter chooses a
+        direct direction for z. They must be orthogonal. Use ``block_name``
+        to select a block when the file is ambiguous. Invalid cells, inconsistent
+        operations and unsupported symmetry settings raise errors.
+        """
         from .cif import read_cif
 
         return read_cif(path, symmetry=symmetry, x_hkl=x_hkl, z_uvw=z_uvw, block_name=block_name)
