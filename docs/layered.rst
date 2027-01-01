@@ -166,7 +166,7 @@ angular beamstop requires its own geometric integration rule.
 The reviewed 257-position example used a shifted finite population whose
 same-grid optical agreement was about one part in a billion. As a continuous
 average its worst power residual was +0.47 of the independently resolved
-channel peak at ``|q|`` = 0.39843 Å⁻¹. Lesson 10 includes a lightweight replay
+channel peak at ``|q|`` = 0.39843 Å⁻¹. Lesson 13 includes a lightweight replay
 and the command for the full fixture. For local exact selection use
 ``recipe="auto"`` and the verified build registry, if one exists. A missing
 certificate, incompatible runtime or out-of-scope workload resolves to the
@@ -217,7 +217,7 @@ model area, centroid, FWHM, height and uncertainty. The fitted status checks
 sampling across the observed peak core. Positive rescaling of all measured
 bin integrals and their associated standard deviations preserves centroid,
 FWHM and fit status. Report truncation and overlap flags with the estimated
-areas. Lesson 12 shows the preflight,
+areas. Lesson 14 shows the preflight,
 ordered scan and peak fit from an installed wheel.
 ``reduce_scan_peak`` reduces one chosen scan and channel of the measured
 detector response along panel columns. Supply physical signed bin edges

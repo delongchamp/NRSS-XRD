@@ -41,7 +41,7 @@ each analyzer and chronological energy slot.
 Finite-object power includes the complete complex phase sum. Use the same
 domain and texture in both a powder request and a fixed panel. Resolved
 bin integrals require independent refinement of radial and azimuth orders
-and grain sampling. Lesson 11 exercises these APIs on an oblique example.
+and grain sampling. Lesson 07 exercises these APIs on an oblique example.
 ``PeakProfile.lab_bin_mass`` integrates isolated reciprocal envelopes over
 finite Cartesian bins in the target frame, including clipped tails. The
 Gaussian integral conditions on laboratory coordinates to resolve narrow

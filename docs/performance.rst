@@ -5,9 +5,55 @@ Use ``backend="numpy"`` for the CPU reference and ``backend="cupy"`` for CUDA. W
 
 ``backend_options`` selects precision, workspace size, a device ordinal and phase caching. The default ``contraction="auto"`` uses the direct ``einsum`` contraction unless a local registry matches a verified scope. ``contraction="einsum"`` and ``contraction="matmul"`` choose an implementation explicitly. Both compute signed amplitudes with the same geometry, displacement factors and optical response. The captured provenance records the selected contraction and matching scope identifier.
 
-From a clean checkout, run ``scripts/check_born_performance.py`` with the build packet and a fresh output directory. Choose the backend explicitly. The script checks signed amplitudes against a separately computed reference, measures prepared, fresh-plan and host-dataset scopes, records paired AB/BA timings over two new processes and separates host allocations from reserved device memory. The packet policy evaluates the prepared-native scope. A passing decision checks a staged registry through the public solver before atomic publication in the output directory. Inspect ``decision.json`` and ``activation.json`` for the result.
+Automatic Born solvers
+----------------------
 
-To use a published recipe, construct ``Diffraction`` with ``backend_options={"recipe_registry": "/path/to/recipe-registry.json"}``. Eligibility requires the same package implementation, local hardware and software, thread environment, CPU affinity, precision, workspace, cache policy and exact verified tensor inputs in a plain ``at_q`` experiment. Prepare a fresh plan to capture a registry change. Stop passing the registry for a direct default, or use ``NRSS_XRD.qualification.restore_contractions(path)`` to restore the prior registry version under its local lock. Keep the timing notebook for inspecting performance only.
+Bulk Gaussian auto evaluates real-space and reciprocal-space tail
+certificates separately under the requested lag and tolerance limits.
+It admits each eligible route against live memory, then compares work
+estimated from the certified radii, motif, response channels and tiles.
+On CUDA, auto can also select the Hermitian real-space exponential
+implementation for separable work and the nine-node harmonic reduction
+for fixed-axis tracked Bragg rolls. Short rolls use explicit rotation.
+The signed harmonic calculation checks for cancellation before using the
+result. These defaults work without any calibration or registry.
+
+Use ``gaussian_pair`` to force real summation. On a general cell
+``gaussian_fast`` forces the reciprocal sum. On an exactly separable
+cell the explicit fast method keeps its original Hermitian real sum.
+Ordinary auto can use the reciprocal sum in both cases. Exponential
+methods are ``exponential_pair`` and ``exponential_fast``.
+An explicit caller registry keeps its certified method and baseline
+fallback. Set ``NRSS_XRD_BORN_AUTO=0`` to restore legacy automatic
+selection for diagnosis. Method overrides and physical checks continue
+to apply. An allocation failure can retry once on a separately certified
+route that still fits. Numerical errors are reported with their certificate
+or residual. Diagnostics give the requested, selected and executed methods,
+actual algorithms, tail bounds, tile sizes, live headroom and retry details.
+The ordered scan diagnostics appear under ``provenance["coherence"]``.
+
+``workspace_bytes`` bounds numerical scratch. On Linux,
+``NRSS_XRD_HOST_BUDGET_MIB`` bounds total worker RSS, including input,
+conversion and output storage. Available RAM, readable scheduler and
+controller limits, and finite process address space can reduce the budget.
+CUDA checks separate device headroom and any active pool limit. Ordinary
+CUDA calls use 80% of free memory in the current CUDA context. An assigned
+worker with a verified pre-context baseline can supply it in bytes as
+``NRSS_XRD_CUDA_INITIAL_FREE_BYTES`` with the device UUID in
+``CUDA_VISIBLE_DEVICES``. The worker then charges subsequent residency once
+against 80% of that baseline. Set ``NRSS_XRD_CUDA_BUDGET_MIB`` to supply a
+device budget within observed capacity. Pool, context and non-pool
+residency already contribute to device usage.
+
+The runnable ``examples/born_gaussian.py`` uses public defaults to evaluate
+a long-width Gaussian around the central and first reciprocal orders.
+
+Local and historical qualification
+----------------------------------
+
+For maintainer qualification, run ``scripts/check_born_performance.py`` with its study inputs and a fresh output directory. Choose the backend explicitly. The script checks signed amplitudes against a separately computed reference, measures prepared, fresh-plan and host-dataset scopes, records paired AB/BA timings over two new processes and separates host allocations from reserved device memory. The packet policy evaluates the prepared-native scope. A passing decision checks a staged registry through the public solver before atomic publication in the output directory. Inspect ``decision.json`` and ``activation.json`` for the result.
+
+To use a published recipe, construct ``Diffraction`` with ``backend_options={"recipe_registry": "/path/to/recipe-registry.json"}``. Eligibility requires the same package implementation, local hardware and software, thread environment, CPU affinity, precision, workspace, cache policy and exact verified tensor inputs in a plain ``at_q`` experiment. Prepare a fresh plan to capture a registry change. Stop passing the registry for a direct default, or use ``NRSS_XRD.qualification.restore_contractions(path)`` to restore the prior registry version under its local lock. Lesson 16 compares preparation, native execution and host conversion on a small CPU case.
 
 Frozen Glados workflow qualification
 ------------------------------------
@@ -83,46 +129,3 @@ Use ``scripts/launch_hardening.py index`` with the frozen manifest paths to
 bind the shards to one Git tree and wheel. Use its ``resume``, ``audit``
 and ``undo`` commands with that index. ``inspect`` prints the pinned
 interpreter, affinity and private registry paths for user calls.
-
-Automatic Born solvers
-----------------------
-
-Bulk Gaussian auto evaluates real-space and reciprocal-space tail
-certificates separately under the requested lag and tolerance limits.
-It admits each eligible route against live memory, then compares work
-estimated from the certified radii, motif, response channels and tiles.
-On CUDA, auto can also select the Hermitian real-space exponential
-implementation for separable work and the nine-node harmonic reduction
-for fixed-axis tracked Bragg rolls. Short rolls use explicit rotation.
-The signed harmonic calculation checks for cancellation before using the
-result. These defaults work without any calibration or registry.
-
-Use ``gaussian_pair`` to force real summation. On a general cell
-``gaussian_fast`` forces the reciprocal sum. On an exactly separable
-cell the explicit fast method keeps its original Hermitian real sum.
-Ordinary auto can use the reciprocal sum in both cases. Exponential
-methods are ``exponential_pair`` and ``exponential_fast``.
-An explicit caller registry keeps its certified method and baseline
-fallback. Set ``NRSS_XRD_BORN_AUTO=0`` to restore legacy automatic
-selection for diagnosis. Method overrides and physical checks continue
-to apply. An allocation failure can retry once on a separately certified
-route that still fits. Numerical errors are reported with their certificate
-or residual. Diagnostics give the requested, selected and executed methods,
-actual algorithms, tail bounds, tile sizes, live headroom and retry details.
-The ordered scan diagnostics appear under ``provenance["coherence"]``.
-
-``workspace_bytes`` bounds numerical scratch. On Linux,
-``NRSS_XRD_HOST_BUDGET_MIB`` bounds total worker RSS, including input,
-conversion and output storage. Available RAM, readable scheduler and
-controller limits, and finite process address space can reduce the budget.
-CUDA checks separate device headroom and any active pool limit. Ordinary
-CUDA calls use 80% of free memory in the current CUDA context. An assigned
-worker with a verified pre-context baseline can supply it in bytes as
-``NRSS_XRD_CUDA_INITIAL_FREE_BYTES`` with the device UUID in
-``CUDA_VISIBLE_DEVICES``. The worker then charges subsequent residency once
-against 80% of that baseline. Set ``NRSS_XRD_CUDA_BUDGET_MIB`` to supply a
-device budget within observed capacity. Pool, context and non-pool
-residency already contribute to device usage.
-
-The runnable ``examples/born_gaussian.py`` uses public defaults to evaluate
-a long-width Gaussian around the central and first reciprocal orders.
