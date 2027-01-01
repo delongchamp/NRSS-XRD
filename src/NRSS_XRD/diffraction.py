@@ -16,7 +16,7 @@ from . import __version__
 from .assignments import build_from_sidecar, orient_site_factors, read_yaml
 from .backends import available_backends, get_backend_info, known_backends, resolve_backend
 from .conventions import d_spacing_A, frozen, real_array, reciprocal_vectors, wavelength_A
-from .crystal import Crystal
+from .crystal import Crystal, _DerivedProvenance
 from .domains import shape_amplitude
 from .experiments import Beam, Experiment, Texture
 from .optics import OpticalConstants, _it92_coefficients
@@ -841,6 +841,7 @@ class Diffraction:
             phases = None
         polarization = self.beam.polarization
         domain = self.experiment.domain
+        cif = self.crystal._cif_provenance
         metadata = {
             "schema_version": 1,
             "package_version": __version__,
@@ -865,7 +866,7 @@ class Diffraction:
             "f0_mode": self.experiment.f0_mode,
             "apply_displacements": bool(self.experiment.apply_displacements),
             "f0_table": None if f0_model is None else "Gemmi IT92 neutral atoms",
-            "structure_source_sha256": None if self.crystal.provenance is None else self.crystal.provenance.source_sha256,
+            "structure_source_sha256": None if cif is None else cif.source_sha256,
             "backend": self.backend_info,
             "backend_options": dict(self.backend_options),
             "contraction_selected": contraction,
@@ -886,6 +887,11 @@ class Diffraction:
             "response_sha256": response_digest,
             "timings_s": {"prepare": perf_counter() - started},
         }
+        source = self.crystal.provenance
+        if isinstance(source, _DerivedProvenance):
+            metadata["structure_transformations"] = [
+                {"name": step.name, "groups": step.groups} for step in source.transformations
+            ]
         if tracking_geometry is not None:
             weight = self.experiment.friedel_weight
             metadata["friedel"] = {

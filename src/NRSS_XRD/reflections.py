@@ -68,10 +68,11 @@ def select_reflections(crystal, energy_eV, *, q_min_Ainv=0.0, q_max_Ainv=None, s
     )
     multiplicity = np.ones(len(hkl), dtype=np.int64)
     absent = np.zeros(len(hkl), dtype=bool)
-    if crystal.provenance is not None and len(crystal.provenance.operations) > 1:
+    cif = crystal._cif_provenance
+    if cif is not None and len(cif.operations) > 1:
         import gemmi
 
-        operations = gemmi.GroupOps([gemmi.Op(operation) for operation in crystal.provenance.operations])
+        operations = gemmi.GroupOps([gemmi.Op(operation) for operation in cif.operations])
         for index, indices in enumerate(hkl.tolist()):
             multiplicity[index] = len({tuple(op.apply_to_hkl(indices)) for op in operations})
             absent[index] = operations.is_systematically_absent(indices)

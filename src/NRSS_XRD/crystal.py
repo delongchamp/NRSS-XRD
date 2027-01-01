@@ -9,6 +9,12 @@ import numpy as np
 from .conventions import cell_matrix, frozen, length_A, real_array
 
 
+@dataclass(frozen=True, slots=True)
+class _DerivedProvenance:
+    source: object | None
+    transformations: tuple
+
+
 @dataclass(frozen=True, slots=True, eq=False, init=False)
 class Crystal:
     """Site positions, occupancies and Cartesian displacement covariances."""
@@ -74,6 +80,15 @@ class Crystal:
         object.__setattr__(self, "displacement_A2", frozen(covariance))
         object.__setattr__(self, "cell_A", None if matrix is None else frozen(matrix))
         object.__setattr__(self, "fractional", None if fractional_positions is None else frozen(fractional_positions))
+
+    @property
+    def _cif_provenance(self):
+        from .cif import CIFProvenance
+
+        source = self.provenance
+        if isinstance(source, _DerivedProvenance):
+            source = source.source
+        return source if isinstance(source, CIFProvenance) else None
 
     @classmethod
     def from_arrays(cls, positions, **kwargs):

@@ -50,7 +50,10 @@ def build_from_sidecar(path):
     optics_info = document["optics"]
     optical_path = path.parent / optics_info["file"]
     variant = optics_info.get("variant")
-    parent_records = {record.site_id: record for record in crystal.provenance.expansion}
+    cif = crystal._cif_provenance
+    if cif is None:
+        raise ValueError("assignment sidecars require CIF parent labels")
+    parent_records = {record.site_id: record for record in cif.expansion}
     known_parents = {record.parent_id for record in parent_records.values()}
     sites = document.get("sites", {})
     scalar = document.get("scalar_by_element", {})
@@ -111,10 +114,11 @@ def orient_site_factors(crystal, site_map, values):
         return np.stack([values[site_map.by_site[site]] for site in crystal.site_ids], axis=1), {}
     mates = {}
     basis_inverse = None
-    if crystal.provenance is not None:
+    cif = crystal._cif_provenance
+    if cif is not None:
         import gemmi
 
-        mates = {item.site_id: item for item in crystal.provenance.expansion}
+        mates = {item.site_id: item for item in cif.expansion}
         basis_inverse = np.linalg.inv(crystal.cell_A)
 
     answer = []
