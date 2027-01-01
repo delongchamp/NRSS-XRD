@@ -64,7 +64,7 @@ executor. Use a fresh output basename.
   named principal responses in ``p3ht.h5`` and matching ``sites.yaml`` for
   the archive round trip. In ``torsion_increments.csv`` use an explicit
   target tilt and the six ordered bond increments in degrees.
-  `Kayunkid et al. SI <https://acs.figshare.com/articles/2762989>`__ ·
+  `Kayunkid et al. SI record <https://api.figshare.com/v2/articles/2762989>`__ ·
   `Freychet et al. (2022), Figures 5–7 <https://api.crossref.org/works/10.1039/D2MH00244B>`__.
 * **19** uses the raw Karunasena snapshots ``Form_1_Alpha_PR20ns_anti.gro``
   and ``Form_1_Alpha_PR20ns_syn.gro`` (stage them as ``anti.gro`` and
