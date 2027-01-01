@@ -87,6 +87,7 @@ class PreparedWindowEdits:
 
     @property
     def resident_bytes(self):
+        """Bytes held by the prepared native window arrays."""
         return 0 if self._grams is None else self._grams.nbytes+self._signed_bytes
 
     def signed_means(self):
@@ -107,6 +108,7 @@ class PreparedWindowEdits:
         return result
 
     def release(self):
+        """Release retained window moments and signed means owned by this prepared object."""
         self._grams = None
         self._signed = None
 

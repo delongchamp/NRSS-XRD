@@ -5,6 +5,7 @@ import json
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
+from ._pixel_convergence import PIXEL_ABSOLUTE_TOLERANCE, REQUIRED_PASSES, successive_passes
 from .backends import resolve_backend
 from .conventions import real_array, wavelength_A
 from .cuda_memory import cuda_allocation_failure
@@ -53,7 +54,7 @@ def _pixel_regions(groups):
 
 
 def pixel_integral_scope(stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
-                         analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=1e-14,
+                         analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=PIXEL_ABSOLUTE_TOLERANCE,
                          max_order=33, backend="numpy", device=None, ray_block=256, trial_workspace_bytes=256 * 2**20,
                          aperture=None):
     """Fingerprint one exact DWBA pixel integral including its footprint and tolerances."""
@@ -294,7 +295,7 @@ def _pixel_orders(max_order):
 
 def layered_pixel_integral(
     stack, energies_eV, beam, panel, members, *, weights=None, roi=None,
-    analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=1e-14,
+    analyzer_weights=(1., 1.), analyzer_basis=None, rtol=1e-6, atol_electron2_sr=PIXEL_ABSOLUTE_TOLERANCE,
     max_order=33, backend="numpy", device=None, ray_block=None, recipe="direct",
     trial_workspace_bytes=None,
     propagation="dwba", recipe_registry=None, aperture=None,
@@ -497,8 +498,8 @@ def layered_pixel_integral(
                 if previous is not None:
                     delta = value - previous
                     errors[scan, v, u] = delta
-                    stable = stable + 1 if np.all(abs(delta) <= absolute+relative*abs(value)) else 0
-                if stable >= 2:
+                    stable = successive_passes(stable, value, delta, absolute, relative)
+                if stable >= REQUIRED_PASSES:
                     power[scan, v, u] = value
                     resolved[scan, v, u] = True
                     break
@@ -532,9 +533,9 @@ def layered_pixel_integral(
                         orders[scan, v, u] = order
                         delta = value-previous[v, u]
                         errors[scan, v, u] = delta
-                        stable[v, u] = stable[v, u] + 1 if np.all(abs(delta) <= absolute+relative*abs(value)) else 0
+                        stable[v, u] = successive_passes(stable[v, u], value, delta, absolute, relative)
                         previous[v, u] = value
-                        if stable[v, u] >= 2:
+                        if stable[v, u] >= REQUIRED_PASSES:
                             power[scan, v, u] = value
                             resolved[scan, v, u] = True
                         else:

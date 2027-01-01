@@ -6,7 +6,7 @@ from numbers import Integral
 
 import numpy as np
 
-from .crystal import Crystal
+from .crystal import Crystal, _DerivedProvenance
 from .sp2_dispatch import array_identity, physical_layered, workflow_call
 
 
@@ -99,7 +99,11 @@ class ConnectedTermination:
         positions = crystal.fractional+shifts
         if not np.allclose(positions-shifts, crystal.fractional, rtol=0., atol=16*np.finfo(float).eps):
             raise ValueError("group image shifts would lose fractional position precision")
-        provenance = dict(termination=self.name, image_groups=self.groups, source=crystal.provenance)
+        provenance = crystal.provenance
+        if isinstance(provenance, _DerivedProvenance):
+            provenance = _DerivedProvenance(provenance.source, (*provenance.transformations, self))
+        else:
+            provenance = _DerivedProvenance(provenance, (self,))
         return Crystal(positions, site_ids=crystal.site_ids, elements=crystal.elements, occupancy=crystal.occupancy,
                        displacement_A2=crystal.displacement_A2, cell=crystal.cell_A, fractional=True,
                        provenance=provenance)

@@ -38,6 +38,13 @@ class OOPRule:
 
     @classmethod
     def finite(cls, poles, spin_rad, *, crystal_datum=(1., 0., 0.), node_measure=None):
+        """Construct ordered inverse-pole and spin nodes for a finite population.
+
+        Poles are crystal-Cartesian vectors of shape (pole, 3). Rotations send
+        each pole to specimen +z, with ``crystal_datum`` providing zero spin.
+        Supply ordered spin angles in radians and an optional measure per pole.
+        The measure carries nonnegative mass with a positive sum.
+        """
         poles = real_array(poles, "poles")
         spin = real_array(spin_rad, "spin_rad")
         if poles.ndim != 2 or poles.shape[1] != 3 or not len(poles):
@@ -128,6 +135,7 @@ class OOPConvergence:
         return tuple(panels)
 
     def rules(self, *, _panels=None):
+        """Return the reference quadrature and independent beta, gamma, spin and joint refinements."""
         b, g, s = self.orders
         caps = (("beta", (b+4, g, s), 0., 0.), ("gamma", (b, g+5, s), .37, 0.),
                 ("spin", (b, g, s+8), 0., .61), ("all", (b+4, g+5, s+8), .37, .61))
@@ -873,6 +881,7 @@ class LayeredPowder:
             return OOPResult(value, diagnostics)
 
     def continuous_scope(self, family, convergence, parameters, density, *, return_host=True, rule=None):
+        """Fingerprint a continuous powder request, including angular support, density and return residency."""
         values = _parameters(parameters)
         panels = convergence._panels(values)
         if rule is None:
@@ -1030,6 +1039,7 @@ class PreparedOOPSweep:
 
     @property
     def resident_bytes(self):
+        """Bytes of retained basis data on the selected backend."""
         return 0 if self._data is None else self._data.nbytes
 
     def release(self):
@@ -1037,6 +1047,13 @@ class PreparedOOPSweep:
         self._data = None
 
     def run(self, weights, *, fields=None, coherency=None, recipe="auto", recipe_registry=None, return_host=True):
+        """Evaluate ordered pole-weight rows against the prepared spin basis.
+
+        Fields may be changed when the basis was prepared for multiple
+        incident states. A fixed-field basis retains its original state.
+        The answer is analyzer-resolved power on the prepared rays.
+        Set ``return_host=False`` to retain native arrays. Rebuild after release.
+        """
         if self._data is None:
             raise ValueError("released powder basis must be rebuilt")
         fixed = self._density is not None
@@ -1204,14 +1221,23 @@ class PreparedContinuousOOP:
 
     @property
     def resident_bytes(self):
+        """Bytes of retained basis data on the selected backend."""
         return sum(sweep.resident_bytes for _, sweep in self._sweeps)
 
     def release(self):
+        """Release the retained angular bases and close this prepared sweep."""
         for _, sweep in self._sweeps:
             sweep.release()
         self._released = True
 
     def run(self, parameters, *, fields=None, coherency=None, recipe="auto", recipe_registry=None):
+        """Evaluate density parameter rows with independent angular refinements.
+
+        Rebuild the retained basis when the angular support changes.
+        Compare reference and refined rules and raise on unresolved
+        quadrature. Results include density moments, power and diagnostics.
+        Prepare a new object after release.
+        """
         if self._released:
             raise ValueError("released powder basis must be rebuilt")
         values = _parameters(parameters)

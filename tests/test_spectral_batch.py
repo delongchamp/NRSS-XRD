@@ -87,3 +87,30 @@ def test_joint_spectral_scan_and_native_paths(backend):
                 actual = medium.to_host(paths[index][ei])
                 np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-13)
         assert batch.trace["permittivity_upload_bytes"] < 2*rays.shape[0]*len(stack.layers)*32
+
+
+@pytest.mark.gpu
+def test_scan_auto_recovers_cuda_exhaustion_without_stale_output(monkeypatch):
+    import cupy as cp
+    from NRSS_XRD import layered_scan, spectral_batch
+
+    stack, light, panel, donors = _spectral_case()
+    plan = prepare_layered_scan(stack, light, panel, donors, weights=[.31, .64, .05])
+    expected = plan.run(backend="cupy", recipe="direct")
+    attempts = []
+
+    def choose(*args, **kwargs):
+        return "spectral_batch"
+
+    def fail(*args, **kwargs):
+        attempts.append("spectral_batch")
+        scratch = cp.zeros(32)
+        raise cp.cuda.memory.OutOfMemoryError(scratch.nbytes, scratch.nbytes)
+
+    monkeypatch.setattr(layered_scan, "read_workflow_recipe", choose)
+    monkeypatch.setattr(spectral_batch, "run_spectral_scan", fail)
+    recovered = plan.run(backend="cupy", recipe="auto", recipe_registry="example.json")
+    assert attempts == ["spectral_batch"]
+    assert json.loads(recovered.attrs["provenance_json"])["cuda_memory_fallback"]
+    for name in ("node_valid", "q_lab_node_xyz", "I_node_analyzed_integral", "coverage"):
+        np.testing.assert_array_equal(recovered[name], expected[name])

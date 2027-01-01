@@ -1,37 +1,76 @@
-Installed tutorials
-===================
+Tutorials
+=========
 
-Use ``pip install NRSS-XRD[tutorials,md]`` for the full CPU teaching environment. NumPy is selected by default. Copy the lessons into your own writable directory before executing them. The default examples generate their small fixtures locally.
+Start with an experiment question. Each lesson runs in an independent CPU
+kernel and uses synthetic models. Lesson 08 also uses the molecular extra.
 
-.. code-block:: python
+Copy clean notebooks from a locked checkout.
 
-   from NRSS_XRD import tutorials
+.. code-block:: bash
 
-   print(tutorials.list())
-   tutorials.copy("nrss-xrd-lessons")
+   uv sync --locked --extra tutorials --extra md
+   uv run --no-sync python -c 'from NRSS_XRD import tutorials; tutorials.copy("nrss-xrd-lessons")'
 
-The lessons cover the first signed structure factor, sulfur optics, pole and texture, signed scalar and Debye interference, thin-film panels, pgBTTT ensembles, coherence, layered fields, timing, and finite-repeat azimuth sampling. Set ``NRSS_XRD_BUILD_PACKET`` to the extracted build packet to include the supplied P3HT spectra and CIF. Set ``NRSS_XRD_PGBTTT_MODELS`` to the generated full q-profile archive to inspect the two sets of seeds. The training examples label their synthetic inputs and link to the maintained replay commands for exact packet fixtures.
+Open the resulting directory in a notebook frontend such as JupyterLab or
+VS Code. The tutorials extra provides plotting and kernel dependencies.
 
-Lesson 13 compares a statistical coherence length with whole-repeat sizing.
-It includes a connected P3HT image choice, a bulk Gaussian map and a fixed
-film scan across the critical angle.
+First experiments
+-----------------
 
-Friedel pair exercises
+* `01 Why does one reflection disappear? <../src/NRSS_XRD/data/tutorials/01-missing-reflections.ipynb>`_
+* `02 Which 50–50 average does a diffraction peak measure? <../src/NRSS_XRD/data/tutorials/02-friedel-pairs.ipynb>`_
+* `03 What does sulfur-edge diffraction tell us about tilt? <../src/NRSS_XRD/data/tutorials/03-sulfur-edge-and-tilt.ipynb>`_
+* `04 Why do a pixel and a tracked peak disagree? <../src/NRSS_XRD/data/tutorials/04-fixed-panel-and-moving-peaks.ipynb>`_
+
+Orientation and integration
+---------------------------
+
+* `05 What remains free when a pole is fixed? <../src/NRSS_XRD/data/tutorials/05-poles-and-roll.ipynb>`_
+* `06 How does a powder remember a distance? <../src/NRSS_XRD/data/tutorials/06-debye-powder-average.ipynb>`_
+* `07 When do a sector and a panel measure the same power? <../src/NRSS_XRD/data/tutorials/07-powder-sectors-and-apertures.ipynb>`_
+
+Structure and disorder
 ----------------------
 
-Start with lesson 03. Compare the signed intensities 4 and 0 with the equal-grain mean 2 and the mirror-cell result 1. Vary the population separately from the two site occupancies. Lesson 01 retains the signed sulfur tensors while averaging projected signals. Lessons 02 and 04 distinguish pole populations from fixed pixels. Lesson 05 combines the raw powers across signs and snapshots. Lesson 06 varies the side correlation and plots its scattering between Bragg orders. Lesson 07 demonstrates coherent paths within a grain and incoherent addition across reversed grain orientations. See :doc:`tracked` for the signed compatibility setting.
+* `08 How does the integration window affect an ion-position inference? <../src/NRSS_XRD/data/tutorials/08-pgbttt-ion-positions.ipynb>`_
+* `09 Can equal ion loading produce different diffuse scattering? <../src/NRSS_XRD/data/tutorials/09-correlated-disorder.ipynb>`_
+* `10 What changes when a crystallite ends one cell later? <../src/NRSS_XRD/data/tutorials/10-finite-crystal-cuts.ipynb>`_
+* `11 Can a peak width identify a coherence model? <../src/NRSS_XRD/data/tutorials/11-coherence-windows.ipynb>`_
 
-From the source checkout, ``scripts/run_tutorials.py`` runs the installed notebooks in fresh kernels. Each lesson writes labeled numerical products in its working directory. Add ``--html`` with nbconvert installed to save HTML too. Set ``NRSS_XRD_TUTORIAL_CUDA=1`` on a CUDA device to include CuPy in the layered, prepared-execution and split-sampling lessons.
+Films, measurement and computation
+----------------------------------
+
+* `12 Which feature comes from the optical fields? <../src/NRSS_XRD/data/tutorials/12-yoneda-enhancement.ipynb>`_
+* `13 How can 257 angles miss an angular variation? <../src/NRSS_XRD/data/tutorials/13-azimuth-convergence.ipynb>`_
+* `14 What changes during an ordered energy scan? <../src/NRSS_XRD/data/tutorials/14-layered-energy-scans.ipynb>`_
+* `15 Can a window imitate a spectral change? <../src/NRSS_XRD/data/tutorials/15-detector-response-and-peak-area.ipynb>`_
+* `16 What can I reuse after an optical edit? <../src/NRSS_XRD/data/tutorials/16-prepared-calculations.ipynb>`_
+
+Execution and publication
+-------------------------
+
+From a checkout, use a fresh empty destination for every command.
+
+.. code-block:: bash
+
+   uv run --no-sync python scripts/run_tutorials.py /tmp/nrss-xrd-lessons
+   uv run --no-sync python scripts/run_tutorials.py --check /tmp/nrss-xrd-check
+   uv run --no-sync python scripts/run_tutorials.py --refresh --lesson 02 /tmp/nrss-xrd-refresh
+
+Omit the selector to run every lesson. Repeat ``--lesson`` for multiple
+selections. The runner places clean copies in ``input/`` and executed copies
+in individual lesson directories. Optional ``--html`` requires nbconvert
+in the same environment.
+
+The checkout and source distribution contain the canonical executed notebooks.
+Wheels and ``tutorials.copy()`` provide the same authored cells with empty
+outputs. Use ``--refresh`` to update selected canonical files after successful
+execution. The ``--check`` mode checks the saved content fingerprint, checks
+sibling links and runs clean copies without editing the source. Review
+numeric checks and figures before committing refreshed output. For a dense
+figure whose embedded raster is dropped in GitHub previews, tag the figure
+cell ``dense-png`` and publish the PNG.
 
 .. autofunction:: NRSS_XRD.tutorials.list
 
 .. autofunction:: NRSS_XRD.tutorials.copy
-
-Lesson 10 compares a supplied population with an independently refined
-continuous azimuth average. It includes a capped example, a shared lattice
-moment cache and a balanced sulfur tensor edit.
-
-Lesson 11 exports signed poles, integrates a polarized ring and compares
-its explicit rays against the same fixed-panel samples. Lesson 12 works
-through an ordered layered energy scan, rectangular footprint dose,
-fixed and moving aperture sums and a bin-integrated peak fit.

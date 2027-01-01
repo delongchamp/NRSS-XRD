@@ -1,28 +1,47 @@
 NRSS-XRD
 ========
 
-NRSS-XRD computes signed X-ray diffraction amplitudes from atomic structures and optical responses. It uses ångströms and electronvolts internally. Install the wheel with uv pip install and add the gpu extra for CUDA 13 systems with a compatible driver.
+Predict resonant X-ray diffraction from atom positions, site optical tensors
+and experimental geometry. Start with :doc:`tutorials` or run the signed
+two-site example in ``examples/signed_dimer.py``.
+
+User guides
+-----------
 
 .. toctree::
    :maxdepth: 2
 
+   tutorials
+   results
    optical_inputs
-   validation
    tracked
    texture
    molecular
+
+Method reference
+----------------
+
+.. toctree::
+   :maxdepth: 2
+
    layered
    coherence
    performance
-   tutorials
    api
 
-Quick start
------------
+Validation and maintenance
+--------------------------
 
-Run examples/signed_dimer.py in the checkout or source distribution. A Diffraction object owns the state for one experiment. The geometry, site assignments and native spectra are separate inputs. Prepare a captured plan with prepare(), run it with run() and release the last result with release_runtime(). Set preserve_cache=False to release the captured plan too.
+.. toctree::
+   :maxdepth: 2
+
+   validation
 
 NRSS migration
 --------------
 
-Use atom positions and a material registry in place of a voxel grid. Site-local tensors and crystal poses describe orientation. The Energies property keeps scan order and duplicate values. EAngleRotation uses start, step and end in degrees and retains individual fields. Specify the observable through Experiment and get labelled results with the run lifecycle.
+Use atom positions and a material registry in place of a voxel grid. Site-local
+tensors and crystal poses describe orientation. The ``Energies`` property
+keeps scan order and duplicate values. ``EAngleRotation`` uses start, step
+and end in degrees and retains individual fields. Specify the observable
+through ``Experiment`` and get labeled results with the run lifecycle.

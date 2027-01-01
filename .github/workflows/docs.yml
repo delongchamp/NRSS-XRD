@@ -13,4 +13,4 @@ jobs:
       - run: uv run --no-sync python examples/signed_dimer.py
       - run: uv run --no-sync python examples/thiophene_frame.py
       - run: uv run --no-sync python examples/panel_texture.py
-      - run: uv run --no-sync python scripts/run_tutorials.py /tmp/nrss-xrd-tutorials
+      - run: uv run --no-sync python scripts/run_tutorials.py --check /tmp/nrss-xrd-tutorials

@@ -1,0 +1,131 @@
+[
+  {
+    "filename": "01-missing-reflections.ipynb",
+    "question": "Why does one reflection disappear?",
+    "unit": "First experiments",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "02-friedel-pairs.ipynb",
+    "question": "Which 50–50 average does a diffraction peak measure?",
+    "unit": "First experiments",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "03-sulfur-edge-and-tilt.ipynb",
+    "question": "What does sulfur-edge diffraction tell us about tilt?",
+    "unit": "First experiments",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "04-fixed-panel-and-moving-peaks.ipynb",
+    "question": "Why do a pixel and a tracked peak disagree?",
+    "unit": "First experiments",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "05-poles-and-roll.ipynb",
+    "question": "What remains free when a pole is fixed?",
+    "unit": "Orientation and integration",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "06-debye-powder-average.ipynb",
+    "question": "How does a powder remember a distance?",
+    "unit": "Orientation and integration",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "07-powder-sectors-and-apertures.ipynb",
+    "question": "When do a sector and a panel measure the same power?",
+    "unit": "Orientation and integration",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "08-pgbttt-ion-positions.ipynb",
+    "question": "How does the integration window affect an ion-position inference?",
+    "unit": "Structure and disorder",
+    "extras": [
+      "tutorials",
+      "md"
+    ]
+  },
+  {
+    "filename": "09-correlated-disorder.ipynb",
+    "question": "Can equal ion loading produce different diffuse scattering?",
+    "unit": "Structure and disorder",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "10-finite-crystal-cuts.ipynb",
+    "question": "What changes when a crystallite ends one cell later?",
+    "unit": "Structure and disorder",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "11-coherence-windows.ipynb",
+    "question": "Can a peak width identify a coherence model?",
+    "unit": "Structure and disorder",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "12-yoneda-enhancement.ipynb",
+    "question": "Which feature comes from the optical fields?",
+    "unit": "Films, measurement and computation",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "13-azimuth-convergence.ipynb",
+    "question": "How can 257 angles miss an angular variation?",
+    "unit": "Films, measurement and computation",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "14-layered-energy-scans.ipynb",
+    "question": "What changes during an ordered energy scan?",
+    "unit": "Films, measurement and computation",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "15-detector-response-and-peak-area.ipynb",
+    "question": "Can a window imitate a spectral change?",
+    "unit": "Films, measurement and computation",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "16-prepared-calculations.ipynb",
+    "question": "What can I reuse after an optical edit?",
+    "unit": "Films, measurement and computation",
+    "extras": [
+      "tutorials"
+    ]
+  }
+]

@@ -2,12 +2,12 @@
 
 from collections import Counter
 from dataclasses import dataclass, field, fields
-from hashlib import sha256
 from itertools import product
 from math import fsum
 
 import numpy as np
 
+from ._identity import array_identity as _array_identity
 from .coherence_window import CoherenceDomain, CoherenceMoments, UnsupportedCoherenceModelError, box_moments
 from .conventions import complex_expm1 as _complex_expm1, frozen, real_array, unit_vector, wavelength_A
 from .crystal import Crystal
@@ -349,10 +349,6 @@ def _coherent_regions(regions):
     if not regions or not all(isinstance(region, ScatteringRegion) for region in regions):
         raise TypeError("regions must contain one or more ScatteringRegion objects")
     return regions
-
-
-def _array_identity(array):
-    return (array.dtype.str, array.shape, sha256(array.tobytes()).hexdigest())
 
 
 def _validate_recipe(recipe, workspace_bytes):
@@ -717,7 +713,20 @@ class LayeredScattering:
 
     def window_power(self, regions, *, fields=None, coherency=None, analyzer_basis=None, method="auto", max_lags=257,
                      recipe_registry=None):
-        """Return analyzed per-cell and per-window powers with the signed mean Jones matrix."""
+        """Project the second moment of a statistical window within a fixed stack.
+
+        Pass a coherent region or region group supported by the prepared layer
+        geometry. The box must fit inside its homogeneous layer. Jones paths
+        interfere within the region before powers are formed. Supply transverse
+        lab-frame Jones fields or coherencies and an optional analyzer reference.
+
+        Return native analyzed powers with axes (ray, analyzer, incident) in e²,
+        first per expected cell and then per window, followed by the signed mean
+        Jones amplitude (ray, 2, 2) and diagnostics. Dividing by expected cell
+        count gives per-cell power. The squared mean amplitude alone leaves out
+        window fluctuations. The route and lag cap control statistical
+        convergence. Fixed-stack propagation includes attenuation.
+        """
         regions = _coherent_regions(regions)
         physical = lambda: self._window_power_inputs(regions, fields, coherency, analyzer_basis, max_lags)
 

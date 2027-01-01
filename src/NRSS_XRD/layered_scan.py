@@ -154,11 +154,6 @@ class PreparedLayeredScan:
         fields = schedule.beam.fields([0.])
         n_fields = len(schedule.beam.coherencies) if fields is None else len(fields)
         dims = ("scan", "node", "v", "u")
-        valid = np.zeros((*shape, *self.panel.shape), dtype=bool)
-        q = np.full((*valid.shape, 3), np.nan)
-        angle = np.full(valid.shape, np.nan)
-        power = np.full((*valid.shape, 2, n_fields), np.nan)
-        integral = np.full_like(power, np.nan)
         if self.propagation != "dwba" and recipe != "direct":
             raise ValueError("Born and straight paths require the direct recipe")
         if recipe_registry is not None and (recipe != "auto" or self.propagation != "dwba"):
@@ -221,66 +216,70 @@ class PreparedLayeredScan:
                 broadcast_optics=broadcast_optics, tile_order=tile_order,
             )
             routes["spectral_batch"] = len(spectral_trace)
-        for flat, ((scan, node), groups) in enumerate(zip(np.ndindex(shape), self.members, strict=True)):
-            if spectral_trace is not None:
-                break
-            if self._geometry[flat] is not None:
-                q[scan, node] = self._geometry[flat].q_lab_xyz.values[0]
-            if groups is None:
-                continue
-            energy = schedule.nodes_eV[scan, node]
-            beam = schedule.beam_at(scan, node)
-            window = self._aperture_nodes[flat]
-            node_roi = self._solve_roi
-            if window is not None and not self.pixel_integral:
-                node_roi = window.computable_center & (window.accepted_solid_angle_sr > 0)
-            kwargs = dict(weights=self.weights, roi=node_roi, analyzer_weights=self.analyzer_weights,
-                          analyzer_basis=self.analyzer_basis, backend=backend, device=device, recipe=recipe,
-                          ray_block=ray_block, trial_workspace_bytes=trial_workspace_bytes)
-            if self.pixel_integral:
-                product = layered_pixel_integral(self.stack, [energy], beam, self._solve_panel, groups,
-                                                 propagation=self.propagation, rtol=rtol, max_order=max_order,
-                                                 aperture=self.aperture, **kwargs)
-                if np.any(product.pixel_active & ~product.pixel_resolved):
-                    loc = np.argwhere((product.pixel_active & ~product.pixel_resolved).values)[0, 1:]
-                    reason = product.pixel_exhaustion.values[(0, *loc)]
-                    raise ValueError(f"unresolved pixel integral at scan {scan}, node {node}, v/u {loc.tolist()}; {reason}")
-                omega = product.solid_angle_sr.values
-                integral[scan, node] = product.I_pixel_analyzed.values[0]
-                power[scan, node] = integral[scan, node]/np.where(omega > 0, omega, 1.)[..., None, None]
-            elif self.propagation == "dwba":
-                product = layered_panel(self.stack, [energy], beam, self._solve_panel, groups, **kwargs)
-                omega = product.solid_angle_sr.values if window is None else window.accepted_solid_angle_sr
-                power[scan, node] = product.I_analyzed.values[0]
-                integral[scan, node] = power[scan, node]*omega[..., None, None]
-            else:
-                product = self._geometry[flat]
-                omega = product.solid_angle_sr.values if window is None else window.accepted_solid_angle_sr
-                _, _, allowed = _layered_center_support(product)
-                if node_roi is not None:
-                    allowed = allowed & node_roi
-                output = power[scan, node].reshape(-1, 2, n_fields)
-                rays = product.k_out_unit.values.reshape(-1, 3)
-                ids = np.flatnonzero(allowed)
-                native = resolve_backend(backend, device)
-                with native.context():
-                    for i in range(0, len(ids), ray_block):
-                        pixels = ids[i:i+ray_block]
-                        value = grazing_born_power(
-                            native, self.stack, energy, beam, rays[pixels], groups, self.weights,
-                            self.analyzer_basis, self._attenuation[flat],
-                        )
-                        output[pixels] = native.to_host(value)
-                integral[scan, node] = power[scan, node]*omega[..., None, None]
-            if self.propagation == "dwba" or self.pixel_integral:
-                node_routes = json.loads(product.attrs["provenance_json"])["executed_group_tiles"]
-            else:
-                node_routes = {self.propagation: (len(ids)+ray_block-1)//ray_block}
-            for method, count in node_routes.items():
-                routes[method] = routes.get(method, 0)+count
-            valid[scan, node] = allowed[0] if self.propagation != "dwba" and not self.pixel_integral else product.valid.values[0]
-            angle[scan, node] = omega
-            q[scan, node] = product.q_lab_xyz.values[0]
+        else:
+            valid = np.zeros((*shape, *self.panel.shape), dtype=bool)
+            q = np.full((*valid.shape, 3), np.nan)
+            angle = np.full(valid.shape, np.nan)
+            power = np.full((*valid.shape, 2, n_fields), np.nan)
+            integral = np.full_like(power, np.nan)
+            for flat, ((scan, node), groups) in enumerate(zip(np.ndindex(shape), self.members, strict=True)):
+                if self._geometry[flat] is not None:
+                    q[scan, node] = self._geometry[flat].q_lab_xyz.values[0]
+                if groups is None:
+                    continue
+                energy = schedule.nodes_eV[scan, node]
+                beam = schedule.beam_at(scan, node)
+                window = self._aperture_nodes[flat]
+                node_roi = self._solve_roi
+                if window is not None and not self.pixel_integral:
+                    node_roi = window.computable_center & (window.accepted_solid_angle_sr > 0)
+                kwargs = dict(weights=self.weights, roi=node_roi, analyzer_weights=self.analyzer_weights,
+                              analyzer_basis=self.analyzer_basis, backend=backend, device=device, recipe=recipe,
+                              ray_block=ray_block, trial_workspace_bytes=trial_workspace_bytes)
+                if self.pixel_integral:
+                    product = layered_pixel_integral(self.stack, [energy], beam, self._solve_panel, groups,
+                                                     propagation=self.propagation, rtol=rtol, max_order=max_order,
+                                                     aperture=self.aperture, **kwargs)
+                    if np.any(product.pixel_active & ~product.pixel_resolved):
+                        loc = np.argwhere((product.pixel_active & ~product.pixel_resolved).values)[0, 1:]
+                        reason = product.pixel_exhaustion.values[(0, *loc)]
+                        raise ValueError(f"unresolved pixel integral at scan {scan}, node {node}, v/u {loc.tolist()}; {reason}")
+                    omega = product.solid_angle_sr.values
+                    integral[scan, node] = product.I_pixel_analyzed.values[0]
+                    power[scan, node] = integral[scan, node]/np.where(omega > 0, omega, 1.)[..., None, None]
+                elif self.propagation == "dwba":
+                    product = layered_panel(self.stack, [energy], beam, self._solve_panel, groups, **kwargs)
+                    omega = product.solid_angle_sr.values if window is None else window.accepted_solid_angle_sr
+                    power[scan, node] = product.I_analyzed.values[0]
+                    integral[scan, node] = power[scan, node]*omega[..., None, None]
+                else:
+                    product = self._geometry[flat]
+                    omega = product.solid_angle_sr.values if window is None else window.accepted_solid_angle_sr
+                    _, _, allowed = _layered_center_support(product)
+                    if node_roi is not None:
+                        allowed = allowed & node_roi
+                    output = power[scan, node].reshape(-1, 2, n_fields)
+                    rays = product.k_out_unit.values.reshape(-1, 3)
+                    ids = np.flatnonzero(allowed)
+                    native = resolve_backend(backend, device)
+                    with native.context():
+                        for i in range(0, len(ids), ray_block):
+                            pixels = ids[i:i+ray_block]
+                            value = grazing_born_power(
+                                native, self.stack, energy, beam, rays[pixels], groups, self.weights,
+                                self.analyzer_basis, self._attenuation[flat],
+                            )
+                            output[pixels] = native.to_host(value)
+                    integral[scan, node] = power[scan, node]*omega[..., None, None]
+                if self.propagation == "dwba" or self.pixel_integral:
+                    node_routes = json.loads(product.attrs["provenance_json"])["executed_group_tiles"]
+                else:
+                    node_routes = {self.propagation: (len(ids)+ray_block-1)//ray_block}
+                for method, count in node_routes.items():
+                    routes[method] = routes.get(method, 0)+count
+                valid[scan, node] = allowed[0] if self.propagation != "dwba" and not self.pixel_integral else product.valid.values[0]
+                angle[scan, node] = omega
+                q[scan, node] = product.q_lab_xyz.values[0]
         reported = valid & readout
         live = np.broadcast_to(reported[..., None, None], power.shape)
         mean, coverage = schedule.average_intensity(power, valid=live)

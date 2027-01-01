@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from ._normalization import reference_ratio
 from .conventions import cartesian_A, rotation, wavelength_A
 from .polarization import analyzer_vectors, jones_channels, outgoing_analyzers, transverse_frame
 
@@ -245,16 +246,10 @@ def finish_tracking(xp, variables, coordinates, energies, experiment):
                 mixed = w * values[:, :, 0] + (1 - w) * values[:, :, 1]
             variables[name] = (dims[:2] + dims[3:], mixed, dict(attrs, friedel_weight=w))
     if experiment.normalize_at_eV is not None:
-        matches = np.flatnonzero(energies == experiment.normalize_at_eV)
-        if len(matches) != 1:
-            raise ValueError("normalize_at_eV must occur exactly once within Energies")
-        index = matches[0]
         dims, total, _ = variables["I_raw"]
-        live = variables["valid"][1]
-        denominator = total[index]
-        supported = live[index, :, None] & (denominator > 0)
-        quotient = total / xp.where(supported, denominator, 1)
+        live = variables["valid"][1][..., None]
+        ratio = reference_ratio(xp, total, energies, experiment.normalize_at_eV, valid=live)
         variables["I_norm"] = (
-            dims, xp.where(live[..., None] & supported, quotient, xp.nan),
+            dims, ratio,
             {"units": "1", "reference_eV": experiment.normalize_at_eV},
         )

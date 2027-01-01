@@ -18,7 +18,17 @@ from .texture import Texture
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
 class Beam:
-    """Incident propagation direction and one transverse Jones vector in lab XYZ."""
+    """Incident propagation and transverse polarization in lab XYZ.
+
+    Provide one Jones ``polarization`` vector of length 3, a batch of
+    ``fields`` of shape (incident, 3), or transverse positive-semidefinite
+    ``coherency`` matrices of shape (incident, 3, 3). Jones states describe
+    coherent fields. A coherency can represent partial polarization and
+    is contracted directly in intensity. Both explicit modes retain an
+    ``incident`` axis and require the single default EAngleRotation.
+    ``k_in`` is a unit propagation direction. Polarization is normalized
+    and follows the exp(-i ωt) convention.
+    """
 
     k_in: np.ndarray
     polarization: np.ndarray | None
@@ -237,12 +247,26 @@ class Experiment:
 
     @classmethod
     def at_q(cls, q_xyz, *, unit="A^-1", solver="born", f0_mode="finite_q", apply_displacements=True, domain=None):
-        """Evaluate amplitude at signed Cartesian q samples in crystal coordinates."""
+        """Evaluate the amplitude at signed Cartesian q in crystal coordinates.
+
+        Give a row or an ordered array of shape (ray, 3). The default unit is
+        angular Å⁻¹ and the phase is ``exp(-i q·r)``. The amplitude can include
+        the forward point, finite repeats and displacement corrections.
+        ``f0_mode="as_tabulated"`` uses the supplied factors directly.
+        The result keeps the requested q order along ``ray``.
+        """
         return cls("at_q", solver, reciprocal_A(q_xyz, unit), f0_mode=f0_mode, apply_displacements=apply_displacements, domain=domain)
 
     @classmethod
     def structure_factors(cls, hkl, *, solver="born", f0_mode="finite_q", apply_displacements=True, domain=None):
-        """Evaluate amplitude at signed reciprocal lattice indices."""
+        """Evaluate amplitudes at nonzero signed Miller indices of a periodic crystal.
+
+        Give one integer triple or ordered rows of shape (reflection, 3). Direct
+        cell vectors are columns in Å and determine q in angular Å⁻¹. Both signs,
+        duplicate rows and request order are preserved. Complex amplitudes in e
+        and powers in e² retain the ``reflection`` axis. Use :meth:`at_q` for the
+        forward factor.
+        """
         return cls("structure_factors", solver, hkl=hkl, f0_mode=f0_mode, apply_displacements=apply_displacements, domain=domain)
 
     @classmethod
@@ -260,7 +284,10 @@ class Experiment:
         one row. The same roll distribution applies about each signed pole.
         ``I_signed`` retains the two projected powers on ``friedel_sign``.
         ``I_raw`` and ``I_analyzed`` mix powers before energy normalization.
-        Amplitudes and poses remain separate on the sign axis.
+        Amplitudes and poses remain separate on the sign axis. The ordered
+        ``scan`` and ``reflection`` dimensions lead the result. Unreachable
+        Bragg poses are masked. A requested ``normalize_at_eV`` must match one
+        scan slot exactly. Unsupported or dark references give NaN.
 
         Use ``friedel_weight=None`` for the original signed rows, including
         repeated indices. This also avoids computing the opposite pose.

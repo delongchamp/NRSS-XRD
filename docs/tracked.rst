@@ -39,4 +39,4 @@ With ``friedel_weight=w``, the listed orientation has mass w and the opposite ha
 * Complex amplitudes, Jones quantities, crystal q and rotation matrices retain both signs. Lab q, the outgoing ray, analyzer basis, d-spacing and validity are common. No phase is assigned to the intensity mixture. For multi-roll runs ``I_from_mean_f`` mixes the two per-sign diagnostics after the separate amplitude averages over roll.
 * ``structure_factors`` and ``at_q`` preserve the exact requested indices and wavevectors. A fixed detector or DWBA solver uses the supplied grain population. Put both orientations in that population if appropriate. A 2D spin around the film normal preserves a preferred polarity. An already complete distribution needs no extra sign average.
 
-Lesson 03 demonstrates a bright and dark pair, a mirror cell and unequal up and down grain populations. Lesson 06 shows the additional variance of random or correlated occupations.
+Lesson 02 demonstrates a bright and dark pair, a mirror cell and unequal up and down grain populations. Lesson 09 shows the additional variance of random or correlated occupations.
