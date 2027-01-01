@@ -65,7 +65,7 @@ def execute(document, working):
         ipc = Path(sockets) / "zmq"
         manager = KernelManager(kernel_name="nrss-xrd-tutorial", transport="ipc", ip=str(ipc),
                                 connection_file=f"{ipc}.json")
-        client = NotebookClient(document, km=manager, timeout=180,
+        client = NotebookClient(document, km=manager, startup_timeout=120, timeout=180,
                                 resources={"metadata": {"path": str(working)}})
         client.execute(cleanup_kc=True)
     document.cells.pop(0)
@@ -142,7 +142,7 @@ def main():
             refreshed[original] = (raw, notebook_bytes(executed))
         (working / notebook.name).write_bytes(notebook_bytes(executed))
         if args.html:
-            rendered, _ = HTMLExporter().from_notebook_node(nbformat.from_dict(executed))
+            rendered, _ = HTMLExporter().from_filename(working / notebook.name)
             (working / f"{notebook.stem}.html").write_text(rendered, encoding="utf-8")
         print(f"PASS {notebook.name} ({perf_counter() - start:.2f} s, {len(figures)} figures)", flush=True)
     if refreshed and tuple(authored_inputs()) != inputs:
