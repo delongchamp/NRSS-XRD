@@ -32,6 +32,8 @@ from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
 from .tracking import finish_tracking, prepare_tracking, project_tracked
 from .tensors import combine_tensors, moment_from_Q, uniaxial_Q
 
+_PHASE_CACHE_VERSION = "direct-phase-v1"
+
 __all__ = [
     "Beam", "Crystal", "Diffraction", "DiffractionResult", "Experiment", "Material",
     "OpticalConstants", "PreparedDiffraction", "SiteMap", "Texture",
@@ -718,15 +720,7 @@ class Diffraction:
             print(f"Validated {len(prepared.energies)} scans and reciprocal shape {prepared.q_xyz.shape[:-1]}")
         return True
 
-    def prepare(self):
-        """Capture immutable inputs and reuse the plan until settings change."""
-        from .coherence_window import CoherenceDomain
-
-        if self._prepared is not None:
-            return self._prepared
-        started = perf_counter()
-        energies = frozen(self.Energies)
-        angles = frozen(_angles(self.EAngleRotation))
+    def _prepare_geometry(self, energies, angles):
         panel_geometry = None
         powder_geometry = None
         if self.experiment.observable == "fixed_panel":
@@ -741,6 +735,82 @@ class Diffraction:
             if self.crystal.cell_A is None:
                 raise ValueError("experiment.hkl requires crystal.cell_A")
             q_xyz = frozen(reciprocal_vectors(self.crystal.cell_A, self.experiment.signed_hkl))
+        return q_xyz, panel_geometry, powder_geometry
+
+    def _run_metadata(self, started, energies, tracking_geometry, f0_model, contraction, scope, roll_scope,
+                      geometry_digest, response_digest, phase_cached, reused_phase, scalar_groups):
+        polarization = self.beam.polarization
+        domain = self.experiment.domain
+        cif = self.crystal._cif_provenance
+        metadata = {
+            "schema_version": 1,
+            "package_version": __version__,
+            "python_version": platform.python_version(),
+            "energy_eV": self.Energies,
+            "wavelength_A": wavelength_A(energies).tolist(),
+            "EAngleRotation_deg": self.EAngleRotation,
+            "k_in": self.beam.k_in.tolist(),
+            "incident_jones_real": None if polarization is None else polarization.real.tolist(),
+            "incident_jones_imag": None if polarization is None else polarization.imag.tolist(),
+            "jones_handedness": "exp(-i omega t); outgoing axes are given by analyzer_basis_xyz",
+            "plane_direction": None if tracking_geometry is None else tracking_geometry["plane"].tolist(),
+            "sample_rotation": self.texture.rotations[0].tolist() if len(self.texture.rotations) == 1 else None,
+            "texture_probability_coverage": self.texture.coverage,
+            "texture_sha256": _checksum(self.texture.rotations, self.texture.weights, self.texture.valid),
+            "specimen_rotation": None if self.experiment.specimen_rotation is None else self.experiment.specimen_rotation.tolist(),
+            "domain": None if domain is None else domain.provenance(),
+            "roll_angles_deg": None if self.experiment.roll_angles_deg is None else self.experiment.roll_angles_deg.tolist(),
+            "roll_weights": None if self.experiment.roll_weights is None else self.experiment.roll_weights.tolist(),
+            "observable": self.experiment.observable,
+            "solver": self.experiment.solver,
+            "f0_mode": self.experiment.f0_mode,
+            "apply_displacements": bool(self.experiment.apply_displacements),
+            "f0_table": None if f0_model is None else "Gemmi IT92 neutral atoms",
+            "structure_source_sha256": None if cif is None else cif.source_sha256,
+            "backend": self.backend_info,
+            "backend_options": dict(self.backend_options),
+            "contraction_selected": contraction,
+            "recipe_scope": scope,
+            "roll_recipe_scope": roll_scope,
+            "convention": "exp(-i omega t); q=k_out-k_in; exp(-i q.r); f1-i*f2",
+            "site_ids": self.crystal.site_ids,
+            "assignments": {site: int(key) for site, key in self.assignments.by_site.items()},
+            "site_frames": {site: frame.tolist() for site, frame in self.assignments.frames.items()},
+            "tensor_frames": dict(self.assignments.tensor_frames),
+            "optics_sources": {
+                str(key): material.optical_constants.metadata.get("response", material.name)
+                for key, material in self.materials.items()
+            },
+            "geometry_sha256": geometry_digest,
+            "phase_cache": {"algorithm": _PHASE_CACHE_VERSION, "cached": phase_cached, "reused": phase_cached and reused_phase},
+            "scalar_material_groups": None if scalar_groups is None else len(scalar_groups),
+            "response_sha256": response_digest,
+            "timings_s": {"prepare": perf_counter() - started},
+        }
+        source = self.crystal.provenance
+        if isinstance(source, _DerivedProvenance):
+            metadata["structure_transformations"] = [
+                {"name": step.name, "groups": step.groups} for step in source.transformations
+            ]
+        if tracking_geometry is not None:
+            weight = self.experiment.friedel_weight
+            metadata["friedel"] = {
+                "mode": "signed" if weight is None else "paired",
+                "weight": weight, "hkl": self.experiment.hkl.tolist(),
+                "roll_zero_uvw": self.experiment.roll_zero_uvw.tolist(),
+            }
+        return metadata
+
+    def prepare(self):
+        """Capture immutable inputs and reuse the plan until settings change."""
+        from .coherence_window import CoherenceDomain
+
+        if self._prepared is not None:
+            return self._prepared
+        started = perf_counter()
+        energies = frozen(self.Energies)
+        angles = frozen(_angles(self.EAngleRotation))
+        q_xyz, panel_geometry, powder_geometry = self._prepare_geometry(energies, angles)
         reflections = None if self.experiment.lines is None else prepare_lines(
             self.crystal, self.experiment, q_xyz, energies,
         )
@@ -823,7 +893,7 @@ class Diffraction:
             "population_block": self.backend_options["population_block"],
         })
         key = (
-            "direct-phase-v1", self.backend, self._backend.device, self.backend_options["precision"],
+            _PHASE_CACHE_VERSION, self.backend, self._backend.device, self.backend_options["precision"],
             self.backend_options["workspace_bytes"], self.backend_options["phase_cache"], geometry_digest,
         )
         reused_phase = not fixed_lab and self._cached_geometry is not None and self._cached_geometry[0] == key
@@ -839,66 +909,10 @@ class Diffraction:
             self._cached_geometry = key, phases
         else:
             phases = None
-        polarization = self.beam.polarization
-        domain = self.experiment.domain
-        cif = self.crystal._cif_provenance
-        metadata = {
-            "schema_version": 1,
-            "package_version": __version__,
-            "python_version": platform.python_version(),
-            "energy_eV": self.Energies,
-            "wavelength_A": wavelength_A(energies).tolist(),
-            "EAngleRotation_deg": self.EAngleRotation,
-            "k_in": self.beam.k_in.tolist(),
-            "incident_jones_real": None if polarization is None else polarization.real.tolist(),
-            "incident_jones_imag": None if polarization is None else polarization.imag.tolist(),
-            "jones_handedness": "exp(-i omega t); outgoing axes are given by analyzer_basis_xyz",
-            "plane_direction": None if tracking_geometry is None else tracking_geometry["plane"].tolist(),
-            "sample_rotation": self.texture.rotations[0].tolist() if len(self.texture.rotations) == 1 else None,
-            "texture_probability_coverage": self.texture.coverage,
-            "texture_sha256": _checksum(self.texture.rotations, self.texture.weights, self.texture.valid),
-            "specimen_rotation": None if self.experiment.specimen_rotation is None else self.experiment.specimen_rotation.tolist(),
-            "domain": None if domain is None else domain.provenance(),
-            "roll_angles_deg": None if self.experiment.roll_angles_deg is None else self.experiment.roll_angles_deg.tolist(),
-            "roll_weights": None if self.experiment.roll_weights is None else self.experiment.roll_weights.tolist(),
-            "observable": self.experiment.observable,
-            "solver": self.experiment.solver,
-            "f0_mode": self.experiment.f0_mode,
-            "apply_displacements": bool(self.experiment.apply_displacements),
-            "f0_table": None if f0_model is None else "Gemmi IT92 neutral atoms",
-            "structure_source_sha256": None if cif is None else cif.source_sha256,
-            "backend": self.backend_info,
-            "backend_options": dict(self.backend_options),
-            "contraction_selected": contraction,
-            "recipe_scope": scope,
-            "roll_recipe_scope": roll_scope,
-            "convention": "exp(-i omega t); q=k_out-k_in; exp(-i q.r); f1-i*f2",
-            "site_ids": self.crystal.site_ids,
-            "assignments": {site: int(key) for site, key in self.assignments.by_site.items()},
-            "site_frames": {site: frame.tolist() for site, frame in self.assignments.frames.items()},
-            "tensor_frames": dict(self.assignments.tensor_frames),
-            "optics_sources": {
-                str(key): material.optical_constants.metadata.get("response", material.name)
-                for key, material in self.materials.items()
-            },
-            "geometry_sha256": geometry_digest,
-            "phase_cache": {"algorithm": key[0], "cached": phases is not None, "reused": phases is not None and reused_phase},
-            "scalar_material_groups": None if scalar_groups is None else len(scalar_groups),
-            "response_sha256": response_digest,
-            "timings_s": {"prepare": perf_counter() - started},
-        }
-        source = self.crystal.provenance
-        if isinstance(source, _DerivedProvenance):
-            metadata["structure_transformations"] = [
-                {"name": step.name, "groups": step.groups} for step in source.transformations
-            ]
-        if tracking_geometry is not None:
-            weight = self.experiment.friedel_weight
-            metadata["friedel"] = {
-                "mode": "signed" if weight is None else "paired",
-                "weight": weight, "hkl": self.experiment.hkl.tolist(),
-                "roll_zero_uvw": self.experiment.roll_zero_uvw.tolist(),
-            }
+        metadata = self._run_metadata(
+            started, energies, tracking_geometry, f0_model, contraction, scope, roll_scope,
+            geometry_digest, response_digest, phases is not None, reused_phase, scalar_groups,
+        )
         self._prepared = PreparedDiffraction(
             self.crystal, self.experiment, self.beam, self.texture, energies, angles, q_xyz, factors,
             self._backend, execution_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases,

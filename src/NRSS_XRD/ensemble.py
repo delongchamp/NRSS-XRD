@@ -24,14 +24,14 @@ def _species_inputs(positions_A, species, q_lab_Ainv, factors):
 
 
 def _species_scope(medium, weights, inputs, workspace_bytes, return_amplitudes):
-    from .layered_scattering import _array_identity
+    from ._identity import array_identity
     from .qualification import recipe_scope, stable_digest
 
     positions, groups, q, spectra = inputs
-    geometry = stable_digest({"q": _array_identity(q), "members": [
-        (_array_identity(xyz), _array_identity(label)) for xyz, label in zip(positions, groups, strict=True)
+    geometry = stable_digest({"q": array_identity(q), "members": [
+        (array_identity(xyz), array_identity(label)) for xyz, label in zip(positions, groups, strict=True)
     ]})
-    response = stable_digest((_array_identity(spectra), _array_identity(weights)))
+    response = stable_digest((array_identity(spectra), array_identity(weights)))
     observable = "ensemble_signed_species_amplitudes" if return_amplitudes else "ensemble_signed_species_power"
     return recipe_scope(medium.name, dict(device=medium.device, precision="complex128", phase_cache=False,
                                           workspace_bytes=workspace_bytes), observable, geometry, response)

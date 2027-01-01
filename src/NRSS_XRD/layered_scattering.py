@@ -2,12 +2,12 @@
 
 from collections import Counter
 from dataclasses import dataclass, field, fields
-from hashlib import sha256
 from itertools import product
 from math import fsum
 
 import numpy as np
 
+from ._identity import array_identity as _array_identity
 from .coherence_window import CoherenceDomain, CoherenceMoments, UnsupportedCoherenceModelError, box_moments
 from .conventions import complex_expm1 as _complex_expm1, frozen, real_array, unit_vector, wavelength_A
 from .crystal import Crystal
@@ -349,10 +349,6 @@ def _coherent_regions(regions):
     if not regions or not all(isinstance(region, ScatteringRegion) for region in regions):
         raise TypeError("regions must contain one or more ScatteringRegion objects")
     return regions
-
-
-def _array_identity(array):
-    return (array.dtype.str, array.shape, sha256(array.tobytes()).hexdigest())
 
 
 def _validate_recipe(recipe, workspace_bytes):
