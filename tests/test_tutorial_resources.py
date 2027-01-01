@@ -7,7 +7,7 @@ from NRSS_XRD import tutorials
 
 def test_tutorials_packaged_copy_and_replace(tmp_path):
     files = tutorials.copy(tmp_path)
-    assert len(files) == 16 and tuple(path.name for path in files) == tutorials.list()
+    assert len(files) == 21 and tuple(path.name for path in files) == tutorials.list()
     for i, path in enumerate(files, 1):
         assert path.name.startswith(f"{i:02d}-")
         lesson = json.loads(path.read_text())
@@ -67,3 +67,74 @@ def test_tutorial_copy_symlink_and_directory_collisions(tmp_path):
     paths = tutorials.copy(dest, overwrite=True)
     assert not paths[0].is_symlink()
     assert target.read_text() == "keep this"
+
+
+def test_workflow_structure_and_optical_substitution(tmp_path):
+    from importlib import resources
+    from io import BytesIO
+
+    import numpy as np
+
+    from NRSS_XRD import Crystal, OpticalConstants
+    from NRSS_XRD._tutorial_workflows import example_bytes, optical_table, structure_factors
+
+    original = example_bytes("lamella.cif").decode()
+    path = tmp_path / "alternative.cif"
+    path.write_text(original.replace("_cell_length_a 16.80", "_cell_length_a 18.80"))
+    baseline = tmp_path / "original.cif"
+    baseline.write_text(original)
+    a, b = [Crystal.from_file(p, x_hkl=[1, 0, 0], z_uvw=[0, 0, 1]) for p in (baseline, path)]
+    np.testing.assert_allclose(a.fractional, b.fractional)
+    assert 1 / np.linalg.norm(np.linalg.inv(a.cell_A)[0]) < 1 / np.linalg.norm(np.linalg.inv(b.cell_A)[0])
+    assert not np.allclose(a.positions_A, b.positions_A)
+
+    # A fractional site edit changes the signed amplitude. Changing only the
+    # lattice scale above moves q but leaves the matching Bragg phase intact.
+    text = original.splitlines()
+    for i, line in enumerate(text):
+        if line.startswith("S1 "):
+            fields = line.split()
+            fields[2] = "0.41721"
+            text[i] = " ".join(fields)
+    path.write_text("\n".join(text) + "\n")
+    b = Crystal.from_file(path, x_hkl=[1, 0, 0], z_uvw=[0, 0, 1])
+    first = b"energy_eV,S_f1,S_f2\n2465,12,0.2\n2480,10,1.2\n"
+    newer = first.replace(b"2480,10,1.2", b"2480,11,1.7")
+    energy, reflections = [2465, 2477.6], [[1, 0, 0], [-1, 0, 0]]
+
+    def read(payload, **kwargs):
+        return optical_table(BytesIO(payload), basis=kwargs.pop("basis", ("S",)),
+                             kind="forward_total", **kwargs)
+
+    def solve(motif, payload):
+        return structure_factors(motif, {"C": OpticalConstants.constant(6 - .1j), "S": read(payload)},
+                                 energy, reflections).values
+
+    reference = solve(a, first)
+    altered = solve(b, first)
+    assert not np.allclose(altered, reference)
+    assert not np.allclose(solve(b, newer), altered)
+    assert not np.allclose(abs(altered[:, 0])**2, abs(altered[:, 1])**2)
+    with pytest.raises(ValueError, match="absorptive"):
+        read(first.replace(b"0.2", b"-0.2"))
+    with pytest.raises(ValueError, match="columns"):
+        read(first, basis=("u",))
+    with pytest.raises(ValueError, match="units"):
+        read(first, energy_unit="keV")
+    with pytest.raises(ValueError, match="outside live support"):
+        read(first).at([2481])
+    with pytest.raises(ValueError, match="unmapped elements"):
+        structure_factors(a, {"S": read(first)}, energy, reflections)
+
+    fixture = tmp_path / "data/workflow_examples"
+    fixture.mkdir(parents=True)
+    installed = resources.files("NRSS_XRD").joinpath("data/workflow_examples")
+    (fixture / "manifest.json").write_bytes(installed.joinpath("manifest.json").read_bytes())
+    from NRSS_XRD import _tutorial_workflows
+    from unittest.mock import patch
+    with patch.object(_tutorial_workflows, "files", return_value=tmp_path):
+        with pytest.raises(FileNotFoundError):
+            example_bytes("lamella.cif")
+        (fixture / "lamella.cif").write_text("damaged")
+        with pytest.raises(ValueError, match="failed its SHA256 check"):
+            example_bytes("lamella.cif")

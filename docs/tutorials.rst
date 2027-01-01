@@ -2,7 +2,8 @@ Tutorials
 =========
 
 Start with an experiment question. Each lesson runs in an independent CPU
-kernel and uses synthetic models. Lesson 08 also uses the molecular extra.
+kernel. Lessons 08 and 19 use the molecular extra. Use the bundled
+examples offline or supply local data for the materials workflows.
 
 Copy clean notebooks from a locked checkout.
 
@@ -45,6 +46,18 @@ Films, measurement and computation
 * `14 What changes during an ordered energy scan? <../src/NRSS_XRD/data/tutorials/14-layered-energy-scans.ipynb>`_
 * `15 Can a window imitate a spectral change? <../src/NRSS_XRD/data/tutorials/15-detector-response-and-peak-area.ipynb>`_
 * `16 What can I reuse after an optical edit? <../src/NRSS_XRD/data/tutorials/16-prepared-calculations.ipynb>`_
+
+From measured optical inputs to diffraction
+-------------------------------------------
+
+* `17 Can two chloride distributions give the same (100) signal? <../src/NRSS_XRD/data/tutorials/17-p3ht-chloride.ipynb>`_
+* `18 What does a sulfur-edge tilt scan actually constrain? <../src/NRSS_XRD/data/tutorials/18-p3ht-backbone-tilt.ipynb>`_
+* `19 Why does N2200 reverse its anisotropy between two reflections? <../src/NRSS_XRD/data/tutorials/19-n2200-from-md.ipynb>`_
+* `20 Why can a pgBTTT resonance change sign when the analysis changes? <../src/NRSS_XRD/data/tutorials/20-pgbttt-ensemble.ipynb>`_
+* `21 How do film fields and detector sampling change the P3HT pattern? <../src/NRSS_XRD/data/tutorials/21-p3ht-dwba.ipynb>`_
+
+Start with 18 for your own CIF and forward factors. See
+:doc:`materials_workflows` for local source layouts and regeneration.
 
 Execution and publication
 -------------------------

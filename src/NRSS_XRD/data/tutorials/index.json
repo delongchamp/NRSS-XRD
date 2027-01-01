@@ -127,5 +127,46 @@
     "extras": [
       "tutorials"
     ]
+  },
+  {
+    "filename": "17-p3ht-chloride.ipynb",
+    "question": "Can two chloride distributions give the same (100) signal?",
+    "unit": "From measured optical inputs to diffraction",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "18-p3ht-backbone-tilt.ipynb",
+    "question": "What does a sulfur-edge tilt scan actually constrain?",
+    "unit": "From measured optical inputs to diffraction",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "19-n2200-from-md.ipynb",
+    "question": "Why does N2200 reverse its anisotropy between two reflections?",
+    "unit": "From measured optical inputs to diffraction",
+    "extras": [
+      "tutorials",
+      "md"
+    ]
+  },
+  {
+    "filename": "20-pgbttt-ensemble.ipynb",
+    "question": "Why can a pgBTTT resonance change sign when the analysis changes?",
+    "unit": "From measured optical inputs to diffraction",
+    "extras": [
+      "tutorials"
+    ]
+  },
+  {
+    "filename": "21-p3ht-dwba.ipynb",
+    "question": "How do film fields and detector sampling change the P3HT pattern?",
+    "unit": "From measured optical inputs to diffraction",
+    "extras": [
+      "tutorials"
+    ]
   }
 ]

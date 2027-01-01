@@ -18,17 +18,49 @@ from NRSS_XRD import tutorials
 from NRSS_XRD._notebook import clean_notebook, notebook_bytes, publication_digest
 
 
-SOURCE = Path(__file__).resolve().parents[1] / "src/NRSS_XRD/data/tutorials"
+CHECKOUT = Path(__file__).resolve().parents[1]
+SOURCE = CHECKOUT / "src/NRSS_XRD/data/tutorials"
 _LINK = re.compile(r"\]\(([^)\s]+\.ipynb)(?:#[^)]+)?\)")
+_EXAMPLE_INPUTS = {
+    "17-p3ht-chloride.ipynb": ("chloride.csv", "lamella.cif"),
+    "18-p3ht-backbone-tilt.ipynb": ("lamella.cif", "sulfur.csv"),
+    "19-n2200-from-md.ipynb": ("anti.gro", "sulfur.csv", "syn.gro"),
+    "20-pgbttt-ensemble.ipynb": ("chloride.csv", "lamella.cif", "perchlorate.csv"),
+    "21-p3ht-dwba.ipynb": ("lamella.cif", "sulfur.csv"),
+}
 
 
-def authored_inputs():
+def original_inputs():
     for path in sorted(path for path in SOURCE.rglob("*") if path.suffix in {".cif", ".xyz"}):
         yield path.name.encode()
         yield path.read_bytes()
     style = SOURCE.parents[1] / "_tutorial_style.py"
     yield style.read_bytes()
     yield style.with_name("_tutorial_film.py").read_bytes()
+
+
+def authored_inputs():
+    catalog = json.loads((SOURCE / "index.json").read_bytes())
+    original = tuple(original_inputs())
+    examples = SOURCE.parent / "workflow_examples"
+    manifest = json.loads((examples / "manifest.json").read_bytes())
+    shared = []
+    for name in ("_tutorial_style.py", "_tutorial_workflows.py"):
+        path = SOURCE.parents[1] / name
+        shared.extend((path.relative_to(CHECKOUT).as_posix().encode(), path.read_bytes()))
+    result = {}
+    for lesson in catalog:
+        filename = lesson["filename"]
+        if filename not in _EXAMPLE_INPUTS:
+            result[filename] = original
+            continue
+        payloads = shared.copy()
+        for name in _EXAMPLE_INPUTS[filename]:
+            path = examples / name
+            payloads.extend((path.relative_to(CHECKOUT).as_posix().encode(), path.read_bytes(),
+                             manifest[name].encode()))
+        result[filename] = tuple(payloads)
+    return result
 
 
 def publication_figures(document, names):
@@ -115,7 +147,7 @@ def main():
     os.environ["JUPYTER_PATH"] = str(destination / "jupyter")
     os.environ.setdefault("MPLBACKEND", "Agg")
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    inputs = tuple(authored_inputs()) if args.check or args.refresh else ()
+    inputs = authored_inputs() if args.check or args.refresh else {}
     refreshed = {}
     for notebook in paths:
         if args.lesson and notebook.name.split("-", 1)[0] not in args.lesson:
@@ -126,7 +158,7 @@ def main():
         authored = json.loads(raw) if raw is not None else None
         if args.check:
             saved_figures = publication_figures(authored, lessons)
-            if authored["metadata"].get("publication_sha256") != publication_digest(authored, inputs):
+            if authored["metadata"].get("publication_sha256") != publication_digest(authored, inputs[notebook.name]):
                 raise ValueError(f"{original.name} has stale published content. Run --refresh.")
         document = nbformat.read(notebook, as_version=4)
         nbformat.validate(document)
@@ -139,14 +171,14 @@ def main():
         if authored is not None and clean_notebook(executed) != clean_notebook(authored):
             raise ValueError(f"{original.name} clean execution differs from the authored notebook")
         if args.refresh:
-            executed["metadata"]["publication_sha256"] = publication_digest(executed, inputs)
+            executed["metadata"]["publication_sha256"] = publication_digest(executed, inputs[notebook.name])
             refreshed[original] = (raw, notebook_bytes(executed))
         (working / notebook.name).write_bytes(notebook_bytes(executed))
         if args.html:
             rendered, _ = HTMLExporter().from_filename(working / notebook.name)
             (working / f"{notebook.stem}.html").write_text(rendered, encoding="utf-8")
         print(f"PASS {notebook.name} ({perf_counter() - start:.2f} s, {len(figures)} figures)", flush=True)
-    if refreshed and tuple(authored_inputs()) != inputs:
+    if refreshed and authored_inputs() != inputs:
         raise ValueError("shared inputs changed during refresh")
     for path, (raw, payload) in refreshed.items():
         with NamedTemporaryFile(dir=path.parent, delete=False) as staged:

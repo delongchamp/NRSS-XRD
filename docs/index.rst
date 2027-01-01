@@ -12,6 +12,7 @@ User guides
    :maxdepth: 2
 
    tutorials
+   materials_workflows
    results
    optical_inputs
    tracked

@@ -41,7 +41,7 @@ the phases and predicts what happens when one site loses occupancy.
 
 ## Open the tutorials
 
-Browse the [sixteen lessons](docs/tutorials.rst) or copy clean notebooks to a
+Browse the [21 lessons](docs/tutorials.rst) or copy clean notebooks to a
 writable directory.
 
 ```bash
@@ -51,6 +51,12 @@ uv run --no-sync python -c 'from NRSS_XRD import tutorials; tutorials.copy("nrss
 
 The `tutorials` extra installs the libraries and execution tools. Use a
 notebook frontend such as JupyterLab or VS Code to open the copied notebooks.
-Lesson 08 also needs the `md` extra. Lessons use self-contained synthetic inputs.
+Lessons 08 and 19 also need the `md` extra. Start with the
+[P3HT backbone tilt tutorial](src/NRSS_XRD/data/tutorials/18-p3ht-backbone-tilt.ipynb)
+to go from a CIF and optical table to signed amplitudes and a spectrum.
+Follow the linked chloride, N2200 snapshot, pgBTTT ensemble or layered film
+lessons for those measurements. The default examples run offline. The
+[materials input guide](docs/materials_workflows.rst) gives local data
+formats and full calculation commands for lessons 17–20.
 The [result guide](docs/results.rst) describes dimensions, units and masks.
 See [AGENTS.md](AGENTS.md) for locked test, documentation and tutorial commands.
