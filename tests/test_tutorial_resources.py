@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 
 import pytest
 
@@ -224,34 +223,27 @@ def test_linked_asset_manifest_rejects_unsafe_paths(linked_lessons, invalid):
         lesson_assets(source)
 
 
-def test_linked_asset_changes_only_the_fingerprints_of_its_users(tmp_path, monkeypatch):
-    import runpy
+def test_linked_asset_changes_only_the_fingerprints_of_its_users(tmp_path):
+    from NRSS_XRD._notebook import asset_input_bytes, lesson_assets, publication_digest
 
-    from NRSS_XRD._notebook import publication_digest
-
-    checkout = Path(__file__).resolve().parents[1]
-    file = checkout / "scripts" / "run_tutorials.py"
-    if not file.exists():
-        pytest.skip("requires the source runner")
-    authored_inputs = runpy.run_path(str(file))["authored_inputs"]
-    source = tutorials._directory()
-    target = tmp_path / "data" / "tutorials"
-    target.mkdir(parents=True)
-    for name in ("_tutorial_style.py", "_tutorial_film.py"):
-        (tmp_path / name).write_bytes(source.parents[1].joinpath(name).read_bytes())
     names = ("01-first.ipynb", "02-second.ipynb", "03-third.ipynb")
     asset = "assets/common/views/structure.png"
-    (target / "index.json").write_text(json.dumps([
-        {"filename": n, "assets": [asset] if i != 1 else []} for i, n in enumerate(names)
+    (tmp_path / "index.json").write_text(json.dumps([
+        {"filename": name, "assets": [asset] if i != 1 else []}
+        for i, name in enumerate(names)
     ]))
-    image = target / asset
+    image = tmp_path / asset
     image.parent.mkdir(parents=True)
-    image.write_bytes(b"old drawing")
-    monkeypatch.setitem(authored_inputs.__globals__, "SOURCE", target)
-    monkeypatch.setitem(authored_inputs.__globals__, "CHECKOUT", tmp_path)
-    before = authored_inputs()
-    image.write_bytes(b"new drawing")
-    after = authored_inputs()
     empty = {"cells": [], "metadata": {}}
-    changed = {n for n in names if publication_digest(empty, before[n]) != publication_digest(empty, after[n])}
+    catalog = lesson_assets(tmp_path)
+
+    def digest():
+        return {name: publication_digest(empty, asset_input_bytes(tmp_path, paths))
+                for name, paths in catalog.items()}
+
+    image.write_bytes(b"old drawing")
+    before = digest()
+    image.write_bytes(b"new drawing")
+    after = digest()
+    changed = {name for name in names if before[name] != after[name]}
     assert changed == {names[0], names[2]}

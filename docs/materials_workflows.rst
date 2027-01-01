@@ -46,8 +46,8 @@ executor. Use a fresh output basename.
   100 expanded sites, S1/C1/C2/C3/C4 as ring parents and .8 ion per cell.
   The notebook adds the ionic IT92 finite-q correction and an assumed
   isotropic host displacement.
-  `Structure <https://doi.org/10.1002/anie.201205075>`__ ·
-  `Meli et al. data <https://doi.org/10.5061/dryad.b8gtht7q0>`__.
+  `Structure <https://api.crossref.org/works/10.1002/anie.201205075>`__ ·
+  `Meli et al. data <https://datadryad.org/dataset/doi:10.5061/dryad.b8gtht7q0>`__.
 * **18** reads ``coordinates/Kayunkid.cif`` from the SI SHELX listing,
   ``coordinates/Dudenko.cif``, and the independently checked geometry
   endpoints ``rigid_20.cif``, ``adjusted_20.cif``, ``rigid_30.cif`` and
@@ -65,7 +65,7 @@ executor. Use a fresh output basename.
   the archive round trip. In ``torsion_increments.csv`` use an explicit
   target tilt and the six ordered bond increments in degrees.
   `Kayunkid et al. SI <https://acs.figshare.com/articles/2762989>`__ ·
-  `Freychet et al. (2022), Figures 5–7 <https://doi.org/10.1039/D2MH00244B>`__.
+  `Freychet et al. (2022), Figures 5–7 <https://api.crossref.org/works/10.1039/D2MH00244B>`__.
 * **19** uses the raw Karunasena snapshots ``Form_1_Alpha_PR20ns_anti.gro``
   and ``Form_1_Alpha_PR20ns_syn.gro`` (stage them as ``anti.gro`` and
   ``syn.gro``). The source cells have 71,190 sites each. The paper (100)
@@ -77,8 +77,8 @@ executor. Use a fresh output basename.
   Figure 2 parallel and perpendicular symbols for each order on the
   corresponding scale in the notebook. The graphics supply approximate
   energies and powers, including overlaps.
-  `Freychet et al. (2021), Figures 2–3 <https://doi.org/10.1021/acs.jpclett.1c00532>`__ ·
-  `Karunasena et al. data <https://doi.org/10.5281/zenodo.14047170>`__.
+  `Freychet et al. (2021), Figures 2–3 <https://pubmed.ncbi.nlm.nih.gov/33844538/>`__ ·
+  `Karunasena et al. data <https://zenodo.org/records/14047170>`__.
 * **20** uses the two single-sheet XLSX workbooks and fully expanded P1
   CIFs below ``inputs/``. ``tables/factors.csv`` specifies ion, request_eV,
   table_eV, f1, f2, excel_row, workbook and sheet. Keep repeated selections.
@@ -88,14 +88,14 @@ executor. Use a fresh output basename.
   notebook applies the inclusive sulfur projection crop, rewraps sites,
   rotates them and records the retained K omissions. The worked ensemble
   compares three estimators on common inputs. `Meli et al. data
-  <https://doi.org/10.5061/dryad.b8gtht7q0>`__.
+  <https://datadryad.org/dataset/doi:10.5061/dryad.b8gtht7q0>`__.
 * **21** uses ``P3HT_Dudenko.cif`` and the ``P3HT_forward_factors.csv``
   layout from 18, with the Dudenko structure from 17. The demonstrated
   source settings are 100 atoms per motif, 5 × 2 × 4 whole cells,
   64 spins per pole, 32 Gauss depth nodes, and refinement enabled.
   The source lesson runs in about two minutes on one CPU thread.
-  `Dudenko et al. <https://doi.org/10.1002/anie.201205075>`__ ·
-  `Freychet et al. (2022), Figure 5 <https://doi.org/10.1039/D2MH00244B>`__.
+  `Dudenko et al. <https://api.crossref.org/works/10.1002/anie.201205075>`__ ·
+  `Freychet et al. (2022), Figure 5 <https://api.crossref.org/works/10.1039/D2MH00244B>`__.
 
 When source artwork is available, stage the matching figure in the
 relative path referenced by the notebook, with the source coordinates,

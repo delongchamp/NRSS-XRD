@@ -17,7 +17,9 @@ from nbclient import NotebookClient
 
 import NRSS_XRD
 from NRSS_XRD import tutorials
-from NRSS_XRD._notebook import clean_notebook, lesson_assets, notebook_bytes, publication_digest
+from NRSS_XRD._notebook import (
+    asset_input_bytes, clean_notebook, lesson_assets, notebook_bytes, publication_digest,
+)
 
 
 CHECKOUT = Path(__file__).resolve().parents[1]
@@ -38,9 +40,7 @@ def original_inputs():
 def authored_inputs():
     original = tuple(original_inputs())
     return {
-        filename: (tuple(payload for name in sorted(resources)
-                        for payload in (name.encode(), (SOURCE / name).read_bytes()))
-                   if resources else original)
+        filename: asset_input_bytes(SOURCE, resources) if resources else original
         for filename, resources in lesson_assets(SOURCE).items()
     }
 

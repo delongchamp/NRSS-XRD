@@ -76,3 +76,10 @@ def lesson_assets(directory):
         if files.intersection(path.parents):
             raise ValueError(f"asset path has a file as a parent: {path}")
     return resources
+
+
+
+def asset_input_bytes(directory, assets):
+    """Return sorted relative names and bytes for the publication fingerprint."""
+    return tuple(payload for name in sorted(assets)
+                 for payload in (name.encode(), directory.joinpath(*name.split("/")).read_bytes()))
