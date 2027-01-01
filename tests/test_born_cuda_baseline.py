@@ -14,7 +14,7 @@ class InitialReading(unittest.TestCase):
         self.addCleanup(p.stop)
         self.profile=({'entries':[{'key':'cupy-R'}]},'unqualified')
 
-    def test_prime_once_before_import(self):
+    def test_backend_discovery_does_not_prime_legacy_profile(self):
         seen=[]
         def baseline():
             seen.append('query')
@@ -27,9 +27,11 @@ class InitialReading(unittest.TestCase):
              patch.object(backends,'import_module',load):
             with self.assertRaises((ImportError,RuntimeError,ValueError)):
                 backends.resolve_backend('cupy')
+            self.assertEqual(seen,['cupy'])
+            bd.prime_if_profiled()
             bd.prime_if_profiled()
             self.assertEqual(bd._initial_device(os.getpid(),'GPU-one'),('GPU-one',400,500))
-            self.assertEqual(seen,['query','cupy'])
+            self.assertEqual(seen,['cupy','query'])
 
     def test_unavailable_does_not_rebaseline_after_context(self):
         with patch.object(bd,'_profile',return_value=self.profile), \

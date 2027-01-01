@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import NRSS_XRD as x
+from NRSS_XRD import _born_resources as resources
 from NRSS_XRD import coherence_window as window
 from NRSS_XRD._born_planner import Route, Work, choose
 from NRSS_XRD._born_resources import BornResources, Headroom
@@ -30,6 +31,19 @@ def test_planner_keeps_independent_certificates_and_resources():
     assert choose([replace(first, exclusion="real tail exhausted"), second]) == second
     assert choose([work.admit(route, live, 16384) for route in (real, reciprocal)]) is None
     assert choose([work.admit(route, 0, live) for route in (real, reciprocal)]) is None
+
+
+def test_portable_host_cap_counts_existing_rss_once(monkeypatch):
+    mib = 1 << 20
+    readings = iter([(1024*mib, 100*mib, 256*mib, "hidden"),
+                     (1024*mib, 112*mib, 256*mib, "hidden"),
+                     (50*mib, 114*mib, 256*mib, "hidden"),
+                     (1024*mib, 300*mib, 256*mib, "hidden")])
+    monkeypatch.setattr(resources, "_host", lambda: next(readings))
+    admission = BornResources(x.backends.resolve_backend("numpy"))
+    assert admission.read().host == 144*mib
+    assert admission.read().host == 40*mib
+    assert admission.read().host == 0
 
 
 def test_aligned_gaussian_both_references_and_zero(monkeypatch):

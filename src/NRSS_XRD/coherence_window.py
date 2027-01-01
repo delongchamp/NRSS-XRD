@@ -156,7 +156,8 @@ class CoherenceDomain:
         return execute("auto", "portable")
 
     def _born(self, cell_A, fractional, q_Ainv, factors, center_A, rotation, reference,
-              medium, method, rtol, atol, workspace_bytes, max_lags, *, requested, source, project=None):
+              medium, method, rtol, atol, workspace_bytes, max_lags, *,
+              requested, source, project=None, resources=None):
         q = real_array(q_Ainv, "q_Ainv")
         if q.ndim != 2 or q.shape[1] != 3 or not len(q):
             raise ValueError("q_Ainv must contain ordered Cartesian q rows")
@@ -164,9 +165,9 @@ class CoherenceDomain:
         cell = cell_matrix(cell_A)
         pose = Texture.single(rotation).rotation
         _work_options(rtol, atol, workspace_bytes, max_lags)
-        resources = None
         if self.envelope != "box":
-            resources = BornResources(medium)
+            if resources is None:
+                resources = BornResources(medium)
             shape = np.shape(factors)
             channels = 9 if len(shape) >= 3 else 1
             staging = 64*len(q)*len(u)*channels
@@ -214,12 +215,18 @@ class CoherenceDomain:
         def evaluate(route, source):
             anchors, _ = outgoing_analyzers(k_in, k_out, analyzer_basis, default="surface")
             incident = polarization_vectors(k_in, fields)
-            project = np.einsum("rai,sj->rasij", anchors, incident).reshape(len(anchors), 2, len(incident), 9)
             if len(anchors) != len(q_Ainv):
                 raise ValueError("outgoing directions must match the ordered q rows")
-            moments = self._born(cell_A, fractional, q_Ainv, factors, center, rotation, reference,
-                                 medium, route, rtol, atol, workspace_bytes, max_lags,
-                                 requested=method, source=source, project=project)
+            resources = None
+            if self.envelope != "box":
+                resources = BornResources(medium)
+                required = 16*len(anchors)*2*len(incident)*9
+                if required > resources.read().host:
+                    raise MemoryError("Born polarization projection exceeds host headroom")
+            project = np.einsum("rai,sj->rasij", anchors, incident).reshape(len(anchors), 2, len(incident), 9)
+            moments = self._born(cell_A, fractional, q_Ainv, factors, center, rotation, reference, medium, route,
+                                 rtol, atol, workspace_bytes, max_lags,
+                                 requested=method, source=source, project=project, resources=resources)
             if self.envelope != "box":
                 return moments
             normalized, raw, imaginary = self._project(medium, project, moments)
