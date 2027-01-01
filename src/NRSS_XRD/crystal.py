@@ -105,8 +105,7 @@ class Crystal:
         are kept without wrapping. Direct cell vectors are columns in Å.
 
         Supply both ``x_hkl`` and ``z_uvw`` to orient the crystal Cartesian frame.
-        The former chooses a reciprocal direction for x; the latter chooses a
-        direct direction for z. They must be orthogonal. Use ``block_name``
+        Use a reciprocal direction for x and a direct direction for z. They must be orthogonal. Use ``block_name``
         to select a block when the file is ambiguous. Invalid cells, inconsistent
         operations and unsupported symmetry settings raise errors.
         """
