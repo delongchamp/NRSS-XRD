@@ -52,9 +52,6 @@ def resolve_backend(name, device=None) -> Backend:
         return _ArrayBackend(np, "numpy")
     if name != "cupy":
         raise ValueError(f"backend must be one of {known_backends()}, got {name!r}")
-    from ._born_dispatch import prime_if_profiled
-
-    prime_if_profiled()
     try:
         cupy = import_module("cupy")
         count = cupy.cuda.runtime.getDeviceCount()

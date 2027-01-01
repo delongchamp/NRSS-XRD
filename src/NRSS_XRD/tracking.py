@@ -103,6 +103,7 @@ def _roll_average(xp, amplitude, pose, basis, fixed, outgoing, fields, density, 
 
 def project_tracked(
     backend, amplitude, geometry, experiment, angles_deg, *, specimen=None, laboratory=None, roll_method=None,
+    admit_explicit=None,
 ):
     """Return tracked Jones and intensity variables and laboratory coordinates."""
     xp = backend.xp
@@ -131,6 +132,10 @@ def project_tracked(
         leakage = xp.max(abs(raw.imag)) / xp.where(peak > 0., peak, 1.)
         # The signed quadrature can lose a weak signal to floating-point cancellation.
         use_harmonic = not bool(xp.any((intensity < 0) | ~xp.isfinite(raw)) | (leakage > 1e-11))
+        if not use_harmonic:
+            del lab, raw, intensity
+            if admit_explicit is not None:
+                admit_explicit()
     if not use_harmonic:
         lab, intensity = _roll_average(*args, experiment.roll_angles_deg, experiment.roll_weights)
     base = jones_channels(xp, lab, canonical, outgoing)

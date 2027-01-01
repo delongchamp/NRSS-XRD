@@ -9,7 +9,6 @@ import pytest
 from NRSS_XRD import CoherenceConvergenceError, CoherenceDomain
 from NRSS_XRD import _born_dispatch as dispatch
 from NRSS_XRD import _born_policy as policy
-from NRSS_XRD.backends import resolve_backend
 
 
 def power(backend="numpy", method="auto", factor=1, tolerance=1e-11, lags=257, q=None, envelope="gaussian"):
@@ -50,66 +49,23 @@ def test_private_binding_disable_and_replacement(tmp_path, monkeypatch):
     assert dispatch._profile() == (None, "inactive")
 
 
-def test_scoped_hit_changed_data_outside_class_and_retry(tmp_path, monkeypatch):
-    install = tmp_path / "private"
-    install.mkdir()
-    monkeypatch.setattr(sys, "prefix", str(install))
-    backend = resolve_backend("numpy")
-    monkeypatch.setattr(dispatch, "_profile", lambda: (None, "inactive"))
-    baseline = power()[0]
-    constructed = {}
-    original_choose = dispatch.BornDispatch.choose
+def test_stale_private_hint_cannot_override_portable_plan(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    baseline = power()
+    target = policy.private_path(tmp_path)
+    target.parent.mkdir(parents=True)
+    target.write_text('{"version":"0.1.0a16","checksum":"stale"}')
 
-    def capture(choice, plan, bucket, **kwargs):
-        constructed.update(plan=policy.digest(plan), bucket=policy.digest(bucket))
-        return None
+    def forbidden():
+        pytest.fail("portable calculation consulted the private profile")
 
-    monkeypatch.setattr(dispatch.BornDispatch, "choose", capture)
-    wheel = "2"*64
-    entry = dict(key="numpy-CGAU", method="gaussian_fast", wheel=wheel, environment="3"*64,
-                 plan="4"*64, buckets=["5"*64], evidence="6"*64)
-    monkeypatch.setattr(dispatch, "_profile", lambda: ({"wheel": wheel, "entries": [entry]}, "unqualified"))
-    monkeypatch.setattr(dispatch, "_one_worker", lambda: None)
-    monkeypatch.setattr(dispatch, "_environment", lambda _backend, _device: "3"*64)
-    monkeypatch.setattr(dispatch, "host_remaining", lambda: 6*2**30)
-    power()
-    entry.update(plan=constructed["plan"], buckets=[constructed["bucket"]])
-    record = policy.profile(wheel, [entry])
-    monkeypatch.setattr(dispatch, "_profile", lambda: (record, "unqualified"))
-    monkeypatch.setattr(dispatch.BornDispatch, "choose", original_choose)
+    monkeypatch.setattr(dispatch, "_profile", forbidden)
     answer = power()
-    assert answer[3]["born_policy"]["source"] == "private-profile"
-    assert answer[3]["executed"] == "gaussian_fast"
-    np.testing.assert_allclose(backend.to_host(answer[0]), baseline, atol=1e-12, rtol=1e-12)
-    neighbor = power(factor=1.001)
-    assert neighbor[3]["born_policy"]["source"] == "private-profile"
-    np.testing.assert_allclose(neighbor[0], 1.001**2*baseline, atol=1e-12, rtol=1e-12)
-    assert not np.array_equal(neighbor[0], baseline)
-    assert power(q=[[.2, .1, 0.]])[3]["born_policy"]["reason"] == "outside-calibration"
-    assert power(tolerance=2e-11)[3]["executed"] == "gaussian_pair"
+    assert answer[3]["born_policy"]["source"] == "portable"
+    np.testing.assert_array_equal(answer[0], baseline[0])
+    np.testing.assert_allclose(power(factor=1.001)[0], 1.001**2*baseline[0], atol=1e-12, rtol=1e-11)
     assert power(method="gaussian_pair")[3]["born_policy"]["source"] == "explicit"
     assert power(envelope="box")[3]["executed"] == "box_pair"
-
-    original = CoherenceDomain._project
-    fail_once = [True]
-
-    def exhausted(self, *args):
-        if fail_once and fail_once.pop():
-            raise MemoryError("allocation test")
-        return original(self, *args)
-
-    monkeypatch.setattr(CoherenceDomain, "_project", exhausted)
-    fallback = power()
-    assert fallback[3]["born_policy"]["reason"] == "allocation-fallback"
-    assert fallback[3]["executed"] == "gaussian_pair"
-    np.testing.assert_array_equal(fallback[0], baseline)
-
-    def invalid(self, *args):
-        raise ArithmeticError("numerical test")
-
-    monkeypatch.setattr(CoherenceDomain, "_project", invalid)
-    with pytest.raises(ArithmeticError, match="numerical test"):
-        power()
 
 
 def test_pressure_and_tail_fail_closed(tmp_path):

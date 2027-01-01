@@ -1,16 +1,19 @@
 """Statistical coherence domains for a periodically repeated motif."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from itertools import islice, product
+import math
+import os
 from numbers import Real
 
 import numpy as np
 
-from ._born_dispatch import born_dispatch
+from ._born_planner import Route, Work, choose
+from ._born_resources import BornResources, allocation_failure
 from .backends import resolve_backend
 from .conventions import cell_matrix, complex_expm1, frozen, real_array
 from .polarization import outgoing_analyzers, polarization_vectors
-from .sp2_dispatch import array_identity, workflow_call
+from .sp2_dispatch import SP2_ARMS, array_identity, workflow_call, workflow_method
 from .texture import Texture
 
 
@@ -122,23 +125,53 @@ class CoherenceDomain:
         are scalar or 3 × 3 crystal tensors per site, optionally per ray.
         Include occupancy in the factors. Both box normalizations are
         available. Reference 'uniform' subtracts the coherent bulk density.
+        For a periodic Gaussian, auto chooses a certified real or reciprocal
+        sum within both the lag limit and live scratch budget. Both retain
+        the site factors at each physical q. Bulk moments have no mean
+        amplitude or per-window normalization.
         """
         medium = resolve_backend(backend, device)
         physical = lambda: born_window_inputs(self, cell_A, fractional, q_Ainv, factors, center=center_A,
                                               rotation=rotation, reference=reference, rtol=rtol, atol=atol,
                                               max_lags=max_lags)
-        return workflow_call(BORN_WINDOW_FAMILIES[self.envelope], medium, workspace_bytes, physical, method,
-                             recipe_registry, lambda route: self._born(cell_A, fractional, q_Ainv, factors,
-                                 center_A, rotation, reference, medium, route, rtol, atol, workspace_bytes, max_lags))
+        return self._window(medium, workspace_bytes, physical, method, recipe_registry,
+                            lambda route, source: self._born(
+                                cell_A, fractional, q_Ainv, factors, center_A, rotation, reference,
+                                medium, route, rtol, atol, workspace_bytes, max_lags,
+                                requested=method, source=source))
+
+    def _window(self, medium, workspace, physical, method, registry, execute):
+        family = BORN_WINDOW_FAMILIES[self.envelope]
+        if self.envelope == "box":
+            return workflow_call(family, medium, workspace, physical, method, registry,
+                                 lambda route: execute(route, None))
+        if method != "auto":
+            return execute(method, "explicit")
+        baseline, _ = SP2_ARMS[family]
+        if registry is not None:
+            route = workflow_method(family, medium, workspace, physical, method, registry)
+            return execute(route, "explicit-registry" if route != baseline else "registry-baseline")
+        if os.getenv("NRSS_XRD_BORN_AUTO") == "0":
+            return execute(baseline, "legacy")
+        return execute("auto", "portable")
 
     def _born(self, cell_A, fractional, q_Ainv, factors, center_A, rotation, reference,
-              medium, method, rtol, atol, workspace_bytes, max_lags, dispatch=None, channels=None):
+              medium, method, rtol, atol, workspace_bytes, max_lags, *, requested, source, project=None):
         q = real_array(q_Ainv, "q_Ainv")
         if q.ndim != 2 or q.shape[1] != 3 or not len(q):
             raise ValueError("q_Ainv must contain ordered Cartesian q rows")
         u = _fractions(fractional)
         cell = cell_matrix(cell_A)
         pose = Texture.single(rotation).rotation
+        _work_options(rtol, atol, workspace_bytes, max_lags)
+        resources = None
+        if self.envelope != "box":
+            resources = BornResources(medium)
+            shape = np.shape(factors)
+            channels = 9 if len(shape) >= 3 else 1
+            staging = 64*len(q)*len(u)*channels
+            if staging > resources.read().host:
+                raise MemoryError("Born factor validation and conversion exceed host headroom")
         x = np.asarray(factors, dtype=np.complex128)
         shape = (len(q), len(u))
         if x.shape in ((len(u),), (len(u), 3, 3)):
@@ -151,7 +184,6 @@ class CoherenceDomain:
             raise ValueError("factors must give scalar or 3 × 3 tensor values for each ordered site")
         if not np.isfinite(x).all():
             raise ValueError("factors must be finite")
-        _work_options(rtol, atol, workspace_bytes, max_lags)
         if self.envelope == "box":
             box = self.resolve(cell, center_A=center_A, rotation=pose)
             if method not in ("auto", "box_pair", "box_fast", "box_explicit"):
@@ -162,46 +194,38 @@ class CoherenceDomain:
                                method="box_fast" if method == "auto" else method,
                                workspace_bytes=workspace_bytes, max_lags=max_lags)
         return _smooth_moments(medium, self, cell, pose, u, q, x, reference, method,
-                               rtol, atol, workspace_bytes, max_lags, dispatch, channels)
+                               rtol, atol, workspace_bytes, max_lags, resources, requested, source, project)
 
     def born_power(self, cell_A, fractional, q_Ainv, factors, *, k_in, k_out, fields, analyzer_basis=None,
                    rotation=None, reference=None, backend="numpy", device=None, method="auto",
                    rtol=1e-11, atol=1e-13, workspace_bytes=64*2**20, max_lags=257, recipe_registry=None):
-        """Return analyzed tensor powers per cell and, for a box, per window."""
+        """Return analyzed powers per cell and, for a box, per window.
+
+        The fixed laboratory fields and outgoing analyzers project the full
+        complex moment. Bulk methods and limits follow :meth:`born`. The
+        fourth result lists the executed algorithm, numerical bounds and
+        any resource fallback.
+        """
         medium = resolve_backend(backend, device)
         center = (0., 0., 0.)
         physical = lambda: self._born_power_inputs(cell_A, fractional, q_Ainv, factors, k_in, k_out, fields,
                                                    analyzer_basis, rotation, reference, rtol, atol, max_lags)
 
-        family = BORN_WINDOW_FAMILIES[self.envelope]
-        eligible = (recipe_registry is None and isinstance(reference, str) and reference == "uniform"
-                    and analyzer_basis is None and self.envelope != "box"
-                    and isinstance(rtol, Real) and isinstance(atol, Real) and (rtol, atol) == (1e-11, 1e-13))
-        with born_dispatch(medium, family, method, method, eligible=eligible) as dispatch:
-            def evaluate(route, decision):
-                anchors, _ = outgoing_analyzers(k_in, k_out, analyzer_basis, default="surface")
-                incident = polarization_vectors(k_in, fields)
-                project = np.einsum("rai,sj->rasij", anchors, incident).reshape(len(anchors), 2, len(incident), 9)
-                moments = self._born(cell_A, fractional, q_Ainv, factors, center, rotation, reference, medium, route,
-                                     rtol, atol, workspace_bytes, max_lags, decision, len(incident))
-                normalized, raw, imaginary = self._project(medium, project, moments)
-                diagnostics = moments.diagnostics | {"imaginary_peak": imaginary}
-                if self.envelope != "box":
-                    diagnostics["born_policy"] = dispatch.observed(diagnostics["executed"])
-                    if recipe_registry is not None and method == "auto" and diagnostics["executed"] != f"{self.envelope}_pair":
-                        diagnostics["born_policy"]["source"] = "explicit-registry"
-                return normalized, raw, moments.mean_amplitude, diagnostics
+        def evaluate(route, source):
+            anchors, _ = outgoing_analyzers(k_in, k_out, analyzer_basis, default="surface")
+            incident = polarization_vectors(k_in, fields)
+            project = np.einsum("rai,sj->rasij", anchors, incident).reshape(len(anchors), 2, len(incident), 9)
+            if len(anchors) != len(q_Ainv):
+                raise ValueError("outgoing directions must match the ordered q rows")
+            moments = self._born(cell_A, fractional, q_Ainv, factors, center, rotation, reference,
+                                 medium, route, rtol, atol, workspace_bytes, max_lags,
+                                 requested=method, source=source, project=project)
+            if self.envelope != "box":
+                return moments
+            normalized, raw, imaginary = self._project(medium, project, moments)
+            return normalized, raw, moments.mean_amplitude, moments.diagnostics | {"imaginary_peak": imaginary}
 
-            def execute(route):
-                try:
-                    return evaluate(route, dispatch)
-                except (MemoryError, RuntimeError) as error:
-                    if not dispatch.retry(error):
-                        raise
-                dispatch.check_retry()
-                return evaluate(route, None)
-
-            return workflow_call(family, medium, workspace_bytes, physical, method, recipe_registry, execute)
+        return self._window(medium, workspace_bytes, physical, method, recipe_registry, evaluate)
 
     def _born_power_inputs(self, cell, fractional, q, factors, k_in, k_out, fields, analyzer_basis,
                            rotation, reference, rtol, atol, max_lags):
@@ -210,7 +234,8 @@ class CoherenceDomain:
                                       k_in=array_identity(k_in), k_out=array_identity(k_out),
                                       fields=array_identity(fields), analyzer=array_identity(analyzer_basis))
 
-    def _project(self, medium, projection, moments):
+    @staticmethod
+    def _project(medium, projection, moments):
         xp = medium.xp
         with medium.context():
             project = xp.asarray(projection)
@@ -600,29 +625,6 @@ def _hermitian_moment(xp, value, diagnostics, *, absolute_floor=0.):
     return hermitian
 
 
-def _tail_multiplier(sigma, radius, gaussian, offset):
-    """Bound successive cubic shells for fractional offsets bounded by offset."""
-    k = radius+1
-    lower = (k-offset)*sigma
-    if gaussian:
-        power = -.5*lower**2
-        step = -.5*(2*(k-offset)+1)*sigma**2
-    else:
-        power, step = -lower, -sigma
-    ratio = (24*(k+1)**2+2)/(24*k*k+2)*np.exp(step)
-    return np.inf if ratio >= 1. else (24*k*k+2)*np.exp(power)/(1-ratio)
-
-
-def _certified_radius(sigma, gaussian, offset, scale, target, cap):
-    if scale == 0.:
-        return 0, 0.
-    for radius in range(cap+1):
-        tail = _tail_multiplier(sigma, radius, gaussian, offset)*scale
-        if tail <= target:
-            return radius, tail
-    raise CoherenceConvergenceError(f"periodic tail {tail:.8g} e² exceeds {target:.8g} e² at lag radius {cap}")
-
-
 def _isolated_axis(frame):
     for axis in np.flatnonzero(np.count_nonzero(frame, axis=0) == 1):
         row, = np.flatnonzero(frame[:, axis])
@@ -672,8 +674,89 @@ def _exponential_plane(xp, delta, frame, coordinate, radius, batch):
     return output
 
 
+def _tail_log(sigma, radius, gaussian, offset):
+    """Log of the conservative remaining cubic shells, including underflow."""
+    k = radius + 1
+    lower = (k-offset)*sigma
+    if gaussian:
+        power = -.5*lower*lower
+        step = -((k-offset)+.5)*sigma*sigma
+    else:
+        power, step = -lower, -sigma
+    log_shell = math.log(24*k*k+2)
+    log_ratio = math.log1p(24*(2*k+1)/(24*k*k+2)) + step
+    return math.inf if log_ratio >= 0. else log_shell + power - math.log(-math.expm1(log_ratio))
+
+
+def _tail_value(log_tail):
+    if log_tail > math.log(np.finfo(float).max):
+        return None
+    # A nonzero series never receives a zero absolute certificate.
+    return max(math.ulp(0.), math.exp(log_tail))
+
+
+def _certified_route(method, algorithm, tail_log, target, cap):
+    limit = math.log(target)
+    # Find the first certified radius without enumerating every rejected shell.
+    lower, upper = -1, 0
+    log_tail = tail_log(upper)
+    while log_tail > limit and upper < cap:
+        lower, upper = upper, min(cap, max(1, 2*upper))
+        log_tail = tail_log(upper)
+    if log_tail > limit:
+        tail = _tail_value(log_tail)
+        bound = "nonfinite" if tail is None else f"{tail:.8g} e²"
+        return Route(method, algorithm, upper, tail,
+                     f"periodic tail {bound} exceeds {target:.8g} e² at lag radius {upper}")
+    while upper-lower > 1:
+        mid = (lower+upper)//2
+        if tail_log(mid) <= limit:
+            upper = mid
+        else:
+            lower = mid
+    return Route(method, algorithm, upper, _tail_value(tail_log(upper)))
+
+
+def _singular_min(frame):
+    sigma = float(np.linalg.svd(frame, compute_uv=False)[-1])
+    if not math.isfinite(sigma) or sigma <= 0.:
+        raise ValueError("unrepresentable bulk correlation frame")
+    return sigma
+
+
+def _smooth_routes(envelope, frame, spectral, power, target, prefactor, isolated, separable, cap):
+    base, fast = f"{envelope}_pair", f"{envelope}_fast"
+    gaussian = envelope == "gaussian"
+    algorithm = "separable" if separable else "direct"
+    if isolated:
+        algorithm = "finite_plane" if gaussian else "geometric_axis"
+    if not power:
+        return Route(base, "zero", 0, 0.), Route(fast, "zero", 0, 0.)
+    log_power = math.log(power)
+    if separable and not gaussian:
+        real = Route(base, algorithm, 0, 0.)
+    elif isolated and not gaussian:
+        _, pitch, _, remaining = isolated
+        sigma = _singular_min(remaining)/math.sqrt(2)
+        # log(1 + 2/expm1(x)) = log((1+exp(-x))/(1-exp(-x))).
+        scale = log_power + sum(math.log1p(math.exp(-v))-math.log(-math.expm1(-v))
+                                for v in (pitch, sigma))
+        scale += math.log(2.)-math.log(-math.expm1(-sigma))
+        real = _certified_route(base, algorithm, lambda r: scale-sigma*r, target, cap)
+    else:
+        sigma = _singular_min(frame)
+        real = _certified_route(base, algorithm,
+                                lambda r: log_power+_tail_log(sigma, r, gaussian, 1.), target, cap)
+    if gaussian:
+        sigma = _singular_min(spectral)
+        scale = log_power + math.log(prefactor)
+        return real, _certified_route(fast, "reciprocal",
+                                      lambda r: scale+_tail_log(sigma, r, True, .5), target, cap)
+    return real, Route(fast, algorithm, real.radius, real.tail, real.exclusion)
+
+
 def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol, atol, workspace, max_lags,
-                    dispatch=None, channels=None):
+                    resources, requested, source, project):
     envelope = domain.envelope
     baseline, faster = f"{envelope}_pair", f"{envelope}_fast"
     if method not in ("auto", baseline, faster):
@@ -683,49 +766,141 @@ def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol
         raise UnsupportedCoherenceModelError("a bulk correlation only supports zero-harmonic subtraction")
     if workspace < 4096:
         raise CoherenceConvergenceError("bulk workspace is below the minimum pair tile")
-    chosen = faster if method == "auto" else method
+    if max_lags >= 2**52:
+        raise ValueError("bulk lag limit is too large to represent the requested offsets")
     gaussian = envelope == "gaussian"
-    real_frame = (domain.axes.T/domain.lengths_A[:, None]) @ cell
-    q_principal = (q @ pose @ domain.axes)*domain.lengths_A
-    q_cell = q @ pose @ cell
-    amplitude = np.linalg.norm(x, axis=-1).sum(axis=-1)
-    max_power = float(np.max(amplitude)**2)
-    target = min(float(atol), float(rtol)*max_power)
-    volume = abs(np.linalg.det(cell))
-    prefactor = ((2*np.pi)**1.5 if gaussian else 8)*np.prod(domain.lengths_A)/volume
-    cap = max_lags//2
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        real_frame = (domain.axes.T/domain.lengths_A[:, None]) @ cell
+        q_principal = (q @ pose @ domain.axes)*domain.lengths_A
+        q_cell = q @ pose @ cell
+        prefactor = ((2*np.pi)**1.5 if gaussian else 8)*np.prod(domain.lengths_A)/abs(np.linalg.det(cell))
+        spectral = (domain.axes.T*domain.lengths_A[:, None]) @ (2*np.pi*np.linalg.inv(cell).T) if gaussian else None
+        # hypot avoids silently converting a small nonzero motif to exact zero.
+        amplitude = np.hypot.reduce(np.abs(x), axis=-1).sum(axis=-1)
+        peak = float(amplitude.max())
+        power = peak*peak
+    if (not all(np.isfinite(v).all() for v in (real_frame, q_principal, q_cell))
+            or (gaussian and not np.isfinite(spectral).all()) or not 0 < prefactor < math.inf
+            or not math.isfinite(power)):
+        raise ValueError("unrepresentable bulk correlation scale or geometry")
+    target = min(float(atol), float(rtol)*power)
+    if not target and peak:
+        raise CoherenceConvergenceError("bulk tail target is below representable positive power")
+    aligned = ((np.count_nonzero(real_frame, axis=0) == 1).all()
+               and (np.count_nonzero(real_frame, axis=1) == 1).all())
+    isolated = None if aligned else _isolated_axis(real_frame)
+    real, fast = _smooth_routes(envelope, real_frame, spectral, power, target,
+                                prefactor, isolated, aligned, max_lags//2)
+    if gaussian and fast.algorithm == "reciprocal":
+        if np.max(np.abs(q_cell/(2*np.pi)))+fast.radius >= 2**52:
+            fast = replace(fast, exclusion="unrepresentable reciprocal order center or radius")
+        if method == faster and aligned:
+            # The explicit a16 fast label used the Hermitian real algorithm
+            # on an aligned cell. The ordinary planner can use either sum.
+            fast = replace(real, method=faster)
+    automatic = method == "auto"
+    prefer_stable = (automatic and gaussian and remove_mean and power
+                     and bool(np.any(np.linalg.norm(q_principal, axis=-1) < .1))
+                     and bool(prefactor > 1.))
+    # An exponential acceleration only changes real-space scheduling. Give
+    # CUDA separated kernels both tile choices and keep the generic direct
+    # and CPU defaults until there is evidence for them.
+    if automatic:
+        offered = (real, fast) if gaussian or (medium.name == "cupy" and (aligned or isolated)) else (real,)
+    else:
+        offered = (fast if method == faster else real,)
+    backup = real if source == "explicit-registry" and method == faster else None
+    work = Work(len(q), len(u), x.shape[-1], 0 if project is None else project.shape[-2],
+                workspace, medium.name == "cupy")
+
+    def admitted(headroom, alternatives):
+        return tuple(work.admit(r, headroom.host, headroom.device) for r in alternatives)
+
+    def require(routes):
+        selected = choose(routes, stable_reciprocal=prefer_stable)
+        if selected is None:
+            reason = "; ".join(f"{r.method} ({r.algorithm}): {r.exclusion}" for r in routes)
+            if any("memory" in r.exclusion for r in routes):
+                raise MemoryError(reason)
+            raise CoherenceConvergenceError(reason)
+        return selected
+
+    headroom = resources.read()
+    routes = admitted(headroom, offered)
+    first = require(routes)
+    # Fresh headroom also permits a smaller tile or the other certificate.
+    live = resources.read()
+    routes = admitted(live, offered)
+    chosen = require(routes)
+    retry = []
+    policy_reason = "lower-predicted-work" if len(routes) > 1 else source
+    if len(routes) > 1 and sum(r.exclusion is None for r in routes) == 1:
+        policy_reason = "only-admitted-route"
+    if prefer_stable and chosen.algorithm == "reciprocal" and len(routes) > 1 and routes[0].exclusion is None:
+        policy_reason = "stable-zero-order-subtraction"
+    if first.method != chosen.method:
+        policy_reason = "live-headroom-reselection"
+
+    def evaluate(active):
+        diagnostics = dict(requested=requested, selected=chosen.method, executed=active.method,
+                           normalization="per_periodic_cell", envelope=envelope, algorithm=active.algorithm,
+                           lattice_lag_radius=active.radius, absolute_tail_e2=active.tail,
+                           target_tail_e2=target, tile=active.tile, batch=active.batch, axis_batch=active.axis_batch,
+                           fixed_reference=reference, precision="complex128",
+                           born_policy=dict(policy="portable-born-v1", source=source, reason=policy_reason,
+                                            backend=medium.name, device=medium.device, requested=requested,
+                                            selected=chosen.method, executed=active.method, algorithm=active.algorithm,
+                                            routes=[asdict(r) for r in routes], active=asdict(active),
+                                            memory=asdict(live), retry=bool(retry), retry_history=retry))
+        moments = _execute_smooth(medium, real_frame, spectral, isolated, gaussian, q_cell, q_principal,
+                                  u, x, prefactor, remove_mean, active, diagnostics)
+        if project is None:
+            return moments
+        normalized, raw, imaginary = CoherenceDomain._project(medium, project, moments)
+        with medium.context():
+            medium.synchronize()
+        diagnostics["imaginary_peak"] = imaginary
+        return normalized, raw, moments.mean_amplitude, diagnostics
+
+    remaining = tuple(r for r in offered if r.method != chosen.method)
+    if backup is not None:
+        remaining = (backup,)
+    try:
+        return evaluate(chosen)
+    except (MemoryError, RuntimeError) as error:
+        if not remaining or not allocation_failure(medium, error):
+            raise
+        failure = f"{type(error).__name__}: {str(error)[:200]}"
+    # Leave the exception handler before allocating the fallback. Its traceback
+    # can own temporaries. Do not empty a shared allocator or change devices.
+    previous = live
+    live = resources.read()
+    if medium.name == "cupy":
+        # Keep the backup within the failed route's device envelope. Real
+        # pair fallback can reduce its tile without changing the certificate.
+        alternatives = tuple(work.admit(r, live.host, min(live.device, chosen.device_bytes)) for r in remaining)
+    else:
+        alternatives = admitted(live, remaining)
+    fallback = choose(alternatives)
+    if fallback is None:
+        reason = "; ".join(r.exclusion for r in alternatives)
+        raise MemoryError(f"Born {chosen.method} allocation failed ({failure}); no admitted fallback: {reason}")
+    retry.append(dict(method=chosen.method, algorithm=chosen.algorithm, error=failure, fallback=fallback.method,
+                      before=asdict(previous), planned_device_bytes=chosen.device_bytes))
+    policy_reason = "allocation-fallback"
+    return evaluate(fallback)
+
+
+def _execute_smooth(medium, frame, spectral, isolated, gaussian, q_cell, q_principal,
+                    u, x, prefactor, remove_mean, route, diagnostics):
     xp = medium.xp
-    exact_axes = (np.count_nonzero(real_frame, axis=0) == 1).all() and (
-        np.count_nonzero(real_frame, axis=1) == 1).all()
-    isolated = _isolated_axis(real_frame) if not exact_axes else None
-    algorithm = "separable" if exact_axes else "direct"
-    if isolated:
-        algorithm = "finite_plane" if gaussian else "geometric_axis"
-    if dispatch is not None and (dispatch.record is not None or dispatch.observer is not None) and max_power and x.shape[-1] == 9 and channels == 3:
-        selected = _choose_smooth(dispatch, algorithm, x, cell, domain, real_frame, max_power, target,
-                                  prefactor, workspace, max_lags, isolated)
-        if selected is not None:
-            chosen = selected
-    if chosen == faster and gaussian and not exact_axes and max_power:
-        reciprocal = 2*np.pi*np.linalg.inv(cell).T
-        spectral_frame = (domain.axes.T*domain.lengths_A[:, None]) @ reciprocal
-        sigma = np.linalg.svd(spectral_frame, compute_uv=False)[-1]
-        try:
-            radius, tail = _certified_radius(sigma, True, .5, max_power*prefactor, target, cap)
-        except CoherenceConvergenceError:
-            if method != "auto":
-                raise
-            chosen = baseline
-        else:
-            algorithm = "reciprocal"
+    radius, tile, batch = route.radius, route.tile, route.batch
     with medium.context():
-        sites = xp.asarray(u)
-        states = xp.asarray(x)
         result = xp.zeros((len(x), x.shape[-1], x.shape[-1]), dtype=xp.complex128)
-        if not max_power:
-            radius, tail, tile = 0, 0., 0
-        elif algorithm == "reciprocal":
-            tile = max(1, min(256, workspace//(128*len(u))))
+        if route.algorithm != "zero":
+            sites = xp.asarray(u)
+            states = xp.asarray(x)
+        if route.algorithm == "reciprocal":
             for ray, (coordinate, state) in enumerate(zip(q_cell, states, strict=True)):
                 origin = np.rint(coordinate/(2*np.pi)).astype(np.int64)
                 shell = product(range(-radius, radius+1), repeat=3)
@@ -733,30 +908,15 @@ def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol
                     order = np.asarray(block)+origin
                     if remove_mean:
                         order = order[np.any(order, axis=1)]
-                    difference = q_principal[ray]-order @ spectral_frame.T
+                    difference = q_principal[ray]-order @ spectral.T
                     weights = xp.asarray(prefactor*np.exp(-.5*(difference**2).sum(axis=-1)))
                     factor = xp.exp(-2j*xp.pi*(xp.asarray(order) @ sites.T)) @ state
                     result[ray] += factor.T @ (weights[:, None]*factor.conj())
-        else:
-            singular = np.linalg.svd(real_frame, compute_uv=False)[-1]
-            if exact_axes and not gaussian:
-                radius, tail = 0, 0.
-            elif isolated and not gaussian:
-                _, pitch, _, remaining = isolated
-                sigma = np.linalg.svd(remaining, compute_uv=False)[-1]/np.sqrt(2)
-                scale = max_power*(1+2/np.expm1(pitch))*(1+2/np.expm1(sigma))
-                scale *= 2/(-np.expm1(-sigma))
-                radius = max(0, int(np.ceil((np.log(scale)-np.log(target))/sigma)))
-                tail = scale*np.exp(-sigma*radius)
-                if radius > cap:
-                    raise CoherenceConvergenceError(f"exponential plane needs radius {radius} under tail {target:.8g} e²; cap is {cap}")
-            else:
-                radius, tail = _certified_radius(singular, gaussian, 1., max_power, target, cap)
-            tile = min(len(sites), max(1, int(np.sqrt(workspace/4096))))
+        elif route.algorithm != "zero":
             for ray, (coordinate, state) in enumerate(zip(q_cell, states, strict=True)):
-                result[ray] = _smooth_real(xp, state, sites, real_frame, coordinate, radius, tile,
-                                           gaussian, exact_axes, 16 if chosen == faster else 8,
-                                           isolated=isolated, hermitian=chosen == faster)
+                result[ray] = _smooth_real(xp, state, sites, frame, coordinate, radius, tile, gaussian,
+                                           route.algorithm == "separable", batch, axis_batch=route.axis_batch, isolated=isolated,
+                                           hermitian=route.method.endswith("_fast"))
             if remove_mean:
                 if gaussian:
                     transform = prefactor*np.exp(-.5*(q_principal**2).sum(axis=-1))
@@ -764,66 +924,21 @@ def _smooth_moments(medium, domain, cell, pose, u, q, x, reference, method, rtol
                     transform = prefactor/np.prod(1+q_principal**2, axis=-1)
                 mean = states.sum(axis=1)
                 result -= xp.asarray(transform)[:, None, None]*mean[..., :, None]*mean[..., None, :].conj()
-        diagnostics = dict(requested=method, executed=chosen, normalization="per_periodic_cell",
-                           envelope=envelope, algorithm=algorithm, lattice_lag_radius=radius,
-                           absolute_tail_e2=float(tail), target_tail_e2=target, tile=tile,
-                           fixed_reference=reference, precision="complex128")
-        gram = _hermitian_moment(xp, result, diagnostics, absolute_floor=target)
+        gram = _hermitian_moment(xp, result, diagnostics, absolute_floor=diagnostics["target_tail_e2"])
         medium.synchronize()
         return CoherenceMoments(None, gram, None, diagnostics)
 
 
-def _choose_smooth(dispatch, algorithm, x, cell, domain, frame, power, target, prefactor, workspace, max_lags, isolated):
-    """Classify only bounded shapes whose effective work can be computed before allocation."""
-    gaussian = domain.envelope == "gaussian"
-    cap = max_lags//2
-    rays, sites, tensor = x.shape
-    real_tile = min(sites, max(1, int(np.sqrt(workspace/4096))))
-    try:
-        if gaussian:
-            singular = np.linalg.svd(frame, compute_uv=False)[-1]
-            real_radius, _ = _certified_radius(singular, True, 1., power, target, cap)
-        elif algorithm == "separable":
-            real_radius = 0
-        elif isolated:
-            _, pitch, _, remaining = isolated
-            sigma = np.linalg.svd(remaining, compute_uv=False)[-1] / np.sqrt(2)
-            scale = power * (1+2/np.expm1(pitch)) * (1+2/np.expm1(sigma))
-            scale *= 2/(-np.expm1(-sigma))
-            real_radius = max(0, int(np.ceil((np.log(scale)-np.log(target))/sigma)))
-            if real_radius > cap:
-                return None
-        else:
-            return None
-        tile, radius, work = real_tile, real_radius, algorithm
-        if gaussian and algorithm != "separable":
-            reciprocal = 2*np.pi*np.linalg.inv(cell).T
-            spectral = (domain.axes.T*domain.lengths_A[:, None]) @ reciprocal
-            singular = np.linalg.svd(spectral, compute_uv=False)[-1]
-            radius, _ = _certified_radius(singular, True, .5, power*prefactor, target, cap)
-            tile = max(1, min(256, workspace//(128*sites)))
-            work = "reciprocal"
-    except CoherenceConvergenceError:
-        dispatch.provenance["reason"] = "unsupported-tail"
-        return None
-
-    plan = dict(revision=1, method=f"{domain.envelope}_fast", layout="ray-site-tensor",
-                precision="complex128", output="analyzed-per-cell", rtol=1e-11, atol=1e-13,
-                reference="uniform", workspace=workspace, max_lags=max_lags)
-    bucket = dict(rays=rays, sites=sites, tensor=tensor, channels=3, analyzers=2, frame=algorithm,
-                  work=work, tile=tile, radius=radius, real_tile=real_tile, real_radius=real_radius)
-    # Reserve both routes including operand copies, projections, outputs and overlapping work arrays.
-    fixed = 64*2**20 + 1024*rays*(sites*tensor + tensor**2)
-    incumbent = fixed + 256*real_tile**2*max(8, 2*real_radius+1)
-    if work == "reciprocal":
-        extra = fixed + 256*tile*(sites+tensor)
-    else:
-        extra = fixed + 256*tile**2*max(16, 2*radius+1)
-    return dispatch.choose(plan, bucket, extra=extra, incumbent_extra=incumbent)
+def _gaussian_axis(xp, base, pitch, q, radius, batch):
+    total = xp.zeros(base.shape, dtype=xp.complex128)
+    for start in range(-radius, radius+1, batch):
+        axis = base[..., None]+xp.arange(start, min(start+batch, radius+1))
+        total += xp.exp(-.5*(axis*pitch)**2-1j*axis*q).sum(axis=-1)
+    return total
 
 
 def _smooth_real(xp, state, sites, frame, coordinate, radius, tile, gaussian, separable, batch, *,
-                 isolated=None, hermitian=False):
+                 axis_batch=0, isolated=None, hermitian=False):
     result = xp.zeros((state.shape[-1], state.shape[-1]), dtype=xp.complex128)
     q = xp.asarray(coordinate)
     basis = xp.asarray(frame.T)
@@ -837,15 +952,13 @@ def _smooth_real(xp, state, sites, frame, coordinate, radius, tile, gaussian, se
                 kernel = 1.
                 for dim, pitch in enumerate(pitches):
                     if gaussian:
-                        axis = delta[..., dim, None]+xp.arange(-radius, radius+1)
-                        part = xp.exp(-.5*(axis*pitch)**2-1j*axis*q[dim]).sum(axis=-1)
+                        part = _gaussian_axis(xp, delta[..., dim], pitch, q[dim], radius, axis_batch)
                     else:
                         part = _exponential_axis(xp, delta[..., dim], pitch, q[dim])
                     kernel = kernel*part
             elif isolated and gaussian:
                 axis, pitch, columns, remaining = isolated
-                lag_axis = delta[..., axis, None]+xp.arange(-radius, radius+1)
-                isolated_term = xp.exp(-.5*(lag_axis*pitch)**2-1j*lag_axis*q[axis]).sum(axis=-1)
+                isolated_term = _gaussian_axis(xp, delta[..., axis], pitch, q[axis], radius, axis_batch)
                 plane = xp.zeros(delta.shape[:-1], dtype=xp.complex128)
                 plane_delta = delta[..., columns]
                 plane_q = q[columns]

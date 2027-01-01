@@ -249,7 +249,7 @@ class Experiment:
     def track_bragg(
         cls, hkl, *, roll_zero_uvw, plane_direction=None, analyzer_weights=None,
         normalize_at_eV=None, solver="born", f0_mode="finite_q", apply_displacements=True,
-        roll_angles_deg=None, roll_weights=None, roll_method="explicit", domain=None, analyzer_basis=None,
+        roll_angles_deg=None, roll_weights=None, roll_method="auto", domain=None, analyzer_basis=None,
         friedel_weight=0.5,
     ):
         """Track reflections in a fixed laboratory scattering plane.
@@ -270,7 +270,8 @@ class Experiment:
         Optional azimuths rotate grains about each signed pole in degrees.
         Nonnegative roll masses are normalized before averaging intensities.
         The harmonic method uses nine node evaluations for larger E1 grids.
-        The auto method uses a build-private certificate or explicit rotation.
+        Auto uses the nine-node identity for profitable supported CUDA rolls.
+        The explicit path handles short, ineligible or cancellation-sensitive rolls.
         ``analyzer_basis`` selects the scattering plane, the sample surface
         or a real laboratory first-axis reference.
         """

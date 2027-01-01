@@ -84,26 +84,45 @@ bind the shards to one Git tree and wheel. Use its ``resume``, ``audit``
 and ``undo`` commands with that index. ``inspect`` prints the pinned
 interpreter, affinity and private registry paths for user calls.
 
-Private Born profiles
----------------------
+Automatic Born solvers
+----------------------
 
-A verified private installation can try a qualified implementation for an
-unforced Born request when its output contract, work shape, backend and live
-memory match the profile. An absent, invalid or inapplicable profile keeps the
-original resolver. Explicit methods and caller registries retain control. Set
-``NRSS_XRD_BORN_AUTO=0`` to disable the private profile. Provenance reports the
-executed route and any allocation retry to the original solver.
+Bulk Gaussian auto evaluates real-space and reciprocal-space tail
+certificates separately under the requested lag and tolerance limits.
+It admits each eligible route against live memory, then compares work
+estimated from the certified radii, motif, response channels and tiles.
+On CUDA, auto can also select the Hermitian real-space exponential
+implementation for separable work and the nine-node harmonic reduction
+for fixed-axis tracked Bragg rolls. Short rolls use explicit rotation.
+The signed harmonic calculation checks for cancellation before using the
+result. These defaults work without any calibration or registry.
 
-On Linux, set ``NRSS_XRD_HOST_BUDGET_MIB`` to the worker's total resident-memory
-allocation in MiB. OS free memory, readable cgroup limits and finite process
-address-space headroom constrain additional allocations separately. This
-explicit cap also lets an eligible worker use its allocation when the cgroup
-hierarchy is hidden. CUDA checks its own pre-context device budget and current
-free memory. The Glados profile applies to a single numerical worker pinned
-to one CPU with numerical thread counts set to one. Both the candidate and
-the compatible fallback must fit before the profile can select the candidate.
+Use ``gaussian_pair`` to force real summation. On a general cell
+``gaussian_fast`` forces the reciprocal sum. On an exactly separable
+cell the explicit fast method keeps its original Hermitian real sum.
+Ordinary auto can use the reciprocal sum in both cases. Exponential
+methods are ``exponential_pair`` and ``exponential_fast``.
+An explicit caller registry keeps its certified method and baseline
+fallback. Set ``NRSS_XRD_BORN_AUTO=0`` to restore legacy automatic
+selection for diagnosis. Method overrides and physical checks continue
+to apply. An allocation failure can retry once on a separately certified
+route that still fits. Numerical errors are reported with their certificate
+or residual. Diagnostics give the requested, selected and executed methods,
+actual algorithms, tail bounds, tile sizes, live headroom and retry details.
+The ordered scan diagnostics appear under ``provenance["coherence"]``.
 
-From the prepared recovery environment, run
-``bash scripts/run_born_recovery.sh /absolute/path/to/recovery-packet`` to
-perform the matched comparisons, profile publication and verified readback
-with the supplied recovery tools.
+``workspace_bytes`` bounds numerical scratch. On Linux,
+``NRSS_XRD_HOST_BUDGET_MIB`` bounds total worker RSS, including input,
+conversion and output storage. Available RAM, readable scheduler and
+controller limits, and finite process address space can reduce the budget.
+CUDA checks separate device headroom and any active pool limit. Ordinary
+CUDA calls use 80% of free memory in the current CUDA context. An assigned
+worker with a verified pre-context baseline can supply it in bytes as
+``NRSS_XRD_CUDA_INITIAL_FREE_BYTES`` with the device UUID in
+``CUDA_VISIBLE_DEVICES``. The worker then charges subsequent residency once
+against 80% of that baseline. Set ``NRSS_XRD_CUDA_BUDGET_MIB`` to supply a
+device budget within observed capacity. Pool, context and non-pool
+residency already contribute to device usage.
+
+The runnable ``examples/born_gaussian.py`` uses public defaults to evaluate
+a long-width Gaussian around the central and first reciprocal orders.

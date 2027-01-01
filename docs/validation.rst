@@ -25,3 +25,12 @@ retains invalid fit flags and raw areas for incompletely measured windows.
 Dynamic elastic corrections use the region's reference q and independently
 specified element weights. The default optical contrast is still the supplied
 pre-subtracted site tensor.
+
+Alpha scope
+-----------
+
+The bulk Born checks cover exact sums, truncation bounds and polarization
+under the specified statistical models. Fixed-stack DWBA remains a preview.
+The broader SP2 scientific review remains open, including continuous
+two-chart integration and general connected terminations. The numerical
+tests do not establish experimental agreement or general Maxwell validation.

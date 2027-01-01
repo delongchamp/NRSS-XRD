@@ -1,9 +1,10 @@
 """NRSS-style public lifecycle for direct tensor diffraction experiments."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 from time import perf_counter
@@ -24,9 +25,8 @@ from .isolated_lines import prepare_lines
 from .powder import PowderPreparation, prepare_powder, run_powder
 from .reflections import ReflectionTable
 from .qualification import recipe_scope, selected_contraction, stable_digest
-from .cuda_memory import cuda_allocation_failure
 from .qualified_recipes import read_workflow_recipe
-from ._born_dispatch import born_dispatch
+from ._born_resources import BornResources, allocation_failure
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
 from .tracking import finish_tracking, prepare_tracking, project_tracked
@@ -212,13 +212,7 @@ class PreparedDiffraction:
         xp = backend.xp
         direct = self._direct_inputs
         requested = self.options["roll_method"]
-        eligible = (self.tracking_geometry is not None and backend.name == "cupy"
-                    and self.options["recipe_registry"] is None and self.options["precision"] == "double"
-                    and self.experiment.domain is None
-                    and not direct.frame_factors and self.factors.ndim == 4
-                    and self.tracking_geometry["fields"] is not None
-                    and np.count_nonzero(self.experiment.roll_weights) > 9)
-        with born_dispatch(backend, "R", requested, "explicit", eligible=eligible) as dispatch, backend.context():
+        with backend.context():
             amplitude = direct_amplitudes(
                 backend, direct.positions, direct.occupancy, direct.displacement,
                 direct.q, direct.factors, self.options["precision"], self.options["workspace_bytes"],
@@ -260,36 +254,8 @@ class PreparedDiffraction:
                     variables[f"F_{frame}"] = (
                         dims + ("cartesian_out", "cartesian_in"), fixed[frame], {"units": "electron"},
                     )
-                method = requested
-                if method == "auto":
-                    method = read_workflow_recipe(
-                        self.options["recipe_registry"], self.options["roll_scope"], allowed={"harmonic"},
-                        default="explicit", medium=backend, tuning={}, cuda_family="R",
-                    )
-                if (dispatch.record is not None or dispatch.observer is not None) and method == "explicit":
-                    method = self._scoped_roll(dispatch) or method
-                projection_inputs = (backend, variables["F_crystal"][1], self.tracking_geometry,
-                                     self.experiment, self.angles_deg)
-                projection_options = dict(specimen=fixed.get("specimen"), laboratory=fixed.get("lab"))
-                retry = False
-                try:
-                    projected, tracked_coordinates = project_tracked(
-                        *projection_inputs, **projection_options, roll_method=method,
-                    )
-                except Exception as error:
-                    if (requested != "auto" or method != "harmonic"
-                            or not cuda_allocation_failure(backend, error)):
-                        raise
-                    retry = True
-                if retry:
-                    if dispatch.forecast is not None:
-                        dispatch.check_retry()
-                    projected, tracked_coordinates = project_tracked(
-                        *projection_inputs, **projection_options, roll_method="explicit",
-                    )
-                roll_provenance = dispatch.observed(tracked_coordinates["roll_method_used"][1])
-                if requested == "auto" and self.options["recipe_registry"] is not None and method == "harmonic":
-                    roll_provenance.update(source="explicit-registry")
+                projected, tracked_coordinates, roll_provenance = self._project_tracked(
+                    variables["F_crystal"][1], fixed, requested)
                 variables.update(projected)
                 finish_tracking(xp, variables, tracked_coordinates, self.energies, self.experiment)
             backend.synchronize()
@@ -318,20 +284,94 @@ class PreparedDiffraction:
             metadata["born_policy"] = roll_provenance
         return DiffractionResult(variables, coordinates, json.dumps(metadata, sort_keys=True), backend)
 
-    def _scoped_roll(self, dispatch):
+    def _project_tracked(self, amplitude, fixed, requested):
+        backend = self.backend
         geometry = self.tracking_geometry
-        scans, reflections = geometry["live"].shape
-        fields = geometry["fields"].shape
-        plan = dict(revision=1, method="harmonic", precision="complex128",
-                    output="signed-powers-and-mean-jones", layout="scan-reflection-tensor",
-                    nodes=9, workspace=self.options["workspace_bytes"], contraction=self.options["contraction"],
-                    phase_cache=self._phase_cache is not None, paired=self.experiment.friedel_weight is not None)
-        bucket = dict(scans=scans, reflections=reflections, sites=len(self._direct_inputs.positions),
-                      distinct_energies=len(np.unique(self.energies)), fields=list(fields),
-                      active_rolls=int(np.count_nonzero(self.experiment.roll_weights)),
-                      surviving_rays=int(np.count_nonzero(geometry["live"])))
-        extra = 64*2**20 + 2048*scans*reflections*(1+fields[-2])
-        return dispatch.choose(plan, bucket, extra=extra, incumbent_extra=extra)
+        active = int(np.count_nonzero(self.experiment.roll_weights))
+        method = requested
+        source = "explicit"
+        reason = "forced-method"
+        resources = BornResources(backend) if backend.name == "cupy" else None
+        memory = None
+        rays = int(geometry["live"].size)
+        fields = geometry["fields"] if geometry["fields"] is not None else geometry["coherencies"]
+        size = rays*amplitude.dtype.itemsize*(96 + 16*len(fields))
+        required = {"explicit": size, "harmonic": size + rays*amplitude.dtype.itemsize*8*len(fields)}
+        # Nine signed evaluations plus the accumulation/guard cost.
+        operations = {"explicit": rays*active, "harmonic": rays*(9+3)}
+
+        def check(route):
+            nonlocal memory
+            if resources is not None:
+                memory = resources.read()
+                if memory.device < required[route] or memory.host < rays*64:
+                    return False
+            return True
+
+        if requested == "auto":
+            registry = self.options["recipe_registry"]
+            if registry is not None:
+                method = read_workflow_recipe(
+                    registry, self.options["roll_scope"], allowed={"harmonic"},
+                    default="explicit", medium=backend, tuning={}, cuda_family="R")
+                source = "explicit-registry" if method == "harmonic" else "registry-baseline"
+                reason = "resolved-registry"
+            elif os.getenv("NRSS_XRD_BORN_AUTO") == "0":
+                source, reason, method = "legacy", "legacy-resolver", "explicit"
+            elif (resources is not None and self.options["precision"] == "double"
+                  and self.experiment.domain is None and operations["harmonic"] < operations["explicit"]):
+                method = "harmonic"
+                source, reason = "portable", "lower-predicted-work"
+            else:
+                method = "explicit"
+                source, reason = "portable", "short-or-unsupported-roll"
+        if active <= 9 and method == "harmonic":
+            method, reason = "explicit", "nine-node-shortcut"
+
+        selected = method
+        if not check(method):
+            if requested != "auto" or method != "harmonic" or not check("explicit"):
+                raise MemoryError(f"tracked Born {method} exceeds live memory headroom")
+            method, reason = "explicit", "live-headroom-reselection"
+
+        guard_used = False
+
+        def admit_explicit():
+            nonlocal guard_used
+            guard_used = True
+            if not check("explicit"):
+                raise MemoryError("tracked Born explicit fallback exceeds live memory headroom")
+
+        def evaluate(route):
+            return project_tracked(backend, amplitude, geometry, self.experiment, self.angles_deg,
+                                   specimen=fixed.get("specimen"), laboratory=fixed.get("lab"),
+                                   roll_method=route, admit_explicit=admit_explicit)
+
+        history = []
+        try:
+            projected, coordinates = evaluate(method)
+        except (MemoryError, RuntimeError) as error:
+            if (guard_used or requested != "auto" or method != "harmonic"
+                    or not allocation_failure(backend, error)):
+                raise
+            failure = f"{type(error).__name__}: {str(error)[:200]}"
+        else:
+            failure = None
+        if failure is not None:
+            admit_explicit()
+            projected, coordinates = evaluate("explicit")
+            history.append(dict(method=method, error=failure, fallback="explicit"))
+            reason = "allocation-fallback"
+        actual = coordinates["roll_method_used"][1]
+        if failure is None and method != actual:
+            reason = "harmonic-cancellation-guard"
+        provenance = dict(policy="portable-born-v1", backend=backend.name, device=backend.device,
+                          requested=requested, selected=selected, executed=actual, algorithm=actual,
+                          source=source, reason=reason, active_rolls=active,
+                          operations=operations, device_bytes=required if resources is not None else None,
+                          memory=asdict(memory) if memory is not None else None,
+                          retry=bool(history), retry_history=history)
+        return projected, coordinates, provenance
 
     def _run_coherence(self):
         started = perf_counter()
@@ -364,7 +404,8 @@ class PreparedDiffraction:
                     tensor = tensor*damping[..., None, None]
                 answer = domain.born(self.crystal.cell_A, self.crystal.fractional, q, tensor,
                                      backend=backend.name, device=backend.device,
-                                     workspace_bytes=self.options["workspace_bytes"])
+                                     workspace_bytes=self.options["workspace_bytes"],
+                                     recipe_registry=self.options["recipe_registry"])
                 by_cell.append(answer.per_cell)
                 diagnostics.append(answer.diagnostics)
                 if answer.per_window is not None:

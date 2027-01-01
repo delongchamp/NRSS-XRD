@@ -49,7 +49,13 @@ For bulk Gaussian and exponential models, the three lengths are the
 standard deviations or 1/e decay lengths along the orthonormal axes.
 They give a power per periodic cell. The uniform-reference option omits
 the reciprocal-origin term for these bulk models. Periodic tails must
-meet the numerical floor before the solver returns a power.
+meet the numerical floor before the solver returns a power. Automatic
+Gaussian selection evaluates two sums of the same bulk Gaussian covariance.
+The real sum runs over lattice lags. The reciprocal sum evaluates the site
+factors at the requested physical q and removes only the absolute zero
+order for a uniform reference. Both return the full scalar or tensor
+second moment without a bulk mean amplitude. See :doc:`performance`
+for method overrides and resource diagnostics.
 
 .. list-table:: Supported observables
    :header-rows: 1
@@ -71,7 +77,7 @@ edits reuse ordered pose and depth moments. Create a new preparation for
 a changed volume, phase, field basis, material or geometry. Each replay
 accepts new pose weights and incident coherencies.
 
-Automatic acceleration requires an exact installed registry and, on CUDA,
-the qualified card and live memory envelope. Regular calls can specify a
-forced method for numerical comparison. Exhausted convergence and invalid
+Fixed-layer registry acceleration uses an exact installed recipe and, on
+CUDA, its qualified card and live memory envelope. Regular calls can specify
+a forced method for numerical comparison. Exhausted convergence and invalid
 layer support raise errors at their calculation boundaries.

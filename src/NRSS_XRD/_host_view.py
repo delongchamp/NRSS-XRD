@@ -43,7 +43,7 @@ def _readable(path):
     return True
 
 
-def _limits(proc, root, cap):
+def _limits(proc, root, cap, *, portable=False):
     """Honor readable v2 bounds. A fully hidden map requires a supplied budget."""
     controller = root / "cgroup.controllers"
     if not _readable(controller):
@@ -56,7 +56,7 @@ def _limits(proc, root, cap):
                 if parts and (parts[0] == "cgroup2" or (
                         parts[0] == "cgroup" and "memory" in parts[-1].split(","))):
                     raise ValueError("unmapped visible memory controller")
-        need(cap is not None, "no visible memory controller and no " + ENV)
+        need(cap is not None or portable, "no visible memory controller and no " + ENV)
         return "unseen", []
 
     rows = (proc / "self/cgroup").read_text().splitlines()
@@ -89,7 +89,7 @@ def _limits(proc, root, cap):
     return "visible-v2", bounds
 
 
-def snapshot(remaining=None, proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
+def snapshot(remaining=None, proc=Path("/proc"), root=Path("/sys/fs/cgroup"), *, portable=False):
     """Report current independent constraints without treating a cap as free RAM."""
     proc = Path(proc)
     lines = (proc / "meminfo").read_text().splitlines()
@@ -98,7 +98,7 @@ def snapshot(remaining=None, proc=Path("/proc"), root=Path("/sys/fs/cgroup")):
     need(unit == "kB", "unexpected MemAvailable units")
     free = _value(kib) * 1024
     cap = budget_bytes()
-    source, bounds = _limits(proc, Path(root).resolve(), cap)
+    source, bounds = _limits(proc, Path(root).resolve(), cap, portable=portable)
     observed = [free, *bounds]
     if remaining is not None:
         need(type(remaining) is int and remaining >= 0, "invalid address-space remainder")

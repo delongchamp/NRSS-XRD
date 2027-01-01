@@ -54,8 +54,8 @@ def workflow_scope(family, medium, workspace, physical, *, tuning=None):
     return recipe_scope(medium.name, options, family, stable_digest(physical), tuning)
 
 
-def workflow_call(family, medium, workspace, physical, method, registry, execute, *, tuning=None):
-    """Execute a forced route or, for an eligible auto request, its certified recipe."""
+def workflow_method(family, medium, workspace, physical, method, registry, *, tuning=None):
+    """Resolve a forced method or the existing certified recipe and baseline."""
     baseline, candidate = SP2_ARMS[family]
     selected = method
     if method == "auto":
@@ -69,6 +69,13 @@ def workflow_call(family, medium, workspace, physical, method, registry, execute
                                             cuda_ceilings=effective)
             if medium.name == "cupy" and certified != effective:
                 selected = baseline
+    return selected
+
+
+def workflow_call(family, medium, workspace, physical, method, registry, execute, *, tuning=None):
+    """Execute a forced route or, for an eligible auto request, its certified recipe."""
+    baseline, _ = SP2_ARMS[family]
+    selected = workflow_method(family, medium, workspace, physical, method, registry, tuning=tuning)
     try:
         return execute(selected)
     except (ArithmeticError, MemoryError, RuntimeError) as error:
