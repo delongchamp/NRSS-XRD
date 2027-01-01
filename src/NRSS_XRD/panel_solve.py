@@ -7,6 +7,7 @@ from types import MappingProxyType
 
 import numpy as np
 
+from ._normalization import reference_ratio
 from .aperture import PanelAperture
 from .conventions import frozen, wavelength_A
 from .domains import shape_amplitude
@@ -188,12 +189,7 @@ def run_panel(plan):
         if masked_inputs:
             variables["I_psf_input"] = (dims + ("incident",), total, {"units": "electron^2"})
         if experiment.normalize_at_eV is not None:
-            matches = np.flatnonzero(plan.energies == experiment.normalize_at_eV)
-            if len(matches) != 1:
-                raise ValueError("normalize_at_eV must occur exactly once within Energies")
-            denominator = reported[matches[0]]
-            valid = denominator > 0
-            normalized = xp.where(valid, reported / xp.where(valid, denominator, 1), xp.nan)
+            normalized = reference_ratio(xp, reported, plan.energies, experiment.normalize_at_eV)
             variables["I_norm"] = (dims + ("incident",), normalized, {"units": "1", "reference_eV": experiment.normalize_at_eV})
         backend.synchronize()
     coords = {

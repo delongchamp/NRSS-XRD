@@ -7,6 +7,7 @@ from types import MappingProxyType
 
 import numpy as np
 
+from ._normalization import reference_ratio
 from .aperture import polar_aperture_nodes
 from .conventions import frozen, real_array, unit_vector, wavelength_A
 from .isolated_lines import line_coordinates, line_metadata, signed_line_power
@@ -271,11 +272,7 @@ def run_powder(plan):
         variables["I_analyzed"] = (dims + ("analyzer", "incident"), analyzed, {"units": "electron^2"})
         variables["I_raw"] = (dims + ("incident",), raw, {"units": "electron^2"})
         if experiment.normalize_at_eV is not None:
-            matches = np.flatnonzero(plan.energies == experiment.normalize_at_eV)
-            if len(matches) != 1:
-                raise ValueError("normalize_at_eV must occur exactly once within Energies")
-            reference = raw[matches[0]]
-            ratio = xp.where(reference > 0, raw / xp.where(reference > 0, reference, 1.), xp.nan)
+            ratio = reference_ratio(xp, raw, plan.energies, experiment.normalize_at_eV)
             variables["I_norm"] = (dims + ("incident",), ratio, {"units": "1", "reference_eV": experiment.normalize_at_eV})
         if fields is not None:
             coords["incident_jones_xyz"] = (("incident", "xyz"), fields)
