@@ -4,6 +4,7 @@ from collections import defaultdict
 
 import numpy as np
 
+from ._pixel_convergence import PIXEL_ABSOLUTE_TOLERANCE, REQUIRED_PASSES, successive_passes
 from .conventions import wavelength_A
 from .ensemble import probabilities
 from .layers import _solve_modes
@@ -425,10 +426,13 @@ def run_spectral_scan(scan, medium, *, ray_block, energy_block, pose_block, work
                         values, _ = execute_tiles(medium, scan, block, directions[part], settings, traces)
                         signal += np.einsum("r,erci->eci", weights[part], values)
                     for slot, value in zip(block, signal, strict=True):
-                        stable[slot] = stable.get(slot, 0)+1 if (
-                            slot in previous and np.all(abs(value-previous[slot]) <= 1e-14+relative*abs(value))) else 0
+                        if slot in previous:
+                            stable[slot] = successive_passes(stable[slot], value, value - previous[slot],
+                                                            PIXEL_ABSOLUTE_TOLERANCE, relative)
+                        else:
+                            stable[slot] = 0
                         previous[slot] = value
-                        if stable[slot] < 2:
+                        if stable[slot] < REQUIRED_PASSES:
                             remaining.append(slot)
                             continue
                         cell = (*slot, v, u)
