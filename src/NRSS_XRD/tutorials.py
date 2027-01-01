@@ -1,9 +1,12 @@
 """List and copy the installed, unexecuted teaching notebooks."""
 
 from importlib.resources import files
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from ._notebook import clean_notebook, lesson_names, notebook_bytes
 
 
 def _directory():
@@ -12,7 +15,7 @@ def _directory():
 
 def list():
     """Return installed notebook filenames in lesson order."""
-    return tuple(sorted(item.name for item in _directory().iterdir() if item.is_file() and item.name.endswith(".ipynb")))
+    return lesson_names(_directory())
 
 
 def copy(destination, overwrite=False):
@@ -27,14 +30,16 @@ def copy(destination, overwrite=False):
     root = Path(destination)
     root.mkdir(parents=True, exist_ok=True)
     targets = tuple(root / name for name in list())
-    if not overwrite:
-        for path in targets:
-            if path.exists() or path.is_symlink():
-                raise FileExistsError(path)
+    for path in targets:
+        if not overwrite and (path.exists() or path.is_symlink()):
+            raise FileExistsError(path)
+        if overwrite and not path.is_symlink() and path.is_dir():
+            raise IsADirectoryError(path)
     with TemporaryDirectory(dir=root) as staging:
         prepared = Path(staging)
         for path in targets:
-            (prepared / path.name).write_bytes(_directory().joinpath(path.name).read_bytes())
+            document = json.loads(_directory().joinpath(path.name).read_bytes())
+            (prepared / path.name).write_bytes(notebook_bytes(clean_notebook(document)))
         published = []
         try:
             for path in targets:
