@@ -129,3 +129,32 @@ Use ``scripts/launch_hardening.py index`` with the frozen manifest paths to
 bind the shards to one Git tree and wheel. Use its ``resume``, ``audit``
 and ``undo`` commands with that index. ``inspect`` prints the pinned
 interpreter, affinity and private registry paths for user calls.
+
+Continuous in-plane Born powder
+-------------------------------
+
+Select the physical tolerance on ``Texture.powder_2d``. The default method
+considers converged direct angular integration, analytical Fourier–Bessel
+amplitudes and split motif/lattice power spectra within their verified
+applicability. Explicit methods are ``direct``, ``fourier_bessel`` and
+``split_fft``. Double precision is used. Anisotropic displacement factors
+use the direct integrator. Optical tensor frames, finite-q corrections,
+partial occupancy and analyzer projections remain part of the calculation.
+A material update or changed rays invalidates dependent motif modes. A
+compatible repeat-count update can reuse split-grid cell modes.
+
+The constructor's default array backend is NumPy. For continuous spin,
+``backend="auto"`` also considers CUDA, using live capacity and projected
+work. Explicit ``backend="cupy"`` keeps execution on CUDA. If an automatic
+CUDA request cannot fit, the solver can restart from its captured host
+inputs and recompute on NumPy. An explicit method stays fixed after a
+backend change. Numerical failures raise with the unresolved angular widths.
+
+``workspace_bytes`` bounds scratch, while the separate host and CUDA
+allowances above cover live pressure. A tighter allowance can reduce the
+number of rays in a tile. The solver preserves a complete angular rule for
+each ray. The ``powder_2d`` entry in result provenance records the requested
+and executed routes, grid widths, comparison ratios, cache use, estimates
+and any recovered attempt. Setting ``NRSS_XRD_BORN_AUTO=0`` selects the
+portable direct route for an automatic method. Explicit method requests
+continue to be honored.

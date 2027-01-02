@@ -192,3 +192,107 @@ def test_cuda_continuous_ladders_and_native_power():
         device = _trial(request, backend="cupy").run(return_xarray=False)
         assert isinstance(device.native["I_analyzed"], cp.ndarray)
         np.testing.assert_allclose(device.to_xarray().I_analyzed, control.I_analyzed, atol=2e-11, rtol=2e-11)
+
+
+def test_prepare_and_native_run_honor_host_allowance(monkeypatch):
+    request = xrd.Texture.powder_2d(method="direct")
+    captured = _trial(request).prepare()
+    monkeypatch.setenv("NRSS_XRD_HOST_BUDGET_MIB", "1")
+    with pytest.raises(PowderMemoryError, match="RAM allowance"):
+        captured.run()
+    with pytest.raises(PowderMemoryError, match="host preparation"):
+        _trial(request).run()
+
+
+def test_nonfinite_or_unexpected_exception_does_not_fallback(monkeypatch):
+    from NRSS_XRD import _powder_runtime as runtime
+
+    def defect(*args):
+        raise RuntimeError("unexpected kernel shape error")
+
+    monkeypatch.setattr(runtime, "direct_power", defect)
+    with pytest.raises(RuntimeError, match="unexpected kernel shape error"):
+        _trial(xrd.Texture.powder_2d()).run()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("fault", ("first_tile", "middle_tile", "fft", "publication"))
+def test_cuda_allocation_recovery_does_not_double_count(fault, monkeypatch):
+    cp = pytest.importorskip("cupy")
+    if "cupy" not in xrd.available_backends():
+        pytest.skip("CUDA device unavailable")
+    from NRSS_XRD import _powder_runtime as runtime
+    from NRSS_XRD.results import DiffractionResult
+
+    request = xrd.Texture.powder_2d(base=_outer(), method="split_fft" if fault == "fft" else "direct")
+    cpu = _trial(request).run()
+    options = {"device": 0, "workspace_bytes": 45000} if fault == "middle_tile" else {"device": 0}
+    job = _trial(request, backend="auto", options=options)
+    hits = 0
+    if fault in ("first_tile", "middle_tile"):
+        original = runtime.direct_power
+
+        def interrupt(motif, *args):
+            nonlocal hits
+            if motif.xp is cp:
+                hits += 1
+                if hits == (3 if fault == "middle_tile" else 1):
+                    raise cp.cuda.memory.OutOfMemoryError(4096, 12288)
+            return original(motif, *args)
+
+        monkeypatch.setattr(runtime, "direct_power", interrupt)
+    elif fault == "fft":
+        original = runtime._Fourier.__call__
+
+        def interrupt(fft, *args):
+            nonlocal hits
+            if fft.xp is cp:
+                hits += 1
+                if hits == 3:
+                    raise cp.cuda.cufft.CuFFTError(2)
+            return original(fft, *args)
+
+        monkeypatch.setattr(runtime._Fourier, "__call__", interrupt)
+    else:
+        original = DiffractionResult.to_xarray
+
+        def interrupt(result):
+            nonlocal hits
+            if result._backend.name == "cupy":
+                hits += 1
+                raise MemoryError("injected publication allocation failure")
+            return original(result)
+
+        monkeypatch.setattr(DiffractionResult, "to_xarray", interrupt)
+
+    observed = job.run()
+    np.testing.assert_allclose(cpu.I_analyzed, observed.I_analyzed, atol=2e-11, rtol=1e-11)
+    np.testing.assert_array_equal(cpu.valid, observed.valid)
+    attempts = job.scattering_data.provenance["powder_2d"]["attempts"]
+    if fault == "publication":
+        assert hits == 2
+        assert [a["backend"] for a in attempts] == ["cupy", "cupy", "numpy"]
+    else:
+        assert [a["backend"] for a in attempts] == ["cupy", "cupy"]
+    assert [a["status"] for a in attempts] == ["memory"] * (len(attempts) - 1) + ["completed"]
+    np.testing.assert_allclose(job.run().I_analyzed, cpu.I_analyzed, atol=2e-11, rtol=1e-11)
+
+
+@pytest.mark.gpu
+def test_actual_cuda_cap_strict_and_automatic_routes(monkeypatch):
+    pytest.importorskip("cupy")
+    if "cupy" not in xrd.available_backends():
+        pytest.skip("CUDA device unavailable")
+    texture = xrd.Texture.powder_2d(method="fourier_bessel")
+    ex = xrd.Experiment.powder_rays(np.tile(_rays(), (512, 1)), f0_mode="as_tabulated")
+    reference = _trial(texture, experiment=ex).run()
+    monkeypatch.setenv("NRSS_XRD_CUDA_BUDGET_MIB", "1")
+    with pytest.raises(PowderMemoryError, match="VRAM allowance"):
+        _trial(texture, backend="cupy", experiment=ex).run()
+    job = _trial(texture, backend="auto", experiment=ex)
+    observed = job.run()
+    np.testing.assert_allclose(observed.I_analyzed, reference.I_analyzed, rtol=2e-12, atol=2e-12)
+    diagnostics = job.scattering_data.provenance["powder_2d"]
+    assert diagnostics["executed_backend"] == "numpy"
+    assert diagnostics["selected_methods"] == ["fourier_bessel"]
+    assert [a["status"] for a in diagnostics["attempts"]] == ["memory", "completed"]

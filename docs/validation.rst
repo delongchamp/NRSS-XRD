@@ -45,3 +45,16 @@ under the specified statistical models. Fixed-stack DWBA remains a preview.
 The broader SP2 scientific review remains open, including continuous
 two-chart integration and general connected terminations. The numerical
 tests do not establish experimental agreement or general Maxwell validation.
+
+Continuous in-plane Born controls
+---------------------------------
+
+The continuous-spin tests compare analyzer powers against a scalar dimer
+with the Bessel J₀ cross term and against independently staggered,
+explicit rotations of a skew repeat domain. The controls include a tilted
+specimen, signed outer poses, mixed incident polarization, fixed and
+rotating tensor frames, incomplete coverage, finite detector bins and
+serialization with repeated energy slots. CUDA tests compare the positive
+Bessel order ladder against SciPy and execute all three methods on the
+device. The tests exercise strict device admission and complete CPU
+recovery after a CUDA allocation failure.

@@ -104,3 +104,39 @@ of the complex Jones response.
 weight rows on shared substrate-normal spin nodes. Streaming and dense
 reductions preserve the normalized measure of each row independently.
 Check continuum accuracy for each density on independent angular grids.
+
+Continuous in-plane specimen spin
+---------------------------------
+
+``Texture.powder_2d(n_spin, axis=...)`` uses exactly the supplied node
+count. Omit the count to integrate uniform spin about a fixed specimen
+axis. The default axis is the film normal ``(0, 0, 1)``. At grazing
+incidence the beam and specimen axes differ. The beam, rays and analyzers
+stay fixed in the laboratory. Each outer pose rotates with the entire
+finite domain. The result averages powers at a common spin angle.
+
+.. code-block:: python
+
+   outer = xrd.Texture.from_inverse_poles(
+       [b_star, -b_star], roll_deg=[0.0], crystal_datum=chain,
+   )
+   spin = xrd.Texture.powder_2d(base=outer, rtol=1e-8)
+   job = xrd.Diffraction(
+       crystal, materials, sites, {"Energies": [2465.0, 2477.6, 2465.0]},
+       experiment=exposure, beam=beam, texture=spin, backend="auto",
+   )
+   data = job.run()[["I_analyzed", "I_raw", "valid"]]
+
+Use a finite Born ``Experiment.powder_rays``, ``Experiment.fixed_panel`` or
+``Experiment.powder``. ``base`` preserves signed poses, weights and valid
+coverage. The default outer pose is identity. For one nonidentity pose use
+``base_rotation``. The requested spin applies within each outer pole and
+its validity mask. Refine the outer pole sampling and the detector aperture
+quadrature separately. A finely spaced q trace can still show angular
+aliasing when evaluated at a fixed small number of spin nodes.
+
+Native analyzer and incident axes retain the original coordinate labels,
+including duplicate energy slots on ``scan``. The finite domain keeps the
+existing power normalization. Use its cell count only when a comparison
+explicitly calls for power per cell. The repository's
+``examples/continuous_powder.py`` executes both forms on the same rays.
