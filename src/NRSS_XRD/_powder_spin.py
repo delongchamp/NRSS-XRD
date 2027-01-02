@@ -178,6 +178,7 @@ class Motif:
         self.radius = float(np.hypot(points[:, 0], points[:, 1]).max(initial=0.))
         self.axes_radius = np.hypot(axes[:, 0], axes[:, 1]) * (counts - 1) / 2
         self.anisotropic = anisotropic
+        self.sample_kernel = "numpy" if xp is np else "cuda-fused-phase"
         cov = _density_covariance(base @ displacement @ base.T)[self.sort] if anisotropic else np.empty((0, 6))
         self.covariance = xp.asarray(np.ascontiguousarray(cov))
         self.boundaries = xp.asarray(self.index)
@@ -194,12 +195,32 @@ class Motif:
         xp = self.xp
         shape = (len(q), len(phi), self.group_count)
         if xp is not np:
+            from cupy.cuda import nvrtc
+            from cupy.cuda.compiler import CompileException
+
             output = xp.empty(shape, dtype=xp.complex128)
-            size = output.size
-            _grouped_phase_kernel()(((size + 127) // 128,), (128,),
-                                    (q, self.points, self.covariance, self.occupancy, self.boundaries,
-                                     phi, np.int64(size), np.int32(len(phi)), np.int32(self.group_count),
-                                     np.int32(self.anisotropic), output))
+            if self.sample_kernel == "cuda-fused-phase":
+                size = output.size
+                try:
+                    _grouped_phase_kernel()(((size + 127) // 128,), (128,),
+                                            (q, self.points, self.covariance, self.occupancy, self.boundaries,
+                                             phi, np.int64(size), np.int32(len(phi)), np.int32(self.group_count),
+                                             np.int32(self.anisotropic), output))
+                    return output
+                except (CompileException, nvrtc.NVRTCError, ImportError):
+                    self.sample_kernel = "cupy-streamed-phase"
+            rotated = rotate_q(xp, q, phi)
+            monomial = None
+            if self.anisotropic:
+                x, y, z = xp.moveaxis(rotated, -1, 0)
+                monomial = xp.stack((x*x, y*y, z*z, x*y, x*z, y*z), axis=-1)
+            output.fill(0)
+            for g, (lo, hi) in enumerate(zip(self.index[:-1], self.index[1:], strict=True)):
+                for k in range(lo, hi):
+                    exponent = -1j * (rotated @ self.points[k])
+                    if monomial is not None:
+                        exponent -= 0.5 * (monomial @ self.covariance[k])
+                    output[..., g] += self.occupancy[k] * xp.exp(exponent)
             return output
         rotated = rotate_q(xp, q, phi)
         phase = rotated @ self.points.T

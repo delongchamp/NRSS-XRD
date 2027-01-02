@@ -212,7 +212,7 @@ def test_nonfinite_or_unexpected_exception_does_not_fallback(monkeypatch):
 
     monkeypatch.setattr(runtime, "direct_power", defect)
     with pytest.raises(RuntimeError, match="unexpected kernel shape error"):
-        _trial(xrd.Texture.powder_2d()).run()
+        _trial(xrd.Texture.powder_2d(method="direct")).run()
 
 
 @pytest.mark.gpu
@@ -226,7 +226,7 @@ def test_cuda_allocation_recovery_does_not_double_count(fault, monkeypatch):
 
     request = xrd.Texture.powder_2d(base=_outer(), method="split_fft" if fault == "fft" else "direct")
     cpu = _trial(request).run()
-    options = {"device": 0, "workspace_bytes": 45000} if fault == "middle_tile" else {"device": 0}
+    options = {"device": 0, "workspace_bytes": 120000} if fault == "middle_tile" else {"device": 0}
     job = _trial(request, backend="auto", options=options)
     hits = 0
     if fault in ("first_tile", "middle_tile"):
@@ -296,3 +296,59 @@ def test_actual_cuda_cap_strict_and_automatic_routes(monkeypatch):
     assert diagnostics["executed_backend"] == "numpy"
     assert diagnostics["selected_methods"] == ["fourier_bessel"]
     assert [a["status"] for a in diagnostics["attempts"]] == ["memory", "completed"]
+
+
+def test_portable_selection_profile_readback_and_rollback(monkeypatch, tmp_path):
+    from NRSS_XRD import _powder_policy as policy
+    from NRSS_XRD.backends import resolve_backend
+
+    backend = resolve_backend("numpy")
+    route = tmp_path / "powder-profile.json"
+    monkeypatch.setenv("NRSS_XRD_POWDER_PROFILE", str(route))
+    monkeypatch.delenv("NRSS_XRD_BORN_AUTO", raising=False)
+    rates = {"direct": [100.] * 6, "fourier_bessel": [100.] * 6, "split_fft": [1.] * 6}
+    profile = policy.profile_record(backend, rates, "0" * 64)
+    policy.activate_profile(route, profile, backend, lambda values: values == rates)
+    job = _trial(xrd.Texture.powder_2d())
+    profiled = job.run()
+    info = job.scattering_data.provenance["powder_2d"]
+    assert info["cost_model"] == "validated-profile"
+    assert info["selected_methods"] == ["split_fft"]
+    before = route.read_bytes()
+    reads = iter([True, False])
+    with pytest.raises(ValueError, match="published verification"):
+        policy.activate_profile(route, policy.profile_record(backend, rates, "1" * 64), backend, lambda _: next(reads))
+    assert route.read_bytes() == before
+    # A correct checksum still cannot authorize rates for a changed runtime.
+    monkeypatch.setenv("OMP_NUM_THREADS", "987")
+    _, source = policy.selected_coefficients(backend)
+    assert source == "stale-or-invalid-profile"
+    route.write_text("{}")
+    assert policy.selected_coefficients(backend)[1] == "stale-or-invalid-profile"
+    monkeypatch.setenv("NRSS_XRD_BORN_AUTO", "0")
+    direct = job.run()
+    info = job.scattering_data.provenance["powder_2d"]
+    assert info["cost_model"] == "disabled-direct"
+    assert info["selected_methods"] == ["direct"]
+    np.testing.assert_allclose(direct.I_analyzed, profiled.I_analyzed, atol=2e-12, rtol=2e-12)
+
+
+@pytest.mark.gpu
+def test_cupy_bounded_phase_fallback(monkeypatch):
+    pytest.importorskip("cupy")
+    if "cupy" not in xrd.available_backends():
+        pytest.skip("CUDA device unavailable")
+    from NRSS_XRD import _powder_spin as spin
+
+    def unavailable(*args):
+        raise ImportError("no runtime compiler")
+
+    monkeypatch.setattr(spin, "_grouped_phase_kernel", unavailable)
+    for method, anisotropic in (("direct", True), ("split_fft", False)):
+        texture = xrd.Texture.powder_2d(base=_outer(), axis=[.2, 1, 3], method=method)
+        reference = _trial(texture, anisotropic=anisotropic).run()
+        job = _trial(texture, backend="cupy", anisotropic=anisotropic, options={"workspace_bytes": 340000})
+        observed = job.run()
+        info = job.scattering_data.provenance["powder_2d"]
+        assert set(info["numerical_kernels"]) == {"cupy-streamed-phase"}
+        np.testing.assert_allclose(observed.I_analyzed, reference.I_analyzed, atol=2e-12, rtol=2e-12)

@@ -6,6 +6,7 @@ from importlib import import_module
 from importlib.util import find_spec
 import json
 from math import prod
+import os
 from threading import Lock
 from time import perf_counter
 
@@ -14,6 +15,7 @@ from scipy import fft as cpu_fft
 
 from ._born_resources import BornResources, allocation_failure
 from ._identity import array_identity
+from ._powder_policy import METHODS, selected_coefficients, work_features
 from ._powder_spin import (
     Motif, PowderConvergenceError, Support, cell_spectrum, direct_power, incident_components,
     lattice_spectrum, optical_classes, optical_coefficients, series_power, spectral_power, spin_basis,
@@ -33,6 +35,7 @@ class PowderCache:
         self._entries = OrderedDict()
         self._lock = Lock()
         self._bytes = 0
+        self._domain = None
 
     def get(self, key):
         with self._lock:
@@ -62,6 +65,17 @@ class PowderCache:
 
     def clear(self):
         self.trim(0)
+        with self._lock:
+            self._domain = None
+
+    def changing_domain(self, identity, repeats):
+        with self._lock:
+            prior = self._domain
+            return prior is not None and prior[0] == identity and (prior[1] != repeats or prior[2])
+
+    def remember_domain(self, identity, repeats, varied):
+        with self._lock:
+            self._domain = identity, repeats, varied
 
 
 def _geometry_rows(experiment):
@@ -178,6 +192,7 @@ class PowderRuntime:
         self.workspace = plan.options["workspace_bytes"]
         self.cache_limit = min(self.workspace // 8, 32 << 20)
         self.cache.trim(self.cache_limit)
+        self.rates, self.profile = selected_coefficients(self.backend) if self.request.method == "auto" else (None, "forced")
         self.shrink = shrink
         self.plan_bytes = budget
         self.initial = initial
@@ -204,12 +219,18 @@ class PowderRuntime:
             plan.experiment.observable,
             array_identity((plan.panel_geometry or plan.powder_geometry).outgoing),
         )
+        self.domain_identity = self.cache_identity, array_identity(self.vectors)
+        self.repeats = tuple(map(int, self.counts))
+        self.domain_series = self.cache.changing_domain(self.domain_identity, self.repeats)
         # A pole's intrinsic angular support is geometric. The lower
         # bound also permits an absolute-tolerance-only request.
         self.tail = max(5e-17, min(1e-13, self.request.rtol * 1e-4 if self.request.rtol else 1e-15))
         self.records = {"tiles": 0, "smallest_tile": None, "largest_tile": 0, "cache_hits": 0, "cache_misses": 0,
                         "max_scratch_bytes": 0, "max_width": 0, "max_refinements": 0,
-                        "max_comparison_ratio": 0., "methods": {}, "first_tile": None}
+                        "max_comparison_ratio": 0., "methods": {}, "first_tile": None, "planning": [],
+                        "cost_model": self.profile, "numerical_kernels": {}}
+        if self.request.method == "auto" and (self.anisotropic or os.getenv("NRSS_XRD_BORN_AUTO") == "0"):
+            self.records["cost_model"] = "anisotropic-direct" if self.anisotropic else "disabled-direct"
 
     def _pole(self, index):
         if index not in self.poles:
@@ -344,6 +365,48 @@ class PowderRuntime:
         if available < rays:
             raise _Retile(available)
 
+    def _select_method(self, motif, support, rays, cache_key):
+        if self.request.method != "auto":
+            return self.request.method
+        if self.records["cost_model"] in ("anisotropic-direct", "disabled-direct"):
+            return "direct"
+        costs = {}
+        exclusions = {}
+        for method in METHODS:
+            try:
+                count, scratch, _ = self._tile(method, motif, support.widths(method, 1), rays)
+            except PowderMemoryError as error:
+                exclusions[method] = str(error)
+                continue
+            reused = False
+            if method == "split_fft":
+                n = support.widths(method)[0]
+                base_key = (*cache_key, 0, count)
+                reused = self.cache.get((base_key, n, 0.)) is not None
+            work = work_features(method, support, rays, len(motif.sort), motif.group_count,
+                                 2 * prod(self.fields_shape), motif.counts, count, reused=reused)
+            rates = self.rates[method]
+            predicted = sum(weight * count for weight, count in zip(rates, work, strict=True))
+            if method == "split_fft" and self.domain_series and not reused:
+                warm = work_features(method, support, rays, len(motif.sort), motif.group_count,
+                                     2 * prod(self.fields_shape), motif.counts, count, reused=True)
+                # The caller has changed the lattice on compatible geometry.
+                # Price one additional cell use when a subsequent tile can retain it.
+                n = max(support.widths(method, step)[0] for step in (0, 1))
+                if rays * (n//2 + 1) * 64 * prod(self.fields_shape) <= self.cache_limit:
+                    predicted = (predicted + sum(w * c for w, c in zip(rates, warm, strict=True))) / 2
+            costs[method] = predicted, sum(scratch.values()) * count
+        if not costs:
+            raise PowderMemoryError("; ".join(exclusions.values()))
+        fastest = min(c[0] for c in costs.values())
+        comparable = [method for method in METHODS if method in costs and costs[method][0] <= 1.03 * fastest]
+        selected = min(comparable, key=lambda method: (costs[method][1], METHODS.index(method)))
+        if len(self.records["planning"]) < 32:
+            self.records["planning"].append(dict(method=selected, estimated_ms={m: c[0] for m, c in costs.items()},
+                                                 estimated_scratch_bytes={m: c[1] for m, c in costs.items()},
+                                                 exclusions=exclusions, changing_domain=self.domain_series))
+        return selected
+
     def power(self, q_lab, scan, outgoing, available, indices):
         """Return weighted analyzer powers on the shared explicit-ray boundary."""
         xp = self.xp
@@ -355,8 +418,9 @@ class PowderRuntime:
         support_identity = array_identity(indices)
         for index in available:
             motif, base = self._pole(index)
-            method = self.request.method if self.request.method != "auto" else "direct"
             support = Support.estimate(rho_max, motif.radius, motif.axes_radius, self.tail)
+            cache_prefix = self.cache_identity, support_identity, scan, int(index)
+            method = self._select_method(motif, support, len(q), cache_prefix)
             start = 0
             remaining_cap = len(q)
             while start < len(q):
@@ -364,7 +428,7 @@ class PowderRuntime:
                 part = slice(start, start + count)
                 q_part = q[part]
                 response = self._response(scan, q_part, analyzer[part], base)
-                cache_key = self.cache_identity, support_identity, scan, int(index), start, count
+                cache_key = (*cache_prefix, start, count)
                 try:
                     powers, widths, level, ratio = self._integrate(method, motif, q_part, response, support, cache_key)
                 except _Retile as error:
@@ -373,14 +437,16 @@ class PowderRuntime:
                 result[part] += self.request.base.weights[index] * powers.reshape(
                     count, 2, *self.fields_shape,
                 ).sum(axis=-1)
-                self._record(method, widths, level, ratio, count, scratch, state)
+                self._record(method, motif, widths, level, ratio, count, scratch, state)
                 start += count
         return result
 
-    def _record(self, method, widths, level, ratio, count, scratch, state):
+    def _record(self, method, motif, widths, level, ratio, count, scratch, state):
         records = self.records
         records["tiles"] += 1
         records["methods"][method] = records["methods"].get(method, 0) + 1
+        kernel = ("cuda-miller" if self.xp is not np else "numpy-miller") if method == "fourier_bessel" else motif.sample_kernel
+        records["numerical_kernels"][kernel] = records["numerical_kernels"].get(kernel, 0) + 1
         records["max_width"] = max(records["max_width"], widths if method == "direct" else max(widths[:2]))
         records["max_refinements"] = max(records["max_refinements"], level)
         records["max_comparison_ratio"] = max(records["max_comparison_ratio"], ratio)
@@ -436,6 +502,7 @@ def _attempt(plan, backend, resources, shrink, budget, publish, attempts):
                 output.attrs["provenance_json"] = provenance
             else:
                 output = result
+            runtime.cache.remember_domain(runtime.domain_identity, runtime.repeats, runtime.domain_series)
         return (result, output), False
     except Exception as error:
         is_cufft_allocation = type(error).__module__ == "cupy.cuda.cufft" and getattr(error, "result", None) == 2

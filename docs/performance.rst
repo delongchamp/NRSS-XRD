@@ -153,8 +153,17 @@ backend change. Numerical failures raise with the unresolved angular widths.
 ``workspace_bytes`` bounds scratch, while the separate host and CUDA
 allowances above cover live pressure. A tighter allowance can reduce the
 number of rays in a tile. The solver preserves a complete angular rule for
-each ray. The ``powder_2d`` entry in result provenance records the requested
-and executed routes, grid widths, comparison ratios, cache use, estimates
-and any recovered attempt. Setting ``NRSS_XRD_BORN_AUTO=0`` selects the
-portable direct route for an automatic method. Explicit method requests
-continue to be honored.
+each ray. Automatic method selection estimates the work for each pole and
+scan from angular support, active rays, repeat axes and cached motif modes.
+A near tie favors smaller estimated scratch. The ``powder_2d`` entry in
+result provenance records the requested and executed routes, numerical
+kernels, grid widths, comparison ratios, cache use, estimates and any
+recovered attempt. Setting ``NRSS_XRD_BORN_AUTO=0`` selects the portable
+direct route for an automatic method. Explicit method requests continue
+to be honored.
+
+The portable estimates work without an installation profile. An optional
+verified calibration selected by ``NRSS_XRD_POWDER_PROFILE`` is bound to
+the installed implementation and numerical runtime. A changed or unreadable
+profile uses the portable estimates. Profiles affect performance estimates
+only. The same convergence and resource checks apply.

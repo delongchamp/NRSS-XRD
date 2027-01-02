@@ -125,11 +125,50 @@ def execution_info(dataset, method, backend):
         raise ValueError("qualification cannot credit a recovered or substituted attempt")
     if not 1 <= info["max_refinements"] or not 0 <= info["max_comparison_ratio"] <= 1:
         raise ValueError("convergence proof is absent")
+    kernel = {"numpy": ("numpy-miller" if method == "fourier_bessel" else "numpy"),
+              "cupy": ("cuda-miller" if method == "fourier_bessel" else "cuda-fused-phase")}[backend]
+    if set(info["numerical_kernels"]) != {kernel}:
+        raise ValueError("installed kernel differs from the race candidate")
     return info
 
 
 def _maximum_or_zero(x, mask):
     return float(np.max(x[mask], initial=0))
+
+
+def _line_features(q, power):
+    """Measure peak and FWHM when both half-height crossings are observed."""
+    peak = int(np.argmax(power))
+    below = np.flatnonzero(power <= power[peak] / 2)
+    left, right = below[below < peak], below[below > peak]
+    if not left.size or not right.size or power[peak] == 0:
+        return q[peak], None
+    i, j = int(left[-1]), int(right[0])
+    half = power[peak] / 2
+    low = np.interp(half, power[i:i + 2], q[i:i + 2])
+    high = np.interp(half, power[j - 1:j + 1][::-1], q[j - 1:j + 1][::-1])
+    return q[peak], high - low
+
+
+def _line_diagnostics(dataset, observed, expected):
+    if dataset.I_analyzed.dims[1:-2] != ("ray",):
+        return []
+    findings = []
+    for scan, rays in enumerate(dataset.q_lab_xyz.values):
+        q = np.linalg.norm(rays, axis=-1)
+        if not dataset.valid.values[scan].all() or not np.all(np.diff(q) > 1e-12):
+            continue
+        interval = np.max(np.diff(q))
+        for channel in np.ndindex(observed.shape[-2:]):
+            index = (scan, slice(None), *channel)
+            left, w_left = _line_features(q, expected[index])
+            right, w_right = _line_features(q, observed[index])
+            err = None if w_left is None or w_right is None else abs(w_right - w_left)
+            if abs(right - left) > interval or (err is not None and err > interval):
+                raise ValueError("radial peak location or FWHM differs by more than one output bin")
+            findings.append(dict(scan=scan, channel=channel, peak_Ainv=left, fwhm_Ainv=w_left,
+                                 max_spacing_Ainv=interval, peak_error_Ainv=abs(right-left), width_error_Ainv=err))
+    return findings
 
 
 def compare(dataset, reference, copies, *, probe=None):
@@ -208,6 +247,7 @@ def compare(dataset, reference, copies, *, probe=None):
     return metrics, {"valid_points": int(physical.sum()), "weak_points": int(weak.sum()),
                      "resolved_points": int(nonweak.sum()), "channel_peaks_e2_cell": scale.reshape(len(scale), -1).tolist(),
                      "native_raw_scaled": float(raw_scaled), "roi_abs_cell": roi_error,
+                     "radial_features": _line_diagnostics(dataset, analyzed, expected),
                      "imaginary": "powers built by magnitude squares and real contractions"}
 
 
@@ -332,12 +372,15 @@ def qualify(args):
         raise ValueError("process is outside the authorized device set")
     if manifest["libraries"]["numpy"] != np.__version__ or manifest["libraries"][medium.name] != medium.xp.__version__:
         raise ValueError("locked numerical libraries differ")
+    if any(os.getenv(k) != v for group in ("threads", "limits") for k, v in manifest[group].items()):
+        raise ValueError("environment threads or memory limits differ")
     resources = BornResources(medium)
     environment_sha = digest(args.environment)
     binding = {
         "wheel_sha256": wheel_sha, "plan_sha256": digest(args.plan), "schedule_sha256": digest(args.schedule),
         "environment_sha256": environment_sha, "runtime": live_runtime, "fixture_sha256": digest(args.fixture),
         "oracle_sha256": {p.name: digest(p) for p in [*files, oracle_certificate]},
+        "physical_inputs_sha256": {p.name: digest(p) for p in fixture.RACE_INPUTS},
         "runner_sha256": digest(Path(__file__)), "case": args.case, "split": args.split, "backend": args.backend,
         "workload": workload,
     }
@@ -427,21 +470,35 @@ def write_proofs(destination, scope, state):
 def summarize(args):
     plan = json_file(args.plan)
     wheel = installed_wheel(args.wheel)
+    fixture = load_fixture(args.fixture)
+    physical = {file.name: digest(file) for file in fixture.RACE_INPUTS}
+    environments = {backend: digest(getattr(args, f"{backend}_environment")) for backend in plan["backends"]}
+    common = {"wheel_sha256": wheel, "plan_sha256": digest(args.plan), "schedule_sha256": digest(args.schedule),
+              "runner_sha256": digest(Path(__file__)), "fixture_sha256": digest(args.fixture),
+              "physical_inputs_sha256": physical}
     rows = []
     for case in plan["cases"]:
         for split in plan["splits"]:
             for backend in plan["backends"]:
+                scope = f"{case['id']}-{split}-{backend}"
+                raw_path = args.output / "raw" / f"{scope}.json"
+                if not raw_path.is_file():
+                    continue
+                state = json_file(raw_path)
                 for method in plan["methods"]:
-                    file = args.output / "proof" / f"{case['id']}-{split}-{backend}-{method}.json"
+                    file = args.output / "proof" / f"{scope}-{method}.json"
                     if not file.is_file():
                         continue
                     proof = json_file(file)
                     b, guard, cycles = (proof[n] for n in ("binding", "guard", "cycles"))
-                    checked = {"wheel_sha256": wheel, "plan_sha256": digest(args.plan),
-                               "schedule_sha256": digest(args.schedule), "runner_sha256": digest(Path(__file__)),
-                               "case": case["id"], "split": split, "backend": backend}
+                    checked = common | {"case": case["id"], "split": split, "backend": backend,
+                                        "workload": case["workload"], "environment_sha256": environments[backend]}
                     if proof["method"] != method or any(b[k] != v for k, v in checked.items()):
                         raise ValueError(f"incorrect proof binding {file}")
+                    observed = sorted((r for r in state["samples"] if r["actual_method"] == method),
+                                      key=lambda r: r["cycle"])
+                    if b != state["binding"] or guard != state["guards"][method] or cycles != observed:
+                        raise ValueError(f"proof disagrees with raw evidence {file}")
                     if any(digest(args.oracles / name) != expected for name, expected in b["oracle_sha256"].items()):
                         raise ValueError(f"changed oracle in {file}")
                     row = dict(case=case["id"], split=split, backend=backend, method=method, wheel_sha256=wheel,
@@ -450,8 +507,10 @@ def summarize(args):
                     if guard["status"] == "failed":
                         row.update(status="failed", cycles=[], reason=guard["reason"])
                     else:
-                        if len(cycles) != 6 or any(c["actual_backend"] != backend or c["actual_method"] != method
-                                                  or c["fallback"] for c in cycles):
+                        if [c["cycle"] for c in cycles] != list(range(1, 7)) or any(
+                            c["actual_backend"] != backend or c["actual_method"] != method or c["fallback"]
+                            for c in cycles
+                        ):
                             raise ValueError(f"missing or substituted timed runs {file}")
                         actual_positions = [c["position"] for c in cycles]
                         orders = plan["cycles"] if split == "primary" else plan["cycles"][::-1]
@@ -472,11 +531,6 @@ def summarize(args):
                             if row[peak] > row[limit]:
                                 raise ValueError(f"memory evidence exceeds bounds {file}")
                     rows.append(row)
-    environments = {}
-    for r in rows:
-        prior = environments.setdefault(r["backend"], r["environment_sha256"])
-        if prior != r["environment_sha256"]:
-            raise ValueError("changed backend environment within the race")
     record(args.output/"summary.json", dict(schema=plan["schema"], plan_sha256=digest(args.plan),
                                             wheel_sha256=wheel, environment=environments, rows=rows))
     print(f"{len(rows)} rows, {sum(len(r['cycles']) for r in rows)} measured slots", flush=True)
@@ -495,7 +549,9 @@ def main():
     scope.add_argument("--case", required=True)
     scope.add_argument("--split", choices=("primary", "holdout"), required=True)
     scope.add_argument("--backend", choices=("numpy", "cupy"), required=True)
-    choices.add_parser("summarize")
+    summary = choices.add_parser("summarize")
+    for name in ("fixture", "numpy-environment", "cupy-environment"):
+        summary.add_argument(f"--{name}", type=lambda s: Path(s).resolve(), required=True)
     args = parser.parse_args()
     qualify(args) if args.command == "run" else summarize(args)
 
