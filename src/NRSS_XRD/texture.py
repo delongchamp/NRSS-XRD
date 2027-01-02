@@ -117,9 +117,26 @@ class Texture:
         return cls(np.stack([rotation(axis, angle) @ base for angle in angles]), weights=weights, valid=valid)
 
     @classmethod
-    def powder_2d(cls, n_spin, *, axis=(0, 0, 1), base_rotation=None):
-        """Use uniform spin about a fixed specimen axis, defaulting to the film normal."""
-        return cls.spin(axis, _uniform_angles(n_spin), base_rotation=base_rotation)
+    def powder_2d(cls, n_spin=None, *, axis=(0, 0, 1), base_rotation=None, base=None,
+                  method=None, rtol=None, atol=None):
+        """Average specimen spin continuously, or use exactly ``n_spin`` discrete poses.
+
+        The axis is Cartesian in the specimen. For continuous spin, ``base``
+        supplies a finite outer Texture including its signed poses and masses.
+        Alternatively give one ``base_rotation``. Continuous solver options
+        apply only when the node count is omitted.
+        """
+        if n_spin is not None:
+            if any(value is not None for value in (base, method, rtol, atol)):
+                raise ValueError("base, method and tolerances require continuous spin without n_spin")
+            return cls.spin(axis, _uniform_angles(n_spin), base_rotation=base_rotation)
+        if base is not None and base_rotation is not None:
+            raise ValueError("give either base or base_rotation")
+        return Powder2D(
+            cls.single(base_rotation) if base is None else base, axis=axis,
+            method="auto" if method is None else method, rtol=1e-7 if rtol is None else rtol,
+            atol=1e-10 if atol is None else atol,
+        )
 
     @classmethod
     def fiber(cls, crystal_axis, specimen_axis, n_spin, *, crystal_datum, specimen_datum):
@@ -177,8 +194,16 @@ class Texture:
     def mixture(cls, textures, populations):
         """Mix texture distributions using explicit probability or population masses."""
         textures = tuple(textures)
+        if textures and all(isinstance(item, Powder2D) for item in textures):
+            first = textures[0]
+            if any(not np.array_equal(item.axis, first.axis) or
+                   (item.method, item.rtol, item.atol) != (first.method, first.rtol, first.atol)
+                   for item in textures[1:]):
+                raise ValueError("continuous textures in a mixture must share an axis, method and tolerances")
+            return Powder2D(cls.mixture((item.base for item in textures), populations), axis=first.axis,
+                            method=first.method, rtol=first.rtol, atol=first.atol)
         if not textures or not all(isinstance(value, cls) for value in textures):
-            raise TypeError("textures must be a nonempty sequence of Texture objects")
+            raise TypeError("textures must be a nonempty sequence of discrete or compatible continuous textures")
         populations = real_array(populations, "populations")
         if populations.shape != (len(textures),):
             raise ValueError("populations must have one entry per texture")
@@ -296,6 +321,44 @@ class Texture:
                    "random_density_per_sr": reference, "valid_texture_mass": self.coverage,
                    "input_weight_sum": self.input_weight_sum},
         )
+
+
+@dataclass(frozen=True, slots=True, eq=False, init=False)
+class Powder2D:
+    """Uniform continuous spin of a finite population about a specimen axis."""
+
+    base: Texture
+    axis: np.ndarray
+    method: str
+    rtol: float
+    atol: float
+
+    def __init__(self, base, *, axis=(0, 0, 1), method="auto", rtol=1e-7, atol=1e-10):
+        if not isinstance(base, Texture):
+            raise TypeError("continuous spin base must be a discrete Texture")
+        if method not in ("auto", "direct", "fourier_bessel", "split_fft"):
+            raise ValueError("continuous spin method must be auto, direct, fourier_bessel or split_fft")
+        for name, value in (("rtol", rtol), ("atol", atol)):
+            if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.floating, np.integer))
+                    or not np.isfinite(value) or value < 0):
+                raise ValueError(f"continuous spin {name} must be a finite nonnegative number")
+        if rtol >= 1 or (rtol == 0 and atol == 0):
+            raise ValueError("require rtol < 1 and a positive rtol or atol")
+        object.__setattr__(self, "base", base)
+        object.__setattr__(self, "axis", frozen(unit_vector(axis, "spin axis")))
+        object.__setattr__(self, "method", method)
+        object.__setattr__(self, "rtol", float(rtol))
+        object.__setattr__(self, "atol", float(atol))
+
+    @property
+    def coverage(self):
+        """Total valid outer probability mass."""
+        return self.base.coverage
+
+    @property
+    def rotation(self):
+        """Continuous spin has no single rotation."""
+        raise ValueError("continuous spin has no single pose; use .base for the outer poses")
 
 
 def joint_tilt_directions(cell_A, hkl, tilts_deg, branch):

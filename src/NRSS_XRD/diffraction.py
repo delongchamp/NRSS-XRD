@@ -29,6 +29,7 @@ from .qualified_recipes import read_workflow_recipe
 from ._born_resources import BornResources, allocation_failure
 from .results import DiffractionResult, write_netcdf, write_run_config
 from .solvers import DirectInputs, build_phase_cache, direct_amplitudes
+from .texture import Powder2D
 from .tracking import finish_tracking, prepare_tracking, project_tracked
 from .tensors import combine_tensors, moment_from_Q, uniaxial_Q
 
@@ -180,7 +181,7 @@ class PreparedDiffraction:
     crystal: Crystal
     experiment: Experiment
     beam: Beam
-    texture: Texture
+    texture: Texture | Powder2D
     energies: np.ndarray
     angles_deg: np.ndarray
     q_xyz: np.ndarray
@@ -197,7 +198,9 @@ class PreparedDiffraction:
     panel_geometry: PanelPreparation | None
     powder_geometry: PowderPreparation | None
     reflections: ReflectionTable | None
-    _direct_inputs: DirectInputs
+    _direct_inputs: DirectInputs | None
+    _powder_cache: object | None = None
+    _powder_runtime: object | None = None
 
     def run(self):
         """Execute this captured plan and return a native :class:`DiffractionResult`.
@@ -211,6 +214,10 @@ class PreparedDiffraction:
         """
         from .coherence_window import CoherenceDomain
 
+        if self._powder_cache is not None:
+            from ._powder_runtime import run_continuous
+
+            return run_continuous(self)[0]
         if isinstance(self.experiment.domain, CoherenceDomain):
             return self._run_coherence()
         if self.panel_geometry is not None:
@@ -467,6 +474,7 @@ class Diffraction:
         self._result = None
         self._timings = {}
         self._cached_geometry = None
+        self._powder_cache = None
         self.crystal = crystal
         self.experiment = experiment
         self.beam = Beam() if beam is None else beam
@@ -552,8 +560,8 @@ class Diffraction:
 
     @texture.setter
     def texture(self, value):
-        if not isinstance(value, Texture):
-            raise TypeError("texture must be a Texture")
+        if not isinstance(value, (Texture, Powder2D)):
+            raise TypeError("texture must be a Texture or Powder2D")
         self._texture = value
         self._invalidate()
 
@@ -625,12 +633,15 @@ class Diffraction:
 
     @property
     def backend(self):
-        """Name of the selected NumPy or CuPy compute backend."""
-        return self._backend.name
+        """Requested array backend. Continuous spin also permits ``auto``."""
+        return self._backend_requested
 
     @backend.setter
     def backend(self, value):
-        selected = resolve_backend(value, self.backend_options["device"])
+        if value == "auto" and not isinstance(self.texture, Powder2D):
+            raise ValueError("backend='auto' is available for continuous specimen spin")
+        selected = resolve_backend("numpy") if value == "auto" else resolve_backend(value, self.backend_options["device"])
+        self._backend_requested = value
         self._backend = selected
         self._invalidate()
 
@@ -642,7 +653,7 @@ class Diffraction:
     @backend_options.setter
     def backend_options(self, value):
         options = _options(value)
-        selected = resolve_backend(self.backend, options["device"])
+        selected = resolve_backend("numpy") if self.backend == "auto" else resolve_backend(self.backend, options["device"])
         self._backend_options = options
         self._backend = selected
         self._invalidate()
@@ -650,7 +661,9 @@ class Diffraction:
     @property
     def backend_info(self):
         """Execution backend, device and precision metadata."""
-        return get_backend_info(self.backend, device=self._backend.device)
+        if self._result is not None and isinstance(self.texture, Powder2D):
+            return self._result.provenance["backend"]
+        return get_backend_info(self._backend.name, device=self._backend.device)
 
     @property
     def backend_timings(self):
@@ -762,6 +775,9 @@ class Diffraction:
         polarization = self.beam.polarization
         domain = self.experiment.domain
         cif = self.crystal._cif_provenance
+        texture = self.texture
+        continuous_spin = isinstance(texture, Powder2D)
+        outer = texture.base if continuous_spin else texture
         metadata = {
             "schema_version": 1,
             "package_version": __version__,
@@ -774,9 +790,10 @@ class Diffraction:
             "incident_jones_imag": None if polarization is None else polarization.imag.tolist(),
             "jones_handedness": "exp(-i omega t); outgoing axes are given by analyzer_basis_xyz",
             "plane_direction": None if tracking_geometry is None else tracking_geometry["plane"].tolist(),
-            "sample_rotation": self.texture.rotations[0].tolist() if len(self.texture.rotations) == 1 else None,
-            "texture_probability_coverage": self.texture.coverage,
-            "texture_sha256": _checksum(self.texture.rotations, self.texture.weights, self.texture.valid),
+            "sample_rotation": outer.rotations[0].tolist() if not continuous_spin and len(outer.rotations) == 1 else None,
+            "texture_probability_coverage": outer.coverage,
+            "texture_sha256": _checksum(outer.rotations, outer.weights, outer.valid,
+                                        *((texture.axis,) if continuous_spin else ())),
             "specimen_rotation": None if self.experiment.specimen_rotation is None else self.experiment.specimen_rotation.tolist(),
             "domain": None if domain is None else domain.provenance(),
             "roll_angles_deg": None if self.experiment.roll_angles_deg is None else self.experiment.roll_angles_deg.tolist(),
@@ -807,6 +824,12 @@ class Diffraction:
             "response_sha256": response_digest,
             "timings_s": {"prepare": perf_counter() - started},
         }
+        if continuous_spin:
+            metadata["powder_2d"] = {
+                "axis": texture.axis.tolist(), "requested_method": texture.method,
+                "requested_backend": self.backend, "rtol": texture.rtol, "atol": texture.atol,
+                "outer_poses": len(outer.rotations), "outer_input_weight_sum": outer.input_weight_sum,
+            }
         source = self.crystal.provenance
         if isinstance(source, _DerivedProvenance):
             metadata["structure_transformations"] = [
@@ -828,6 +851,15 @@ class Diffraction:
         if self._prepared is not None:
             return self._prepared
         started = perf_counter()
+        continuous_spin = isinstance(self.texture, Powder2D)
+        if continuous_spin:
+            from ._powder_runtime import PowderCache, check_continuous_request
+
+            check_continuous_request(self)
+            if self._powder_cache is None:
+                self._powder_cache = PowderCache()
+        elif self.backend == "auto":
+            raise ValueError("backend='auto' requires a continuous texture")
         energies = frozen(self.Energies)
         angles = frozen(_angles(self.EAngleRotation))
         q_xyz, panel_geometry, powder_geometry = self._prepare_geometry(energies, angles)
@@ -860,7 +892,7 @@ class Diffraction:
         if not self.experiment.apply_displacements:
             displacement = frozen(np.zeros_like(displacement))
         fixed_lab = panel_geometry is not None or powder_geometry is not None
-        direct = DirectInputs.prepare(
+        direct = None if continuous_spin else DirectInputs.prepare(
             self._backend, self.backend_options["precision"], self.crystal, displacement,
             None if fixed_lab else q_xyz, factors, frame_factors, f0_model, scalar_groups,
         )
@@ -937,6 +969,7 @@ class Diffraction:
             self.crystal, self.experiment, self.beam, self.texture, energies, angles, q_xyz, factors,
             self._backend, execution_options, json.dumps(metadata, sort_keys=True), f0_model, tracking_geometry, phases,
             frame_factors, displacement, scalar_groups, panel_geometry, powder_geometry, reflections, direct,
+            self._powder_cache if continuous_spin else None,
         )
         return self._prepared
 
@@ -957,9 +990,15 @@ class Diffraction:
         """
         if validate:
             self.validate_all()
-        result = self.prepare().run()
-        metadata = result.provenance
-        if return_xarray:
+        prepared = self.prepare()
+        if prepared._powder_cache is not None:
+            from ._powder_runtime import run_continuous
+
+            result, output = run_continuous(prepared, publish=return_xarray)
+            metadata = result.provenance
+        elif return_xarray:
+            result = prepared.run()
+            metadata = result.provenance
             started = perf_counter()
             output = result.to_xarray()
             metadata["timings_s"]["host_dataset"] = perf_counter() - started
@@ -967,7 +1006,8 @@ class Diffraction:
             output.attrs["provenance_json"] = metadata_json
             result = replace(result, _metadata_json=metadata_json)
         else:
-            output = result
+            result = output = prepared.run()
+            metadata = result.provenance
         self._result = result
         self._timings = metadata["timings_s"]
         return output
@@ -1000,6 +1040,8 @@ class Diffraction:
         """Detach the result, release cached device references and optionally clear the CPU plan."""
         self._result = None
         self._timings = {}
+        if self._powder_cache is not None and (not preserve_cache or self.backend != "numpy"):
+            self._powder_cache.clear()
         if not preserve_cache or self._backend.device is not None:
             self._prepared = None
             self._cached_geometry = None

@@ -43,6 +43,7 @@ API reference
    NRSS_XRD.PreparedAzimuth
    NRSS_XRD.PreparedAzimuthQuadrature
    NRSS_XRD.PreparedDiffraction
+   NRSS_XRD.Powder2D
    NRSS_XRD.PreparedLayeredScan
    NRSS_XRD.PixelApertureGeometry
    NRSS_XRD.PreparedContinuousOOP

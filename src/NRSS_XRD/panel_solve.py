@@ -89,8 +89,10 @@ def _panel_scatter(plan, q, scan, crystal_to_lab, sample_to_lab):
     return result
 
 
-def grain_power(plan, q, scan, outgoing, fields, density, sample, rotations, available):
+def grain_power(plan, q, scan, outgoing, fields, density, sample, rotations, available, *, indices=None):
     """Accumulate finite-grain powers in a common lab frame on one scan slot."""
+    if plan._powder_runtime is not None:
+        return plan._powder_runtime.power(q, scan, outgoing, available, indices)
     xp = plan.backend.xp
     n_incident = len(density) if fields is None else len(fields)
     result = xp.zeros((len(q), 2, n_incident), dtype=q.dtype)
@@ -139,8 +141,9 @@ def run_panel(plan):
         density = None if coherencies is None else xp.asarray(coherencies, dtype=complex_dtype)
         measured = xp.full((len(plan.energies), np.prod(panel_shape), 2, n_incident), xp.nan, dtype=real)
         sample = xp.asarray(experiment.specimen_rotation, dtype=real)
-        rotation = sample @ xp.asarray(plan.texture.rotations, dtype=real)
-        available = np.flatnonzero(plan.texture.valid & (plan.texture.weights > 0))
+        texture = plan.texture if plan._powder_runtime is None else plan.texture.base
+        rotation = sample @ xp.asarray(texture.rotations, dtype=real) if plan._powder_runtime is None else None
+        available = np.flatnonzero(texture.valid & (texture.weights > 0))
         if lines is not None:
             line_integrals, by_order, refinement = _integrate_panel_lines(
                 plan, support, live_mask, solid_angle, fields_native, density, sample, rotation, available,
@@ -155,7 +158,7 @@ def run_panel(plan):
             q_lab = xp.asarray(plan.q_xyz[scan].reshape(-1, 3)[pixel], dtype=real)
             outgoing = analyzer[indices]
             measured[scan, indices] = grain_power(
-                plan, q_lab, scan, outgoing, fields_native, density, sample, rotation, available,
+                plan, q_lab, scan, outgoing, fields_native, density, sample, rotation, available, indices=pixel,
             )
         measured = measured.reshape((len(plan.energies), *panel_shape, 2, n_incident))
         transmission = xp.asarray(experiment.analyzer_weights, dtype=real)

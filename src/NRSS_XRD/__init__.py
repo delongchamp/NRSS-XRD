@@ -40,13 +40,13 @@ from .reflections import ReflectionTable, select_reflections
 from .results import DiffractionResult, read_netcdf, read_run_config, select_energy
 from .sweeps import disjoint_mixtures, forward_sweep, sensitivity_rank, weighted_residuals
 from .tensors import combine_tensors, dipole_moment, moment_from_Q, uniaxial_Q
-from .texture import Texture, joint_tilt_directions
+from .texture import Powder2D, Texture, joint_tilt_directions
 from .terminations import ConnectedTermination, layered_termination_series
 from .window_edits import PreparedWindowEdits, WindowEditResult
 
 __all__ = [
     "Beam", "Crystal", "Diffraction", "DiffractionResult", "Experiment", "Material",
-    "OpticalConstants", "PreparedDiffraction", "SiteMap", "Texture", "available_backends",
+    "OpticalConstants", "Powder2D", "PreparedDiffraction", "SiteMap", "Texture", "available_backends",
     "get_backend_info", "known_backends", "read_netcdf", "read_run_config", "select_energy",
     "ChemicalFrame", "bond_frame", "dft_axes", "euler_zyz", "plane_frame", "topology_frame",
     "combine_tensors", "dipole_moment", "moment_from_Q", "uniaxial_Q",

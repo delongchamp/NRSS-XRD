@@ -187,8 +187,9 @@ def run_powder(plan):
         incoming = None if fields is None else xp.asarray(fields, dtype=complex_type)
         coherency = None if density is None else xp.asarray(density, dtype=complex_type)
         sample = xp.asarray(experiment.specimen_rotation, dtype=real)
-        rotations = sample @ xp.asarray(plan.texture.rotations, dtype=real)
-        available = np.flatnonzero(plan.texture.valid & (plan.texture.weights > 0))
+        texture = plan.texture if plan._powder_runtime is None else plan.texture.base
+        rotations = sample @ xp.asarray(texture.rotations, dtype=real) if plan._powder_runtime is None else None
+        available = np.flatnonzero(texture.valid & (texture.weights > 0))
         lines = plan.reflections is not None
         adaptive = lines and not explicit and not grid.fixed_quadrature
         channels = xp.zeros((*ray_live.shape, 2, n_fields), dtype=real)
@@ -234,7 +235,7 @@ def run_powder(plan):
                         by_bin[:, bins[starts]] += xp.add.reduceat(weighted, xp.asarray(starts), axis=1)
             else:
                 channels[scan, xp.asarray(ids)] = grain_power(
-                    plan, q, scan, analyzer, incoming, coherency, sample, rotations, available,
+                    plan, q, scan, analyzer, incoming, coherency, sample, rotations, available, indices=ids,
                 )
         support = xp.asarray(live)[..., None, None]
         if explicit:
