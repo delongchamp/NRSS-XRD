@@ -168,6 +168,21 @@ def test_split_motif_reuse_and_workspace_error():
         _trial(texture, options={"workspace_bytes": 128}).run()
 
 
+def test_split_motif_tile_reuse_requires_identical_angular_rules():
+    from NRSS_XRD._powder_runtime import PowderCache
+
+    cache = PowderCache()
+    first = np.arange(0, 6)
+    second = np.arange(6, 12)
+    cache.put((("geometry", 0, 6), 30, .37), first, 1024)
+    cache.put((("geometry", 6, 6), 30, .37), second, 1024)
+    parts = cache.covering((("geometry", 3, 7), 30, .37))
+    np.testing.assert_array_equal(np.concatenate(parts), np.arange(3, 10))
+    assert not cache.covering((("geometry", 3, 7), 30, 0.))
+    assert not cache.covering((("geometry", 3, 10), 30, .37))
+    assert not cache.covering((("other-rays", 3, 7), 30, .37))
+
+
 def _ladder(xp, values):
     reference = jv(np.arange(640)[:, None], values)
     result = bessel_ladder(xp, xp.asarray(values), len(reference) - 1)

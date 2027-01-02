@@ -44,6 +44,33 @@ class PowderCache:
                 self._entries.move_to_end(key)
             return modes
 
+    def covering(self, key):
+        """Reuse compatible cell rows after the lattice changes the tile boundaries."""
+        target, width, offset = key
+        prefix, end = target[:-2], target[-2] + target[-1]
+        cursor = target[-2]
+        parts = []
+        with self._lock:
+            matches = sorted(
+                (origin[-2], origin[-2] + origin[-1], cache_key, modes)
+                for cache_key, modes in self._entries.items()
+                for origin, n, shift in (cache_key,)
+                if origin[:-2] == prefix and n == width and shift == offset
+                and origin[-2] < end and origin[-2] + origin[-1] > cursor
+            )
+            for start, stop, cache_key, modes in matches:
+                if start > cursor:
+                    break
+                if stop <= cursor:
+                    continue
+                upper = min(end, stop)
+                parts.append(modes[cursor - start:upper - start])
+                self._entries.move_to_end(cache_key)
+                cursor = upper
+                if cursor == end:
+                    return parts
+        return ()
+
     def put(self, key, value, limit):
         if value.nbytes > limit:
             return
@@ -64,8 +91,9 @@ class PowderCache:
                 self._bytes -= self._entries.popitem(last=False)[1].nbytes
 
     def clear(self):
-        self.trim(0)
         with self._lock:
+            self._entries.clear()
+            self._bytes = 0
             self._domain = None
 
     def changing_domain(self, identity, repeats):
@@ -278,9 +306,9 @@ class PowderRuntime:
         return {"rotation_and_projection": spatial, "fft_and_workspace": fft_work, "bessel_work": recurrence,
                 "optical_orders": 1024 + 5 * 16 * channels * groups}
 
-    def _tile(self, method, motif, widths, remaining):
+    def _tile(self, method, motif, widths, remaining, *, state=None):
         budget = self.plan_bytes
-        state = self.resources.read()
+        state = self.resources.read() if state is None else state
         per_ray = self._estimate(method, motif, widths)
         resident = self.fft.peak_bytes + self.cache_limit
         scratch = max(0, self.workspace - resident)
@@ -315,6 +343,10 @@ class PowderRuntime:
         n = widths[0]
         key = key, n, offset
         modes = self.cache.get(key)
+        if modes is None and self.domain_series:
+            parts = self.cache.covering(key)
+            if parts:
+                modes = parts[0] if len(parts) == 1 else self.xp.concatenate(parts, axis=0)
         if modes is None:
             modes = cell_spectrum(motif, q, response, n, offset, self.fft)
             self.cache.put(key, modes, self.cache_limit)
@@ -372,9 +404,10 @@ class PowderRuntime:
             return "direct"
         costs = {}
         exclusions = {}
+        state = self.resources.read()
         for method in METHODS:
             try:
-                count, scratch, _ = self._tile(method, motif, support.widths(method, 1), rays)
+                count, scratch, _ = self._tile(method, motif, support.widths(method, 1), rays, state=state)
             except PowderMemoryError as error:
                 exclusions[method] = str(error)
                 continue
@@ -382,7 +415,8 @@ class PowderRuntime:
             if method == "split_fft":
                 n = support.widths(method)[0]
                 base_key = (*cache_key, 0, count)
-                reused = self.cache.get((base_key, n, 0.)) is not None
+                key = (base_key, n, 0.)
+                reused = self.cache.get(key) is not None or bool(self.domain_series and self.cache.covering(key))
             work = work_features(method, support, rays, len(motif.sort), motif.group_count,
                                  2 * prod(self.fields_shape), motif.counts, count, reused=reused)
             rates = self.rates[method]
